@@ -45,6 +45,7 @@ func TestEncryptedTransactionsReopenAndIntegrity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin commit transaction: %v", err)
 	}
+	defer tx.Rollback()
 	if _, err := tx.Exec(`INSERT INTO records (payload) VALUES (?)`, sentinel); err != nil {
 		t.Fatalf("insert synthetic record: %v", err)
 	}
@@ -56,6 +57,7 @@ func TestEncryptedTransactionsReopenAndIntegrity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin rollback transaction: %v", err)
 	}
+	defer tx.Rollback()
 	if _, err := tx.Exec(`INSERT INTO records (payload) VALUES (?)`, "rolled-back synthetic record"); err != nil {
 		t.Fatalf("insert rollback record: %v", err)
 	}
@@ -92,12 +94,10 @@ func TestEncryptedTransactionsReopenAndIntegrity(t *testing.T) {
 		first.Close()
 		t.Fatalf("inspect second controlled connection: %v", err)
 	}
-	firstSQLite, firstOK := firstRaw.(*sqlite3.Conn)
-	secondSQLite, secondOK := secondRaw.(*sqlite3.Conn)
-	if !firstOK || !secondOK {
-		t.Fatalf("driver exposed unexpected raw connection types: %T and %T", firstRaw, secondRaw)
+	if firstRaw == nil || secondRaw == nil {
+		t.Fatal("driver returned a nil raw connection")
 	}
-	if firstSQLite == secondSQLite {
+	if firstRaw == secondRaw {
 		t.Fatal("two reserved database/sql connections share one SQLite connection")
 	}
 	for i, conn := range []*sql.Conn{first, second} {
@@ -259,6 +259,7 @@ func TestRollbackJournalIsNonemptyAndDoesNotContainSentinel(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin journal-producing transaction: %v", err)
 	}
+	defer tx.Rollback()
 	if _, err := tx.Exec(`UPDATE records SET payload=? WHERE id=1`, "replacement synthetic payload"+strings.Repeat("n", 8192)); err != nil {
 		tx.Rollback()
 		t.Fatalf("update existing record in open transaction: %v", err)
@@ -307,6 +308,7 @@ func TestOnlineEncryptedBackupAndRestore(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin source transaction: %v", err)
 	}
+	defer tx.Rollback()
 	if _, err := tx.Exec(`INSERT INTO records (payload) VALUES (?)`, sentinel+strings.Repeat("b", 8192)); err != nil {
 		tx.Rollback()
 		t.Fatalf("insert source record: %v", err)
@@ -371,8 +373,21 @@ func TestTemporarySQLiteStorageIsObservedInPrivateDirectory(t *testing.T) {
 		t.Fatalf("create private SQLite temporary directory: %v", err)
 	}
 	t.Setenv("TMPDIR", tempDir)
+	t.Setenv("SQLITE_TMPDIR", tempDir)
 	t.Setenv("TEMP", tempDir)
 	t.Setenv("TMP", tempDir)
+	previousWorkingDirectory, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("read current working directory: %v", err)
+	}
+	if err := os.Chdir(root); err != nil {
+		t.Fatalf("isolate SQLite temporary working directory: %v", err)
+	}
+	defer func() {
+		if err := os.Chdir(previousWorkingDirectory); err != nil {
+			t.Errorf("restore current working directory: %v", err)
+		}
+	}()
 	dbPath := filepath.Join(root, "temp-workload.sqlite")
 	db := openDatabase(t, dbPath, newKey(t), "rwc")
 	db.SetMaxOpenConns(1)
@@ -394,6 +409,7 @@ func TestTemporarySQLiteStorageIsObservedInPrivateDirectory(t *testing.T) {
 	if err != nil {
 		t.Fatalf("begin temporary storage workload: %v", err)
 	}
+	defer tx.Rollback()
 	if _, err := tx.Exec(`CREATE TEMP TABLE temp_payload (value TEXT NOT NULL)`); err != nil {
 		tx.Rollback()
 		t.Fatalf("create temporary workload table: %v", err)
@@ -448,9 +464,9 @@ func TestTemporarySQLiteStorageIsObservedInPrivateDirectory(t *testing.T) {
 		t.Fatalf("temporary workload read %d bytes, below expected bound", totalBytes)
 	}
 
-	files := nonemptyFilesIn(t, tempDir)
+	files := nonemptyTemporaryFiles(t, root, dbPath)
 	if len(files) == 0 {
-		t.Log("No nonempty SQLite temporary files were observed in the private fixture directory after the forced FILE workload; temporary-file encryption remains unqualified.")
+		t.Skip("No nonempty SQLite temporary file was observable in the isolated fixture after the forced FILE workload; temporary-file confidentiality remains unqualified.")
 	} else {
 		paths := make([]string, len(files))
 		for i, path := range files {
@@ -488,14 +504,17 @@ func dataSourceName(path string, key []byte, mode string) string {
 		panic("test fixture path must be absolute")
 	}
 	uriPath := filepath.ToSlash(absolute)
-	if runtime.GOOS == "windows" && len(uriPath) >= 2 && uriPath[1] == ':' {
-		uriPath = "/" + uriPath
-	}
 	query := url.Values{}
 	query.Set("hexkey", hex.EncodeToString(key))
 	query.Set("mode", mode)
 	query.Set("vfs", "adiantum")
-	return (&url.URL{Scheme: "file", Path: uriPath, RawQuery: query.Encode()}).String()
+	fileURL := url.URL{Scheme: "file", RawQuery: query.Encode()}
+	if runtime.GOOS == "windows" {
+		fileURL.Opaque = uriPath
+	} else {
+		fileURL.Path = uriPath
+	}
+	return fileURL.String()
 }
 
 func newKey(t *testing.T) []byte {
@@ -635,4 +654,50 @@ func nonemptyFilesIn(t *testing.T, directory string) []string {
 		t.Fatalf("inspect only the private SQLite temporary fixture: %v", err)
 	}
 	return paths
+}
+
+func nonemptyTemporaryFiles(t *testing.T, fixtureRoot, dbPath string) []string {
+	t.Helper()
+	var paths []string
+	for _, path := range nonemptyFilesIn(t, fixtureRoot) {
+		if !isDatabaseArtifact(path, dbPath) {
+			paths = append(paths, path)
+		}
+	}
+	if runtime.GOOS != "linux" {
+		return paths
+	}
+
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Logf("cannot inspect this process's unlinked fixture files: %v", err)
+		return paths
+	}
+	fixturePrefix := filepath.Clean(fixtureRoot) + string(os.PathSeparator)
+	for _, entry := range entries {
+		fdPath := filepath.Join("/proc/self/fd", entry.Name())
+		target, err := os.Readlink(fdPath)
+		if err != nil || !strings.HasSuffix(target, " (deleted)") {
+			continue
+		}
+		target = filepath.Clean(strings.TrimSuffix(target, " (deleted)"))
+		if !strings.HasPrefix(target, fixturePrefix) || isDatabaseArtifact(target, dbPath) {
+			continue
+		}
+		contents, err := os.ReadFile(fdPath)
+		if err == nil && len(contents) > 0 {
+			paths = append(paths, fdPath)
+		}
+	}
+	return paths
+}
+
+func isDatabaseArtifact(path, dbPath string) bool {
+	path = filepath.Clean(path)
+	for _, artifact := range artifactPaths(dbPath) {
+		if path == filepath.Clean(artifact) {
+			return true
+		}
+	}
+	return false
 }

@@ -166,7 +166,7 @@ jobs:
           $wow64Kernel = Join-Path $env:WINDIR 'SysWOW64\kernel32.dll'
           if (Test-Path $wow64Kernel) {
             Write-Output '32-bit Windows compatibility files are present; executing the 386 test binary.'
-            & $testBinary -test.v
+            & $testBinary '-test.v'
             if ($LASTEXITCODE -ne 0) {
               exit $LASTEXITCODE
             }
