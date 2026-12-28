@@ -1,10 +1,10 @@
-# Phase 1B.2/1B.3 — synthetic catalog service contract
+# Phase 1B.2/1B.3/1C.2 — synthetic catalog service contract
 
-Status: Phase 1B.2 candidate `43c3bbd684e543a8368c526d3a2c5863fc5c711f` and Phase 1B.3 candidate `a14037271e975e4b8a51b397263cdbcda2ee18bb` passed their exact-SHA hosted qualification. This contract covers synthetic data only. It does not authorize real data, production readiness, HTTP business endpoints, or binary distribution.
+Status: Phase 1B.2 candidate `43c3bbd684e543a8368c526d3a2c5863fc5c711f`, Phase 1B.3 candidate `a14037271e975e4b8a51b397263cdbcda2ee18bb`, and Phase 1C.2 candidate `5ab672eeb20a02b992af94c7ef893a6a0208abc8` passed their exact-SHA hosted qualification. This contract covers synthetic data only. It does not authorize real data, production readiness, HTTP business endpoints, or binary distribution.
 
 ## Responsibilities and public operations
 
-`internal/catalogservice` is the application-service boundary for category and product reads and mutations. It coordinates the immutable authorization policy/principal inputs, a single `storage.Store.Transaction`, `internal/catalog` persistence functions, exact money validation, idempotency, audit, and outbox writes. It does not own or close the `Store`, retain a transaction, open a Vault, or perform external effects.
+`internal/catalogservice` is the application-service boundary for category and product reads and mutations. It resolves a trusted internal actor reference through `internal/identity` inside a single `storage.Store.Transaction`, then coordinates `internal/catalog` persistence functions, exact money validation, idempotency, audit, and outbox writes. It does not retain a construction-time role-grant snapshot, own or close the `Store`, retain a transaction, open a Vault, or perform external effects.
 
 `internal/catalog` owns opaque IDs, name/base-price validation, row mapping, and transaction-scoped SQL operations. Those persistence functions do not authorize callers; mutations must be invoked through the service. `internal/authorization` owns policy evaluation and remains independent of SQL. `internal/money` owns integer minor-unit values and explicit currency/scale.
 
@@ -26,15 +26,15 @@ The service requires an explicitly configured valid currency and scale. Product 
 
 ## Trust and authorization boundary
 
-Each call receives a `*authorization.Principal`; the service evaluates the required permission inside the same transaction before reading an idempotency result or executing the operation. Missing, invalid, disabled, or denied principals and an invalid policy fail closed. The service requires the trusted actor's user ID to be the canonical 32-character catalog ID before storing an audit record.
+Each internal call receives an `identity.ActorID` reference supplied by its internal caller; a future production caller must derive it from a trusted server-side authentication boundary. The service resolves current actor enabled state, assigned enabled role, grants, and overrides from its transaction before evaluating the required permission. This reference is not an authentication credential, and no public login or production caller exists. Missing, disabled, invalid, or denied identity state fails closed. The service requires the actor ID to be the canonical 32-character catalog ID before storing an audit record.
 
-This slice has no credential/session resolver, persistent actor or role tables, role administration, or live application caller. Synthetic principals and policies are constructed only in isolated tests. `NewPrincipal` remains a trusted-claims constructor, not authentication. Future application composition must resolve current trusted identity and policy server-side; it must not derive them from request fields, role labels, device preferences, or a synthetic login.
+Schema v3 persists stable actor/role IDs, enabled states, role assignment, role permission grants, and per-actor allow/deny overrides. Only isolated encrypted synthetic fixtures seed these rows. There is still no credential/session resolver, role administration, or live application caller. `identity.ActorID` is a reference, `NewPrincipal` is a trusted-claims constructor, and neither authenticates a person. Future application composition must derive the reference from authenticated server-side identity; it must not derive authority from request fields, role labels, device preferences, or an unauthenticated synthetic login.
 
 ## One-transaction mutation protocol
 
 Every mutation is performed by one caller-owned `Store.Transaction` in this order:
 
-1. Evaluate the requested permission for the supplied trusted principal; validate the canonical actor ID.
+1. Resolve the current trusted actor and policy from the caller-owned transaction; evaluate the requested permission and validate the canonical actor ID.
 2. Derive the installation-local idempotency scope from the actor ID and read the supplied key. Authorization occurs before replay lookup.
 3. If an identical fingerprint exists, return its stored original result without rechecking the now-advanced entity version or writing another row. A different fingerprint for the same actor/key returns `ErrIdempotencyConflict`.
 4. For a new request, read current entity/category state, validate command inputs and the expected version, then apply the domain write with a conditional version predicate.
@@ -51,16 +51,16 @@ Callers can distinguish authorization denial (`ErrForbidden`), invalid audit act
 
 ## Isolation and remaining gates
 
-The service is not referenced by `internal/app`, the HTTP server, demo endpoints, or the frontend. It does not initialize/unlock storage, create actors, authenticate users, connect to real data, or invoke backups. Tests use synthetic principals, runtime-generated keys, and temporary encrypted SQLite installations.
+The service is not referenced by `internal/app`, the HTTP server, demo endpoints, or the frontend. It does not initialize/unlock storage, create actors, authenticate users, connect to real data, or invoke backups. Tests use synthetic actor references, runtime-generated keys, and temporary encrypted SQLite installations.
 
-This work does not change schema version 2 or the existing storage/key-custody/backup lifecycle. Adiantum still lacks authenticated active-page integrity and cryptographic anti-rollback. Production authentication and persistent actor resolution, TLS, physical Windows 10, physical power-loss durability, representative low-resource hardware, source-provenance/notices, and binary-distribution gates remain open. Hosted Windows is not physical Windows 10 qualification.
+Schema v3 adds only the persistent identity structures; key custody and the authenticated backup/restore lifecycle are unchanged. Adiantum still lacks authenticated active-page integrity and cryptographic anti-rollback. Production authentication/session security, trusted TLS, physical Windows 10, physical power-loss durability, representative low-resource hardware, source-provenance/notices, and binary-distribution gates remain open. Hosted Windows is not physical Windows 10 qualification.
 
-## Phase 1B.3 coverage gaps and qualification
+## Phase 1B.3/1C.2 coverage and qualification
 
-The Phase 1B.2 suite already covered sequential idempotent retries and actor scopes, authorization before replay, expected-version conflicts, audit/outbox snapshots, outbox-insertion rollback, and encrypted-store close/reopen. Phase 1B.3 added only missing guarantees: deterministic concurrent same-key and same-version outcomes; a retry after reopening storage and reconstructing the service; rollback on audit, idempotency, and selected-entity update failures; and a full catalog/audit/outbox/idempotency snapshot through authenticated backup and portable restore. Existing outbox rollback and storage/key-custody backup suites remain intact.
+Phase 1B.2/1B.3 coverage retains sequential and concurrent idempotent retries, actor scopes, authorization before replay, expected-version conflicts, audit/outbox snapshots and rollback, close/reopen, and authenticated backup/restore. Phase 1C.2 adds focused coverage for current persistent identity/grant resolution, role reassignment and grant/override changes without service reconstruction, actor/role disablement, denied reads and replays, historical actor identity, and preservation of identity/grant rows in the backup snapshot. Existing concurrency, exact-money, failure rollback, restart, and storage/key-custody backup suites remain intact.
 
 The cancellation test exposed that `Store.Transaction` wrapped canceled/deadline connection acquisition as `ErrTransaction`. It now propagates `context.Canceled` and `context.DeadlineExceeded` at transaction infrastructure boundaries while continuing to sanitize other storage failures. Exact hosted results and the red baseline are recorded in `EVIDENCE.md`.
 
-Phase 1B.3 candidate `a14037271e975e4b8a51b397263cdbcda2ee18bb` passed storage run `52362822085` and application/build/smoke run `52362822210`. The encrypted-store restart test closes and reopens the store and constructs a new service in the same process; it does not claim subprocess, process-termination, or power-loss qualification.
+Phase 1B.3 candidate `a14037271e975e4b8a51b397263cdbcda2ee18bb` passed storage run `52362822085` and application/build/smoke run `52362822210`. Phase 1C.2 candidate `5ab672eeb20a02b992af94c7ef893a6a0208abc8` passed storage run `52370127012` and application/build/smoke run `52370127069`; the storage matrix reported actual Linux amd64, hosted Windows amd64 and Windows 386 test processes with `CGO_ENABLED=0`. The encrypted-store restart test closes and reopens the store and constructs a new service in the same process; it does not claim subprocess, process-termination, or power-loss qualification.
 
-Next checkpoint: Phase 1C.2 — persistent actor identity and permission resolution, proposed in [`ACTOR-IDENTITY-PLAN.md`](ACTOR-IDENTITY-PLAN.md). No credentials, sessions, role-administration commands, live caller, or real-data path is implemented by this proposal.
+Next proposal: Phase 1C.3 credential/authentication foundation in [`CREDENTIAL-AUTH-PLAN.md`](CREDENTIAL-AUTH-PLAN.md). It requires owner decisions and measured 2-GiB-class resource parameters; it is not implementation authorization.
