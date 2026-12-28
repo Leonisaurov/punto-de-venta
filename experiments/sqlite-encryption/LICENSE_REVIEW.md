@@ -1,11 +1,13 @@
 # Experimental dependency license review
 
-Scope: actual Go package imports of this isolated experiment, as reported by `go-licenses` in Actions run `52226048379`, plus manual review of the upstream license files for entries classified as unknown. Versions and module checksums are recorded in `module-versions.txt`, `go.mod`, and `go.sum`. This review is not a legal opinion or a production adoption decision.
+Scope: actual Go package imports of this isolated experiment, as reported by `go-licenses` and `go list -deps -test` in final candidate Actions run `52239280200` (SHA `2fce44586c4158aca0f6d1006f43824982075d55`), plus manual review of upstream license files classified as unknown. Versions and checksums are recorded in `module-versions.txt`, `go.mod`, and `go.sum`. This is not a legal opinion or production distribution clearance.
 
 | Module / package | Examined version | License finding | Source |
 |---|---:|---|---|
 | `github.com/ncruces/go-sqlite3` | `v0.39.1` | MIT | [Upstream LICENSE](https://github.com/ncruces/go-sqlite3/blob/v0.39.1/LICENSE) |
 | `github.com/ncruces/go-sqlite3-wasm/v6` | `v6.9.35500` | Upstream `LICENSE` is MIT No Attribution (MIT-0) for material other than translations; its tagged README says translated upstream code retains its original authors' licenses. SQLite is public domain. The inventory tool labels this mixed-provenance module `Unknown`, so it is preserved as an explicit, manually reviewed exception rather than relabeled as uniformly MIT-0. | [Tagged LICENSE](https://github.com/ncruces/go-sqlite3-wasm/blob/v6.9.35500/LICENSE), [tagged README](https://github.com/ncruces/go-sqlite3-wasm/blob/v6.9.35500/README.md), [SQLite copyright](https://sqlite.org/copyright.html) |
+| `filippo.io/age` | `v1.4.0` | BSD-3-Clause | [Upstream LICENSE](https://github.com/FiloSottile/age/blob/v1.4.0/LICENSE) |
+| `filippo.io/hpke` | `v0.4.0` | BSD-3-Clause | [Upstream LICENSE](https://github.com/FiloSottile/hpke/blob/v0.4.0/LICENSE) |
 | `github.com/ncruces/julianday` | `v1.0.0` | MIT | [Upstream LICENSE](https://github.com/ncruces/julianday/blob/v1.0.0/LICENSE) |
 | `golang.org/x/crypto` | `v0.62.0` | BSD-3-Clause | [Upstream LICENSE](https://cs.opensource.google/go/x/crypto/+/v0.62.0:LICENSE) |
 | `golang.org/x/sys` | `v0.51.0` | BSD-3-Clause | [Upstream LICENSE](https://cs.opensource.google/go/x/sys/+/v0.51.0:LICENSE) |
@@ -14,6 +16,12 @@ Scope: actual Go package imports of this isolated experiment, as reported by `go
 The report also contains the experiment's own module as `Unknown`; that is project code covered by the repository-root `AGPL-3.0-only` license, not a third-party dependency. CI permits only this local-module row and the exact `go-sqlite3-wasm/v6` row as `Unknown`; any other unknown license fails the inventory check.
 
 The upstream README describes generated SQLite and supporting-library translations whose original licenses remain in effect. SQLite's public-domain status is confirmed by its own copyright page. This small experiment did not perform a file-by-file provenance audit of every generated supporting-library source; keep the mixed-provenance note and do not treat this report as a complete legal or supply-chain audit for a production distribution.
+
+## Phase 0C.4 package-graph and envelope dependency check (2026-12-28)
+
+The final CI job ran `go list -deps -test -f '{{.ImportPath}}' ./...` across the experimental module and explicitly checked for `github.com/ncruces/go-sqlite3-wasm/v6/parser`. That exact package was absent from the compiled-and-tested package graph. The upstream v6.9.35500 module still contains the optional parser source directory and its build script still references unpinned `master`; source presence is not evidence that the parser is linked here. Keep the optional parser out of imports unless its exact source revision and notice are resolved.
+
+The final `go-licenses report ./...` inventory recognizes `filippo.io/age` v1.4.0 and `filippo.io/hpke` v0.4.0 as BSD-3-Clause. It continues to report `go-sqlite3-wasm/v6` as `Unknown` for the established mixed translated-source reason. CI also warns that assembly dependencies cannot be inspected and the local module's version defaults to `HEAD`; these are recorded limitations, not a complete provenance finding. The workflow retains only the local module and the exact wasm module as explicit Unknown exceptions; unexpected unknown licenses fail.
 
 ## Phase 0C.3 provenance follow-up (2026-12-27)
 
@@ -29,6 +37,6 @@ The following is a source-provenance map for the exact `go-sqlite3-wasm/v6` v6.9
 
 ### Notices for a future binary
 
-At minimum, generate notices from the exact linked production package graph and preserve full applicable notices for the root AGPL-3.0-only project and any included MIT/BSD-3-Clause components. The current experiment inventory identifies MIT (`go-sqlite3`, `julianday`, Adiantum and `internal/xchacha`) and BSD-3-Clause (`x/crypto`, `x/sys`); the mixed wasm module requires the component-level treatment above. Include the parser's MIT text if it is linked, and identify SQLite/other public-domain components without falsely assigning them MIT-0. The dependency list in this experiment is not the production executable's final closure.
+At minimum, generate notices from the exact linked production package graph and preserve full applicable notices for the root AGPL-3.0-only project and any included MIT/BSD-3-Clause components. The current experiment inventory identifies MIT (`go-sqlite3`, `julianday`, Adiantum and `internal/xchacha`) and BSD-3-Clause (`age`, `hpke`, `x/crypto`, `x/sys`); the mixed wasm module requires the component-level treatment above. Include the parser's MIT text if it is linked, and identify SQLite/other public-domain components without falsely assigning them MIT-0. The dependency list in this experiment is not the production executable's final closure.
 
 This review found no source-level license incompatibility with AGPL-3.0-only in the examined permissive/public-domain components, but it does not constitute legal clearance. Before binary distribution, pin or otherwise account for the parser's exact source input, inspect source-specific notices for all code in the final linked graph, and commit a generated third-party notices file. The current mixed-provenance `Unknown` row remains intentional and visible.
