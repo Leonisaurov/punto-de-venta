@@ -1,29 +1,29 @@
-# Proposed Phase 1C.3 — credential and authentication foundation
+# Phase 1C.3 — credential and authentication roadmap
 
-Status: finite proposal only; implementation has not started or been authorized. Requirements: Phase 1 card `01-core.md`, master specification §11 SEC-02, and the 2-GiB-class target-hardware constraint. Phase 1C.2 persists synthetic actor/role state but does not authenticate people or authorize real data.
+Status: Phase 1C.3A is synthetically implemented and hosted-qualified on source candidate `8afeafe359d5342e978f8777b342620e82d23fb6` in storage run `52381078433` and application/build/smoke run `52381078561`. This narrow approval does not authorize the broader authentication/session design, real-data authentication, or production login. Requirements remain Phase 1 card `01-core.md`, master specification §11 SEC-02, and the 2-GiB-class target-hardware constraint.
 
 ## Objective and trust boundaries
 
-Design and qualify the smallest local-first credential-verification and authenticated-session foundation that can identify a person as an existing persistent actor. Keep credentials, invitations, and sessions separate from role grants and `OwnerAuthority`. An actor ID is only an internal reference, never a password, token, or login name. No role label, device name, IP/MAC address, preference, or client-supplied permission is proof of identity or authority.
+The longer roadmap is a local-first authentication boundary for identifying a person as an existing persistent actor. The only implemented portion is the isolated password verifier contract in [`CREDENTIAL-CONTRACT.md`](CREDENTIAL-CONTRACT.md); it returns an actor reference, not a session or authorization. Keep credentials, invitations, and sessions separate from role grants and `OwnerAuthority`. An actor ID is only an internal reference, never a password, token, or login name. No role label, device name, IP/MAC address, preference, or client-supplied permission is proof of identity or authority.
 
 Before any real-data caller exists, trusted local TLS, installation-bound owner enrollment, session security, and the outstanding storage integrity/anti-rollback limits need explicit qualification. No password, PIN, QR invitation, reusable credential verifier, session secret, or real user data may travel over plaintext HTTP. There is no cloud/account dependency for restaurant operation.
 
 ## Bounded proposal
 
-1. Define a credential record linked to a persistent actor, with explicit credential-method and version identifiers. Select the permitted password/PIN/passkey methods, account recovery and access policy only after the owner reviews SEC-02's deliberate options; do not silently select a weak shared credential or identity-free mode.
-2. Use a maintained password-verifier implementation (Argon2id is a candidate from SEC-02), not homemade cryptography. Store a unique salt and bounded verifier parameters; never store plaintext credentials or accept a reusable password hash as a credential. Parameters remain unset until measured against total process memory/CPU on representative 2-GiB-class hardware. Bound concurrent KDF work and attempts; do not lower the project's existing resource reserves to fit it.
+1. Password is the first method for this foundation; the v4 record uses explicit method/format versions and a persistent actor FK. Any additional credential methods, account recovery, and access policy remain subject to a separate review of SEC-02; do not silently select a weak shared credential or identity-free mode.
+2. Use the maintained Go `x/crypto` Argon2id implementation, not homemade cryptography. The 19 MiB/t=2/p=1 and 9 MiB/t=4/p=1 sets are explicit hosted comparison candidates only; production parameters remain unset until total process memory/CPU is measured on representative 2-GiB-class hardware. The verifier bounds concurrent/queued KDF work and rejects other persisted parameters. Hosted measurements do not qualify physical target hardware.
 3. If QR enrollment is selected, constrain each invitation to one installation and intended enrollment, give it a short lifetime, make it revocable and single-use, and ensure it is not a universal business token. Bind enrollment to explicit confirmation at the trusted primary computer; then require the person's own identity where SEC-02 expects it. Do not enroll an owner implicitly or create default staff accounts.
 4. Define opaque, unpredictable sessions with explicit absolute and inactivity expiry, revocation, permitted simultaneity, and end-of-shift behavior. For browser use, require trusted TLS, protected cookies, CSRF and origin validation, and server-side authorization on every operation. Device enrollment remains a distinct revocable binding; network addresses are not credentials.
 5. Keep owner authority installation-bound and distinct from administrator/staff credentials. A credential authenticates an actor; a separate reviewed bootstrap/binding mechanism must establish owner authority. Do not infer it from actor or role names, a default identity, or an ordinary grant.
 6. Keep the first implementation synthetic-only and disconnected from business HTTP, `internal/app`, the UI, and persistent restaurant data until the complete local-TLS and security boundary is qualified. Preserve portable offline operation and do not require paid services or cloud access.
 
-## Required design decisions before implementation
+## Open design decisions for a later authorized slice
 
-- Which SEC-02 credential methods are allowed initially; whether individual staff identity is mandatory; and whether a shared/restricted mode is allowed at all.
+- Whether/when optional methods such as PIN, pattern, shared/restricted access, or passkeys may be permitted under administrator policy; preserve them as future product requirements, not default access modes. Password remains the first method.
 - How an installation-bound owner is initially enrolled and recovered without a default owner, implicit login, or reusable invitation.
 - Trusted local TLS establishment/rotation and the exact boundary before any authentication request is accepted.
 - Session persistence/revocation semantics, device association, simultaneous sessions, and operator-visible recovery/audit behavior.
-- Argon2id (or reviewed alternative) time/memory/parallelism parameters from measured whole-process peak resource evidence on representative 2-GiB-class hardware, plus bounded concurrent attempts.
+- Final Argon2id time/memory/parallelism parameters from whole-process peak resource evidence on representative 2-GiB-class hardware; failed-attempt admission that does not create an unbounded tracker or premature persistent account-lockout policy.
 
 ## Acceptance evidence for a later authorized slice
 
@@ -34,4 +34,4 @@ Before any real-data caller exists, trusted local TLS, installation-bound owner 
 
 ## Exclusions and status
 
-This proposal does not authorize role/user administration, owner bootstrap implementation, a public login endpoint, production authentication, live sessions, device enrollment, credential policy defaults, or real data. TLS, physical Windows 10, physical power-loss durability, active-page authentication and cryptographic anti-rollback limits, full source provenance/notices, and public binary distribution remain separate gates. Do not begin implementation until the owner resolves the required decisions and explicitly authorizes the bounded slice.
+Phase 1C.3A does not add PIN, pattern, passkey/WebAuthn, shared access, QR invitations, device enrollment, session issuance, owner bootstrap, role/user administration, public login, production credential recovery, or real-data access. It does not configure a production password policy or assert that hosted KDF results qualify 2-GiB hardware. The next proposal is [`AUTH-ADMISSION-SESSION-PLAN.md`](AUTH-ADMISSION-SESSION-PLAN.md); do not implement it automatically. Trusted TLS, physical Windows 10, physical power-loss durability, active-page authentication and cryptographic anti-rollback limits, full source provenance/notices, and public binary distribution remain separate gates.

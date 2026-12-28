@@ -1,12 +1,12 @@
 # Phase 1C.1/1C.2 — server-side authorization and persistent identity contract
 
-Status: Phase 1C.1 policy evaluation and Phase 1C.2 persistent synthetic identity resolution are qualified. Phase 1C.2 candidate `5ab672eeb20a02b992af94c7ef893a6a0208abc8` passed storage run `52370127012` and application/build/smoke run `52370127069`. This is not authentication, session security, production authorization integration, or permission administration.
+Status: Phase 1C.1 policy evaluation and Phase 1C.2 persistent synthetic identity resolution are qualified; Phase 1C.3A adds only an isolated synthetic password verifier. Phase 1C.2 candidate `5ab672eeb20a02b992af94c7ef893a6a0208abc8` passed storage run `52370127012` and application/build/smoke run `52370127069`. Phase 1C.3A does not provide production authentication, sessions, or permission administration.
 
 ## Principal and trust boundary
 
 `internal/authorization.Principal` separates `UserID`, `RoleID`, optional `DeviceID`, enabled state, individual overrides, and the explicit `OwnerAuthority` assertion. `internal/identity.Resolve` now builds the principal and current role policy from persistent state inside the caller-owned SQL transaction. Its `identity.ActorID` input is only a trusted internal reference, not a credential or public login; no client-provided roles or grants are accepted. A role label such as `owner` or `administrator` has no special authority. `NewPrincipal` remains a trusted-claims constructor; its caller is responsible for trust. HTTP request fields, headers, IP addresses, device names, preferences, and client-provided role labels must never be used as proof.
 
-Future authentication must validate its credential/session against trusted server-side actor state, load current assigned role and individual overrides, and establish owner authority only by verifying the installation's separately bound owner identity. It must bind any authenticated device identity independently. Neither the role label nor device identity alone establishes a principal or permission. Phase 1C.2 adds persistence/resolution only: no credential, session, authentication path, or live command/HTTP endpoint exists.
+Future authentication must validate its credential/session against trusted server-side actor state, load current assigned role and individual overrides, and establish owner authority only by verifying the installation's separately bound owner identity. It must bind any authenticated device identity independently. Neither the role label nor device identity alone establishes a principal or permission. Phase 1C.2 adds persistence/resolution; Phase 1C.3A adds only an isolated password verifier returning an actor reference. No session, live authentication caller, or HTTP endpoint exists.
 
 ## Stable permission identifiers and policy
 
@@ -36,7 +36,7 @@ For a known permission and valid active principal, evaluation is deterministic:
 
 This evaluator owns no database transaction. The synthetic-only `internal/catalogservice` receives an internal trusted actor reference, resolves current persisted actor/role/grant/override state through `internal/identity` inside one `internal/storage.Store.Transaction`, and evaluates each permission before reading or mutating. Mutations perform idempotency lookup only after authorization, check expected versions, apply domain writes, and append audit/outbox/result records atomically. `internal/catalog` persistence functions receive the caller's `*sql.Tx` and do not authorize on their own. No UI visibility rule is a security check; no network or other external side effect belongs inside the transaction. See `CATALOG-SERVICE-CONTRACT.md` for operation order and errors.
 
-Persistent actor identity, role assignment, role enabled state, grants, and individual overrides are now read at each service operation; changes apply without rebuilding the service. Only synthetic tests seed these records. There is still no caller in `internal/app`, HTTP server, or UI, no credential/session resolver, and no role administration. Business HTTP endpoints, password/PIN authentication, sessions, device enrollment, TLS, and permission UI remain out of scope.
+Persistent actor identity, role assignment, role enabled state, grants, and individual overrides are read at each catalog service operation; changes apply without rebuilding the service. Only synthetic tests seed these records. The isolated password verifier is not wired into `internal/app`, HTTP, or UI; there is no session resolver or role administration. Business HTTP endpoints, live password/PIN authentication, sessions, device enrollment, TLS, and permission UI remain out of scope.
 
 ## Qualification and limitations
 
@@ -46,4 +46,4 @@ This policy package and the synthetic catalog service do not qualify authenticat
 
 ## Proposed next slice
 
-Phase 1C.3 is proposed in [`CREDENTIAL-AUTH-PLAN.md`](CREDENTIAL-AUTH-PLAN.md). It is not an implementation approval; owner decisions on credential methods, installation-bound owner enrollment, trusted local TLS, session semantics, and measured KDF resource parameters remain open.
+Phase 1C.3A's isolated verifier contract is in [`CREDENTIAL-CONTRACT.md`](CREDENTIAL-CONTRACT.md). The next proposal, Phase 1C.3B, is [`AUTH-ADMISSION-SESSION-PLAN.md`](AUTH-ADMISSION-SESSION-PLAN.md); it is not implementation approval. Trusted local TLS, installation-bound owner enrollment, attempt admission, session semantics, and final 2-GiB-class KDF settings remain open.

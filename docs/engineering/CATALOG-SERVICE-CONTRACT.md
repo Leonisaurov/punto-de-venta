@@ -1,6 +1,6 @@
-# Phase 1B.2/1B.3/1C.2 — synthetic catalog service contract
+# Phase 1B.2/1B.3/1C.2/1C.3A — synthetic catalog service contract
 
-Status: Phase 1B.2 candidate `43c3bbd684e543a8368c526d3a2c5863fc5c711f`, Phase 1B.3 candidate `a14037271e975e4b8a51b397263cdbcda2ee18bb`, and Phase 1C.2 candidate `5ab672eeb20a02b992af94c7ef893a6a0208abc8` passed their exact-SHA hosted qualification. This contract covers synthetic data only. It does not authorize real data, production readiness, HTTP business endpoints, or binary distribution.
+Status: Phase 1B.2 candidate `43c3bbd684e543a8368c526d3a2c5863fc5c711f`, Phase 1B.3 candidate `a14037271e975e4b8a51b397263cdbcda2ee18bb`, Phase 1C.2 candidate `5ab672eeb20a02b992af94c7ef893a6a0208abc8`, and Phase 1C.3A source candidate `8afeafe359d5342e978f8777b342620e82d23fb6` passed their hosted qualifications (storage run `52381078433`, application/build/smoke run `52381078561`). This contract covers synthetic data only. It does not authorize real data, production readiness, HTTP business endpoints, or binary distribution.
 
 ## Responsibilities and public operations
 
@@ -28,7 +28,7 @@ The service requires an explicitly configured valid currency and scale. Product 
 
 Each internal call receives an `identity.ActorID` reference supplied by its internal caller; a future production caller must derive it from a trusted server-side authentication boundary. The service resolves current actor enabled state, assigned enabled role, grants, and overrides from its transaction before evaluating the required permission. This reference is not an authentication credential, and no public login or production caller exists. Missing, disabled, invalid, or denied identity state fails closed. The service requires the actor ID to be the canonical 32-character catalog ID before storing an audit record.
 
-Schema v3 persists stable actor/role IDs, enabled states, role assignment, role permission grants, and per-actor allow/deny overrides. Only isolated encrypted synthetic fixtures seed these rows. There is still no credential/session resolver, role administration, or live application caller. `identity.ActorID` is a reference, `NewPrincipal` is a trusted-claims constructor, and neither authenticates a person. Future application composition must derive the reference from authenticated server-side identity; it must not derive authority from request fields, role labels, device preferences, or an unauthenticated synthetic login.
+Schema v3 persists stable actor/role IDs, enabled states, role assignment, role permission grants, and per-actor allow/deny overrides; schema v4 separately persists password credential records. Only isolated encrypted synthetic fixtures seed these rows. The credential verifier is not called by the catalog service; there is no credential-to-service/session resolver, role administration, or live application caller. `identity.ActorID` is a reference, `NewPrincipal` is a trusted-claims constructor, and neither authenticates a person. Future application composition must derive the reference from authenticated server-side identity; it must not derive authority from request fields, role labels, device preferences, or an unauthenticated synthetic login.
 
 ## One-transaction mutation protocol
 
@@ -51,9 +51,9 @@ Callers can distinguish authorization denial (`ErrForbidden`), invalid audit act
 
 ## Isolation and remaining gates
 
-The service is not referenced by `internal/app`, the HTTP server, demo endpoints, or the frontend. It does not initialize/unlock storage, create actors, authenticate users, connect to real data, or invoke backups. Tests use synthetic actor references, runtime-generated keys, and temporary encrypted SQLite installations.
+The service is not referenced by `internal/app`, the HTTP server, demo endpoints, or the frontend. It does not initialize/unlock storage, create actors, authenticate users, connect to real data, or invoke backups. The isolated credential package is also unwired. Tests use synthetic actor references/credentials, runtime-generated keys, and temporary encrypted SQLite installations.
 
-Schema v3 adds only the persistent identity structures; key custody and the authenticated backup/restore lifecycle are unchanged. Adiantum still lacks authenticated active-page integrity and cryptographic anti-rollback. Production authentication/session security, trusted TLS, physical Windows 10, physical power-loss durability, representative low-resource hardware, source-provenance/notices, and binary-distribution gates remain open. Hosted Windows is not physical Windows 10 qualification.
+Schema v3 adds the persistent identity structures; v4 adds only password credential records. Key custody and the authenticated backup/restore lifecycle are unchanged. Adiantum still lacks authenticated active-page integrity and cryptographic anti-rollback. Production authentication/session security, trusted TLS, physical Windows 10, physical power-loss durability, representative low-resource hardware, source-provenance/notices, and binary-distribution gates remain open. Hosted Windows is not physical Windows 10 qualification.
 
 ## Phase 1B.3/1C.2 coverage and qualification
 
@@ -63,4 +63,4 @@ The cancellation test exposed that `Store.Transaction` wrapped canceled/deadline
 
 Phase 1B.3 candidate `a14037271e975e4b8a51b397263cdbcda2ee18bb` passed storage run `52362822085` and application/build/smoke run `52362822210`. Phase 1C.2 candidate `5ab672eeb20a02b992af94c7ef893a6a0208abc8` passed storage run `52370127012` and application/build/smoke run `52370127069`; the storage matrix reported actual Linux amd64, hosted Windows amd64 and Windows 386 test processes with `CGO_ENABLED=0`. The encrypted-store restart test closes and reopens the store and constructs a new service in the same process; it does not claim subprocess, process-termination, or power-loss qualification.
 
-Next proposal: Phase 1C.3 credential/authentication foundation in [`CREDENTIAL-AUTH-PLAN.md`](CREDENTIAL-AUTH-PLAN.md). It requires owner decisions and measured 2-GiB-class resource parameters; it is not implementation authorization.
+Next proposal: Phase 1C.3B authentication admission and session lifecycle in [`AUTH-ADMISSION-SESSION-PLAN.md`](AUTH-ADMISSION-SESSION-PLAN.md). It requires explicit owner decisions and separate transport/resource qualification; it is not implementation authorization.
