@@ -20,6 +20,15 @@ For each later decision append one compact entry:
 - Evidence: candidate `8a511a271749666c0e99eb8f467ee9dedfa012ff` passed exact-SHA storage run `52259051884` and Phase 0B application/build/smoke run `52259051893`; both reported that same head SHA. Storage qualification passed the locked dependency/license/parser checks, frontend checks/build, and Go matrix with `CGO_ENABLED=0` on Linux amd64, hosted Windows amd64 and Windows 386. The app workflow passed frontend/Go regression, Linux build/smoke, and Windows cross-builds. See `EVIDENCE.md` for limits and warning.
 - Next action: begin the proposed Phase 1A.1 composition/data-path and synthetic-isolation slice; keep real data unauthorized and do not implement catalog writes before the server-side actor/permission boundary.
 
+## DEC-1A.1 — application composition and synthetic isolation (2026-12-28)
+
+- Status: QUALIFIED for synthetic-only application composition on candidate `f6e0dc7e282d96bd366e4e059fde0b0ec09921b2`. Scope: typed runtime configuration, portable data-path validation, demo composition, and lifecycle ownership; no catalog or other business feature is included.
+- Contract: `internal/app` accepts only explicit demo mode for runtime; production, real-data and persistent execution modes fail closed. Default data resolves to `data` beside the executable, and the pure resolver accepts a future absolute custom path without creating it. Demo mode rejects persistent data-directory overrides.
+- Isolation: `Compose` does not initialize, open or unlock storage. The package-private synthetic fixture hook accepts only a marked generated temp installation separated from the resolved persistent path and constructs it with `keycustody.Open` in `StateLocked`. It is not called by CLI/server startup and exposes no Vault, key or transaction handle. `Application.Close` cancels/waits for the demo server and closes its owned Vault.
+- Qualification: test-only base `27f1b49836d7d89b02bb7e07e583f5d7fff3c42` failed at `go test` before implementation in run `52261159696`. Candidate `f6e0dc7e282d96bd366e4e059fde0b0ec09921b2` passed app workflow `52262193823` and storage workflow `52262218210`: frontend and app smoke/build passed, and the full CGO-free Go suite passed on Linux amd64, hosted Windows amd64 and hosted Windows 386. See `EVIDENCE.md` for exact scope.
+- Limits: fixtures and all database data remain synthetic. No persistent Vault is opened during normal startup; no business or authentication functionality is connected. Physical Windows 10, power-loss durability, real-data use, production readiness, binary distribution, trusted TLS, authorization/audit, source provenance and other existing gates remain open.
+- Next action: Phase 1B.1 — add the first central schema migration after version 1 for the minimal category/product catalog foundation, stable identifiers, exact integer prices and only necessary transactional persistence primitives. Do not implement catalog command flows in 1A.1.
+
 ## DEC-0B-CI — bounded GitHub Actions for the new project (2026-12-27)
 
 - Status: ACCEPTED; affected scope: Phase 0B Go foundation and `RESOURCE_POLICY.md` §§1–2, 5.
