@@ -1,4 +1,4 @@
-name: Phase 1C.2 persistent identity and catalog qualification
+name: Phase 1C.3A bounded password credential qualification
 
 on:
   push:
@@ -13,6 +13,7 @@ on:
       - 'internal/catalog/**'
       - 'internal/catalogservice/**'
       - 'internal/identity/**'
+      - 'internal/credential/**'
       - 'internal/money/**'
       - 'internal/keyenvelope/**'
       - 'internal/keycustody/**'
@@ -32,6 +33,7 @@ on:
       - 'internal/catalog/**'
       - 'internal/catalogservice/**'
       - 'internal/identity/**'
+      - 'internal/credential/**'
       - 'internal/money/**'
       - 'internal/keyenvelope/**'
       - 'internal/keycustody/**'
@@ -68,7 +70,7 @@ jobs:
              go mod tidy -diff > "$RUNNER_TEMP/go-mod-tidy.diff" 2>&1 && \
              go list -m all > "$RUNNER_TEMP/module-versions.txt" && \
              diff -q docs/engineering/storage-module-versions.txt "$RUNNER_TEMP/module-versions.txt" >/dev/null && \
-             go run github.com/google/go-licenses@v1.6.0 report ./internal/storage ./internal/authorization ./internal/catalog ./internal/catalogservice ./internal/identity ./internal/money ./internal/keyenvelope ./internal/keycustody ./internal/backup > "$RUNNER_TEMP/storage-third-party-licenses.csv" 2> "$RUNNER_TEMP/go-licenses.stderr" && \
+             go run github.com/google/go-licenses@v1.6.0 report ./internal/storage ./internal/authorization ./internal/catalog ./internal/catalogservice ./internal/identity ./internal/credential ./internal/money ./internal/keyenvelope ./internal/keycustody ./internal/backup > "$RUNNER_TEMP/storage-third-party-licenses.csv" 2> "$RUNNER_TEMP/go-licenses.stderr" && \
              diff -q docs/engineering/storage-third-party-licenses.csv "$RUNNER_TEMP/storage-third-party-licenses.csv" >/dev/null; then
             echo 'locked=true' >> "$GITHUB_OUTPUT"
           else
@@ -81,19 +83,19 @@ jobs:
           go mod tidy
           go mod verify
           go list -m all > docs/engineering/storage-module-versions.txt
-          go list -deps -f '{{.ImportPath}}' ./internal/storage ./internal/authorization ./internal/catalog ./internal/catalogservice ./internal/identity ./internal/money ./internal/keyenvelope ./internal/keycustody ./internal/backup > "$RUNNER_TEMP/linked-packages.txt"
+          go list -deps -f '{{.ImportPath}}' ./internal/storage ./internal/authorization ./internal/catalog ./internal/catalogservice ./internal/identity ./internal/credential ./internal/money ./internal/keyenvelope ./internal/keycustody ./internal/backup > "$RUNNER_TEMP/linked-packages.txt"
           if grep -Fxq 'github.com/ncruces/go-sqlite3-wasm/v6/parser' "$RUNNER_TEMP/linked-packages.txt"; then
             echo 'Optional create-table parser unexpectedly appears in the storage package graph.' >&2
             exit 1
           fi
           echo 'Optional create-table parser is absent from the storage package graph.'
-          go run github.com/google/go-licenses@v1.6.0 report ./internal/storage ./internal/authorization ./internal/catalog ./internal/catalogservice ./internal/identity ./internal/money ./internal/keyenvelope ./internal/keycustody ./internal/backup > docs/engineering/storage-third-party-licenses.csv
+          go run github.com/google/go-licenses@v1.6.0 report ./internal/storage ./internal/authorization ./internal/catalog ./internal/catalogservice ./internal/identity ./internal/credential ./internal/money ./internal/keyenvelope ./internal/keycustody ./internal/backup > docs/engineering/storage-third-party-licenses.csv
           test -s docs/engineering/storage-third-party-licenses.csv || { echo 'Storage dependency license inventory is empty.' >&2; exit 1; }
           awk -F, '$NF == "Unknown" && $1 != "github.com/Leonisaurov/punto-de-venta" && $1 != "github.com/ncruces/go-sqlite3-wasm/v6" { print "Unreviewed unknown license: " $1 > "/dev/stderr"; unknown = 1 } END { exit unknown }' docs/engineering/storage-third-party-licenses.csv
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.detect.outputs.locked == 'false'
         with:
-          name: phase-1c2-storage-dependency-bootstrap
+          name: phase-1c3a-storage-dependency-bootstrap
           path: |
             go.mod
             go.sum
@@ -106,16 +108,16 @@ jobs:
         shell: bash
         run: |
           go mod verify
-          go list -deps -f '{{.ImportPath}}' ./internal/storage ./internal/authorization ./internal/catalog ./internal/catalogservice ./internal/identity ./internal/money ./internal/keyenvelope ./internal/keycustody ./internal/backup > "$RUNNER_TEMP/linked-packages.txt"
+          go list -deps -f '{{.ImportPath}}' ./internal/storage ./internal/authorization ./internal/catalog ./internal/catalogservice ./internal/identity ./internal/credential ./internal/money ./internal/keyenvelope ./internal/keycustody ./internal/backup > "$RUNNER_TEMP/linked-packages.txt"
           if grep -Fxq 'github.com/ncruces/go-sqlite3-wasm/v6/parser' "$RUNNER_TEMP/linked-packages.txt"; then
             echo 'Optional create-table parser unexpectedly appears in the storage package graph.' >&2
             exit 1
           fi
           echo 'Optional create-table parser is absent from the storage package graph.'
-          go run github.com/google/go-licenses@v1.6.0 report ./internal/storage ./internal/authorization ./internal/catalog ./internal/catalogservice ./internal/identity ./internal/money ./internal/keyenvelope ./internal/keycustody ./internal/backup > "$RUNNER_TEMP/storage-third-party-licenses.csv"
+          go run github.com/google/go-licenses@v1.6.0 report ./internal/storage ./internal/authorization ./internal/catalog ./internal/catalogservice ./internal/identity ./internal/credential ./internal/money ./internal/keyenvelope ./internal/keycustody ./internal/backup > "$RUNNER_TEMP/storage-third-party-licenses.csv"
           awk -F, '$NF == "Unknown" && $1 != "github.com/Leonisaurov/punto-de-venta" && $1 != "github.com/ncruces/go-sqlite3-wasm/v6" { print "Unreviewed unknown license: " $1 > "/dev/stderr"; unknown = 1 } END { exit unknown }' "$RUNNER_TEMP/storage-third-party-licenses.csv"
           diff -u docs/engineering/storage-third-party-licenses.csv "$RUNNER_TEMP/storage-third-party-licenses.csv"
-          echo '### Phase 1C.2 persistent identity, catalog, and storage dependency lock and package graph' >> "$GITHUB_STEP_SUMMARY"
+          echo '### Phase 1C.3A credentials, identity, catalog, and storage dependency lock and package graph' >> "$GITHUB_STEP_SUMMARY"
           echo 'The checked-in Go module lock matches; the optional create-table parser is not linked.' >> "$GITHUB_STEP_SUMMARY"
           cat docs/engineering/storage-module-versions.txt >> "$GITHUB_STEP_SUMMARY"
 
@@ -140,7 +142,7 @@ jobs:
         run: npm run build
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: phase-1c2-embedded-frontend
+          name: phase-1c3a-embedded-frontend
           path: internal/webui/dist/site
           if-no-files-found: error
           retention-days: 1
@@ -174,13 +176,13 @@ jobs:
           cache: false
       - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
         with:
-          name: phase-1c2-embedded-frontend
+          name: phase-1c3a-embedded-frontend
           path: internal/webui/dist/site
       - name: Report execution target
         shell: bash
         run: |
           go env GOOS GOARCH CGO_ENABLED
-          go list -deps -test -f '{{if .Module}}{{.ImportPath}} {{.Module.Path}}@{{.Module.Version}}{{end}}' ./internal/storage ./internal/authorization ./internal/catalog ./internal/catalogservice ./internal/identity ./internal/money ./internal/keyenvelope ./internal/keycustody ./internal/backup | sed '/^$/d' | sort -u > "$RUNNER_TEMP/storage-package-graph.txt"
+          go list -deps -test -f '{{if .Module}}{{.ImportPath}} {{.Module.Path}}@{{.Module.Version}}{{end}}' ./internal/storage ./internal/authorization ./internal/catalog ./internal/catalogservice ./internal/identity ./internal/credential ./internal/money ./internal/keyenvelope ./internal/keycustody ./internal/backup | sed '/^$/d' | sort -u > "$RUNNER_TEMP/storage-package-graph.txt"
           if grep -Eq '^github.com/ncruces/go-sqlite3-wasm/v6/parser([[:space:]]|$)' "$RUNNER_TEMP/storage-package-graph.txt"; then
             echo 'Optional create-table parser unexpectedly appears in the storage test graph.' >&2
             exit 1
@@ -188,10 +190,24 @@ jobs:
           printf 'Storage test-package graph (%s):\n' '${{ matrix.target }}'
           cat "$RUNNER_TEMP/storage-package-graph.txt"
           {
-            echo '### ${{ matrix.target }} Phase 1C.2 identity, catalog, and storage test-package graph'
+            echo '### ${{ matrix.target }} Phase 1C.3A credential, identity, catalog, and storage test-package graph'
             cat "$RUNNER_TEMP/storage-package-graph.txt"
           } >> "$GITHUB_STEP_SUMMARY"
       - name: Verify lock and dependency checksums
         run: go mod tidy -diff && go mod verify
       - name: Run application, identity, catalog, storage, backup, and key-custody tests
         run: go test -mod=readonly -count=1 -v ./...
+      - name: Measure experimental Argon2id candidates on hosted Linux
+        if: matrix.target == 'linux-amd64'
+        shell: bash
+        run: |
+          go test -mod=readonly -c -o "$RUNNER_TEMP/credential.test" ./internal/credential
+          for profile in argon2id-19mib-t2-p1 argon2id-9mib-t4-p1; do
+            echo "Hosted comparative verification measurement: $profile"
+            export PVD_ARGON2_PROFILE="$profile"
+            /usr/bin/time -v "$RUNNER_TEMP/credential.test" -test.run '^TestArgon2CandidateMeasurement$' -test.v 2>&1 | tee "$RUNNER_TEMP/$profile-measurement.log"
+            {
+              echo "### Hosted Argon2id candidate measurement: $profile"
+              cat "$RUNNER_TEMP/$profile-measurement.log"
+            } >> "$GITHUB_STEP_SUMMARY"
+          done

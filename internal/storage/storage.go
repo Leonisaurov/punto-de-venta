@@ -15,7 +15,7 @@ import (
 
 const (
 	databaseKeySize      = 32
-	currentSchemaVersion = 3
+	currentSchemaVersion = 4
 )
 
 var (
@@ -283,6 +283,9 @@ func migrate(ctx context.Context, db *sql.DB) error {
 		case 2:
 			statements = schemaV3Migration
 			nextVersion = 3
+		case 3:
+			statements = schemaV4Migration
+			nextVersion = 4
 		default:
 			return ErrUnsupportedSchema
 		}
@@ -398,6 +401,41 @@ var schemaV3Migration = []string{
 		effect TEXT NOT NULL CHECK (typeof(effect) = 'text' AND effect IN ('allow', 'deny')),
 		PRIMARY KEY (actor_id, permission_id)
 	)`,
+}
+
+var schemaV4Migration = []string{
+	`CREATE TABLE actor_password_credentials (
+		credential_id TEXT NOT NULL PRIMARY KEY CHECK (typeof(credential_id) = 'text' AND length(credential_id) = 32 AND credential_id NOT GLOB '*[^0-9a-f]*'),
+		actor_id TEXT NOT NULL REFERENCES actors(actor_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		method TEXT NOT NULL CHECK (typeof(method) = 'text' AND length(trim(method)) > 0 AND method = trim(method)),
+		method_version INTEGER NOT NULL CHECK (typeof(method_version) = 'integer' AND method_version BETWEEN 1 AND 65535),
+		verifier_format_version INTEGER NOT NULL CHECK (typeof(verifier_format_version) = 'integer' AND verifier_format_version BETWEEN 1 AND 65535),
+		algorithm TEXT NOT NULL CHECK (typeof(algorithm) = 'text' AND length(trim(algorithm)) > 0 AND algorithm = trim(algorithm)),
+		algorithm_version INTEGER NOT NULL CHECK (typeof(algorithm_version) = 'integer' AND algorithm_version BETWEEN 1 AND 255),
+		profile_id TEXT NOT NULL CHECK (typeof(profile_id) = 'text' AND length(trim(profile_id)) BETWEEN 1 AND 64 AND profile_id = trim(profile_id)),
+		salt BLOB NOT NULL CHECK (typeof(salt) = 'blob' AND length(salt) BETWEEN 8 AND 64),
+		verifier BLOB NOT NULL CHECK (typeof(verifier) = 'blob' AND length(verifier) BETWEEN 16 AND 64),
+		time_cost INTEGER NOT NULL CHECK (typeof(time_cost) = 'integer' AND time_cost BETWEEN 1 AND 16),
+		memory_kib INTEGER NOT NULL CHECK (typeof(memory_kib) = 'integer' AND memory_kib BETWEEN 8192 AND 262144),
+		parallelism INTEGER NOT NULL CHECK (typeof(parallelism) = 'integer' AND parallelism BETWEEN 1 AND 8),
+		state TEXT NOT NULL CHECK (typeof(state) = 'text' AND state IN ('enabled', 'disabled', 'revoked')),
+		generation INTEGER NOT NULL CHECK (typeof(generation) = 'integer' AND generation > 0),
+		created_at TEXT NOT NULL CHECK (typeof(created_at) = 'text' AND length(trim(created_at)) > 0),
+		disabled_at TEXT CHECK (disabled_at IS NULL OR (typeof(disabled_at) = 'text' AND length(trim(disabled_at)) > 0)),
+		revoked_at TEXT CHECK (revoked_at IS NULL OR (typeof(revoked_at) = 'text' AND length(trim(revoked_at)) > 0)),
+		CHECK ((state = 'enabled' AND disabled_at IS NULL AND revoked_at IS NULL) OR (state = 'disabled' AND disabled_at IS NOT NULL AND revoked_at IS NULL) OR (state = 'revoked' AND disabled_at IS NULL AND revoked_at IS NOT NULL))
+	)`,
+	`CREATE UNIQUE INDEX actor_password_credentials_actor_method_unique ON actor_password_credentials(actor_id, method) WHERE state = 'enabled'`,
+	`CREATE UNIQUE INDEX actor_password_credentials_salt_unique ON actor_password_credentials(salt)`,
+	`CREATE INDEX actor_password_credentials_actor_lookup ON actor_password_credentials(actor_id, state)`,
+	`CREATE TRIGGER actor_password_credentials_identity_immutable BEFORE UPDATE OF credential_id, actor_id, method ON actor_password_credentials
+		WHEN NEW.credential_id <> OLD.credential_id OR NEW.actor_id <> OLD.actor_id OR NEW.method <> OLD.method BEGIN SELECT RAISE(ABORT, 'credential identity is immutable'); END`,
+	`CREATE TRIGGER actor_password_credentials_no_delete BEFORE DELETE ON actor_password_credentials
+		BEGIN SELECT RAISE(ABORT, 'credentials are disabled or revoked, not deleted'); END`,
+	`CREATE TRIGGER actor_password_credentials_revocation_terminal BEFORE UPDATE OF state ON actor_password_credentials
+		WHEN OLD.state = 'revoked' AND NEW.state <> 'revoked' BEGIN SELECT RAISE(ABORT, 'revoked credentials cannot be re-enabled'); END`,
+	`CREATE TRIGGER actor_password_credentials_generation_monotonic BEFORE UPDATE ON actor_password_credentials
+		WHEN NEW.generation <= OLD.generation BEGIN SELECT RAISE(ABORT, 'credential generation must increase'); END`,
 }
 
 func applyMigration(ctx context.Context, db *sql.DB, statements []string, nextVersion int) error {

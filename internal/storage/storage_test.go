@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 
 	_ "github.com/ncruces/go-sqlite3/driver"
 	_ "github.com/ncruces/go-sqlite3/vfs/adiantum"
@@ -456,6 +457,66 @@ func TestOpenMigratesEncryptedSchemaV3ToV4PreservingIdentityAndHistory(t *testin
 	closeStoreOnCleanup(t, store)
 	if version, err := store.SchemaVersion(ctx); err != nil || version != 4 {
 		t.Fatalf("schema version after repeated v4 open = %d, %v; want 4", version, err)
+	}
+}
+
+func TestStaleV3MigrationDoesNotReplayAfterAnotherOpenerAdvancesSchema(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "schema-v3-stale-opener.sqlite")
+	key := testKey(t)
+	fixture := createSchemaV3Fixture(t, path, key, false)
+	if err := fixture.Close(); err != nil {
+		t.Fatalf("close schema-v3 stale-opener fixture: %v", err)
+	}
+	store, err := Open(ctx, path, key)
+	if err != nil {
+		t.Fatalf("first opener migrates schema v3: %v", err)
+	}
+	closeStoreOnCleanup(t, store)
+	if err := applyMigration(ctx, store.db, schemaV4Migration, 4); err != nil {
+		t.Fatalf("stale opener should observe the already committed v4 migration: %v", err)
+	}
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 4 {
+		t.Fatalf("schema version after stale migration attempt = %d, %v; want 4", version, err)
+	}
+}
+
+func TestConcurrentOpenersMigrateSchemaV3Once(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	path := filepath.Join(t.TempDir(), "schema-v3-concurrent-open.sqlite")
+	key := testKey(t)
+	fixture := createSchemaV3Fixture(t, path, key, false)
+	if err := fixture.Close(); err != nil {
+		t.Fatalf("close schema-v3 concurrent-open fixture: %v", err)
+	}
+	const openerCount = 8
+	start := make(chan struct{})
+	errorsFound := make(chan error, openerCount)
+	for index := 0; index < openerCount; index++ {
+		go func() {
+			<-start
+			store, err := Open(ctx, path, key)
+			if err != nil {
+				errorsFound <- err
+				return
+			}
+			errorsFound <- store.Close()
+		}()
+	}
+	close(start)
+	for index := 0; index < openerCount; index++ {
+		if err := <-errorsFound; err != nil {
+			t.Fatalf("concurrent encrypted schema opener failed: %v", err)
+		}
+	}
+	store, err := Open(ctx, path, key)
+	if err != nil {
+		t.Fatalf("open schema after concurrent migrations: %v", err)
+	}
+	closeStoreOnCleanup(t, store)
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 4 {
+		t.Fatalf("schema version after concurrent migrations = %d, %v; want 4", version, err)
 	}
 }
 

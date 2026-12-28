@@ -23,8 +23,11 @@ const (
 	testRoleID                   = "0000000000000000000000000000000a"
 	testActor1                   = identity.ActorID("00000000000000000000000000000001")
 	testActor2                   = identity.ActorID("00000000000000000000000000000002")
+	testActor3                   = identity.ActorID("00000000000000000000000000000003")
 	testCredential1 CredentialID = "00000000000000000000000000000011"
 	testCredential2 CredentialID = "00000000000000000000000000000012"
+	testCredential3 CredentialID = "00000000000000000000000000000013"
+	testCredential4 CredentialID = "00000000000000000000000000000014"
 	testPassword                 = "synthetic-password phrase for tests"
 )
 
@@ -111,6 +114,105 @@ func TestIdenticalPasswordsReceiveUniqueSalts(t *testing.T) {
 	}
 }
 
+func TestCredentialIdentityForeignKeyAndSaltConstraints(t *testing.T) {
+	ctx := context.Background()
+	store, _, _ := newEncryptedStore(t)
+	seedActors(t, store, testActor1, testActor2, testActor3)
+	seedCredential(t, store, testActor1, testCredential1, "enabled")
+	for _, query := range []string{
+		`UPDATE actor_password_credentials SET credential_id = ? WHERE credential_id = ?`,
+		`UPDATE actor_password_credentials SET actor_id = ? WHERE credential_id = ?`,
+		`DELETE FROM actor_password_credentials WHERE credential_id = ?`,
+	} {
+		if err := store.Transaction(ctx, func(tx *sql.Tx) error {
+			var err error
+			switch query {
+			case `UPDATE actor_password_credentials SET credential_id = ? WHERE credential_id = ?`:
+				_, err = tx.ExecContext(ctx, query, testCredential2.String(), testCredential1.String())
+			case `UPDATE actor_password_credentials SET actor_id = ? WHERE credential_id = ?`:
+				_, err = tx.ExecContext(ctx, query, testActor2.String(), testCredential1.String())
+			default:
+				_, err = tx.ExecContext(ctx, query, testCredential1.String())
+			}
+			return err
+		}); err == nil {
+			t.Fatalf("credential identity/history constraint did not reject %q", query)
+		}
+	}
+	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO actor_password_credentials (credential_id, actor_id, method, method_version, verifier_format_version, algorithm, algorithm_version, profile_id, salt, verifier, time_cost, memory_kib, parallelism, state, generation, created_at) VALUES (?, ?, 'password', 1, 1, 'argon2id', 19, ?, ?, ?, 2, 19456, 1, 'enabled', 1, '2026-12-28T00:00:00Z')`, testCredential2.String(), testActor1.String(), string(CandidateOWASP19MiB), testSalt(testCredential2), testVerifierBytes())
+		return err
+	}); err == nil {
+		t.Fatal("database accepted a second enabled password credential for one actor")
+	}
+	seedCredential(t, store, testActor2, testCredential2, "enabled")
+	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO actor_password_credentials (credential_id, actor_id, method, method_version, verifier_format_version, algorithm, algorithm_version, profile_id, salt, verifier, time_cost, memory_kib, parallelism, state, generation, created_at) VALUES (?, ?, 'password', 1, 1, 'argon2id', 19, ?, ?, ?, 2, 19456, 1, 'enabled', 1, '2026-12-28T00:00:00Z')`, testCredential3.String(), testActor3.String(), string(CandidateOWASP19MiB), testSalt(testCredential1), testVerifierBytes())
+		return err
+	}); err == nil {
+		t.Fatal("database accepted a duplicate password salt")
+	}
+	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO actor_password_credentials (credential_id, actor_id, method, method_version, verifier_format_version, algorithm, algorithm_version, profile_id, salt, verifier, time_cost, memory_kib, parallelism, state, generation, created_at) VALUES (?, ?, 'password', 1, 1, 'argon2id', 19, ?, ?, ?, 2, 19456, 1, 'enabled', 1, '2026-12-28T00:00:00Z')`, testCredential4.String(), "00000000000000000000000000000099", string(CandidateOWASP19MiB), testSalt(testCredential4), testVerifierBytes())
+		return err
+	}); err == nil {
+		t.Fatal("database accepted a credential for a nonexistent actor")
+	}
+	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE actor_password_credentials SET verifier = verifier WHERE credential_id = ?`, testCredential1.String())
+		return err
+	}); err == nil {
+		t.Fatal("database accepted a credential update without advancing its generation")
+	}
+	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE actor_password_credentials SET state = 'revoked', revoked_at = '2026-12-28T00:00:00Z', generation = generation + 1 WHERE credential_id = ?`, testCredential1.String())
+		return err
+	}); err != nil {
+		t.Fatalf("revoke synthetic credential: %v", err)
+	}
+	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE actor_password_credentials SET state = 'enabled', revoked_at = NULL, generation = generation + 1 WHERE credential_id = ?`, testCredential1.String())
+		return err
+	}); err == nil {
+		t.Fatal("database accepted re-enabling a revoked credential")
+	}
+}
+
+func TestReplaceCannotRestoreRevokedCredential(t *testing.T) {
+	ctx := context.Background()
+	store, _, _ := newEncryptedStore(t)
+	seedActors(t, store, testActor1)
+	seedCredential(t, store, testActor1, testCredential1, "revoked")
+	err := store.Transaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT OR REPLACE INTO actor_password_credentials (credential_id, actor_id, method, method_version, verifier_format_version, algorithm, algorithm_version, profile_id, salt, verifier, time_cost, memory_kib, parallelism, state, generation, created_at) VALUES (?, ?, 'password', 1, 1, 'argon2id', 19, ?, ?, ?, 2, 19456, 1, 'enabled', 2, '2026-12-28T00:00:00Z')`, testCredential1.String(), testActor1.String(), string(CandidateOWASP19MiB), testSalt(testCredential2), testVerifierBytes())
+		return err
+	})
+	if err == nil {
+		t.Fatal("INSERT OR REPLACE restored a terminally revoked credential")
+	}
+	var state string
+	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT state FROM actor_password_credentials WHERE credential_id = ?`, testCredential1.String()).Scan(&state)
+	}); err != nil {
+		t.Fatalf("read credential state after rejected replacement: %v", err)
+	}
+	if state != "revoked" {
+		t.Fatalf("credential state after replacement attempt = %q; want revoked", state)
+	}
+}
+
+func TestVerifierRequiresAnExplicitReviewedCandidateAndFiniteLimits(t *testing.T) {
+	store, _, _ := newEncryptedStore(t)
+	if _, err := NewVerifier(store, ProfileID("unreviewed-default"), 1, 1); !errors.Is(err, ErrInvalidProfile) {
+		t.Fatalf("unreviewed profile constructor error = %v; want ErrInvalidProfile", err)
+	}
+	for _, limits := range [][2]int{{0, 0}, {5, 0}, {1, -1}, {1, 9}} {
+		if _, err := NewVerifier(store, CandidateOWASP19MiB, limits[0], limits[1]); !errors.Is(err, ErrInvalidVerifier) {
+			t.Fatalf("unbounded KDF limit %v constructor error = %v; want ErrInvalidVerifier", limits, err)
+		}
+	}
+}
+
 func TestMissingDisabledAndDisabledActorCredentialsFailGenerically(t *testing.T) {
 	ctx := context.Background()
 	store, _, _ := newEncryptedStore(t)
@@ -178,7 +280,7 @@ func TestMalformedCredentialVersionsAndParametersFailBeforeKDF(t *testing.T) {
 	for _, mutation := range mutations {
 		t.Run(mutation.name, func(t *testing.T) {
 			if err := store.Transaction(ctx, func(tx *sql.Tx) error {
-				_, err := tx.ExecContext(ctx, mutation.query+` WHERE credential_id = ?`, testCredential1.String())
+				_, err := tx.ExecContext(ctx, mutation.query+`, generation = generation + 1 WHERE credential_id = ?`, testCredential1.String())
 				return err
 			}); err != nil {
 				t.Fatalf("persist malformed synthetic credential record: %v", err)
@@ -195,7 +297,7 @@ func TestMalformedCredentialVersionsAndParametersFailBeforeKDF(t *testing.T) {
 		})
 	}
 	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `INSERT INTO actor_password_credentials (credential_id, actor_id, method, method_version, verifier_format_version, algorithm, algorithm_version, profile_id, salt, verifier, time_cost, memory_kib, parallelism, state, generation, created_at) VALUES (?, ?, 'password', 1, 1, 'argon2id', 19, ?, ?, ?, 2, 262145, 1, 'enabled', 1, '2026-12-28T00:00:00Z')`, "00000000000000000000000000000013", testActor1.String(), string(CandidateOWASP19MiB), bytes.Repeat([]byte{1}, saltSize), testVerifierBytes())
+		_, err := tx.ExecContext(ctx, `INSERT INTO actor_password_credentials (credential_id, actor_id, method, method_version, verifier_format_version, algorithm, algorithm_version, profile_id, salt, verifier, time_cost, memory_kib, parallelism, state, generation, created_at) VALUES (?, ?, 'password', 1, 1, 'argon2id', 19, ?, ?, ?, 2, 262145, 1, 'enabled', 1, '2026-12-28T00:00:00Z')`, testCredential3.String(), testActor2.String(), string(CandidateOWASP19MiB), testSalt(testCredential3), testVerifierBytes())
 		return err
 	}); err == nil {
 		t.Fatal("database accepted KDF parameters above its hard resource bound")
@@ -293,6 +395,66 @@ func TestVerificationAdmissionBoundsActiveAndQueuedWork(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("active verification did not finish after releasing the KDF")
+	}
+}
+
+func TestProcessWideAdmissionBoundsMultipleVerifierInstances(t *testing.T) {
+	ctx := context.Background()
+	store, _, _ := newEncryptedStore(t)
+	seedActors(t, store, testActor1)
+	seedCredential(t, store, testActor1, testCredential1, "enabled")
+	first, err := NewVerifier(store, CandidateOWASP19MiB, 4, 8)
+	if err != nil {
+		t.Fatalf("construct first process verifier: %v", err)
+	}
+	second, err := NewVerifier(store, CandidateOWASP19MiB, 4, 8)
+	if err != nil {
+		t.Fatalf("construct second process verifier: %v", err)
+	}
+	started := make(chan struct{}, maxConcurrentKDFs)
+	release := make(chan struct{})
+	var releaseOnce sync.Once
+	releaseKDF := func() { releaseOnce.Do(func() { close(release) }) }
+	defer releaseKDF()
+	blockedDerive := func([]byte, []byte, uint32, uint32, uint8, uint32) []byte {
+		started <- struct{}{}
+		<-release
+		return testVerifierBytes()
+	}
+	first.derive = blockedDerive
+	second.derive = blockedDerive
+	results := make(chan error, maxConcurrentKDFs+maxQueuedVerifications)
+	for index := 0; index < maxConcurrentKDFs+maxQueuedVerifications; index++ {
+		verifier := first
+		if index%2 != 0 {
+			verifier = second
+		}
+		go func(verifier *Verifier) {
+			_, err := verifier.VerifyPassword(ctx, testCredential1, testPassword)
+			results <- err
+		}(verifier)
+	}
+	for index := 0; index < maxConcurrentKDFs; index++ {
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("process-wide active KDF limit was not reached")
+		}
+	}
+	waitForProcessAdmissionCount(t, maxConcurrentKDFs+maxQueuedVerifications)
+	if _, err := first.VerifyPassword(ctx, testCredential1, testPassword); !errors.Is(err, ErrVerificationBusy) {
+		t.Fatalf("verification beyond process-wide admission bound error = %v; want ErrVerificationBusy", err)
+	}
+	releaseKDF()
+	for index := 0; index < maxConcurrentKDFs+maxQueuedVerifications; index++ {
+		select {
+		case err := <-results:
+			if err != nil {
+				t.Fatalf("admitted process-wide verification error = %v; want success", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("admitted process-wide verification did not finish")
+		}
 	}
 }
 
@@ -464,7 +626,7 @@ func seedCredential(t *testing.T, store *storage.Store, actorID identity.ActorID
 		disabledAt = "2026-12-28T00:00:00Z"
 	}
 	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `INSERT INTO actor_password_credentials (credential_id, actor_id, method, method_version, verifier_format_version, algorithm, algorithm_version, profile_id, salt, verifier, time_cost, memory_kib, parallelism, state, generation, created_at, disabled_at, revoked_at) VALUES (?, ?, 'password', 1, 1, 'argon2id', 19, ?, ?, ?, 2, 19456, 1, ?, 1, '2026-12-28T00:00:00Z', ?, ?)`, credentialID.String(), actorID.String(), string(CandidateOWASP19MiB), bytes.Repeat([]byte{7}, saltSize), testVerifierBytes(), state, disabledAt, revokedAt)
+		_, err := tx.ExecContext(ctx, `INSERT INTO actor_password_credentials (credential_id, actor_id, method, method_version, verifier_format_version, algorithm, algorithm_version, profile_id, salt, verifier, time_cost, memory_kib, parallelism, state, generation, created_at, disabled_at, revoked_at) VALUES (?, ?, 'password', 1, 1, 'argon2id', 19, ?, ?, ?, 2, 19456, 1, ?, 1, '2026-12-28T00:00:00Z', ?, ?)`, credentialID.String(), actorID.String(), string(CandidateOWASP19MiB), testSalt(credentialID), testVerifierBytes(), state, disabledAt, revokedAt)
 		return err
 	}); err != nil {
 		t.Fatalf("seed synthetic credential record: %v", err)
@@ -484,9 +646,15 @@ func testVerifierBytes() []byte {
 	return bytes.Repeat([]byte{0x42}, verifierSize)
 }
 
+func testSalt(credentialID CredentialID) []byte {
+	salt := bytes.Repeat([]byte{0x07}, saltSize)
+	copy(salt, []byte(credentialID.String()[16:]))
+	return salt
+}
+
 func resetCredentialRecord(ctx context.Context, store *storage.Store) error {
 	return store.Transaction(ctx, func(tx *sql.Tx) error {
-		_, err := tx.ExecContext(ctx, `UPDATE actor_password_credentials SET method = 'password', method_version = 1, verifier_format_version = 1, algorithm = 'argon2id', algorithm_version = 19, profile_id = ?, salt = ?, verifier = ?, time_cost = 2, memory_kib = 19456, parallelism = 1 WHERE credential_id = ?`, string(CandidateOWASP19MiB), bytes.Repeat([]byte{7}, saltSize), testVerifierBytes(), testCredential1.String())
+		_, err := tx.ExecContext(ctx, `UPDATE actor_password_credentials SET method = 'password', method_version = 1, verifier_format_version = 1, algorithm = 'argon2id', algorithm_version = 19, profile_id = ?, salt = ?, verifier = ?, time_cost = 2, memory_kib = 19456, parallelism = 1, generation = generation + 1 WHERE credential_id = ?`, string(CandidateOWASP19MiB), bytes.Repeat([]byte{7}, saltSize), testVerifierBytes(), testCredential1.String())
 		return err
 	})
 }
@@ -501,6 +669,18 @@ func waitForAdmissionCount(t *testing.T, verifier *Verifier, want int) {
 		time.Sleep(time.Millisecond)
 	}
 	t.Fatalf("verification admission count = %d; want %d", len(verifier.admissions), want)
+}
+
+func waitForProcessAdmissionCount(t *testing.T, want int) {
+	t.Helper()
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if len(processKDFAdmissions) == want {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatalf("process-wide admission count = %d; want %d", len(processKDFAdmissions), want)
 }
 
 func assertSecretAbsentFromArtifacts(t *testing.T, path, secret string) {
