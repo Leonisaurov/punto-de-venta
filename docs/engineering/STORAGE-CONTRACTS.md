@@ -1,6 +1,6 @@
 # Phase 0C.8 — storage foundation contracts and Phase 1 entry
 
-This document records the reviewed synthetic-only contracts among `internal/storage`, `internal/keyenvelope`, `internal/keycustody`, and `internal/backup`. The existing implementations remain unchanged. The consolidation candidate's hosted qualification is pending; this is not production readiness, real-data authorization, or binary-distribution clearance.
+This document records the reviewed synthetic-only contracts among `internal/storage`, `internal/keyenvelope`, `internal/keycustody`, and `internal/backup`. The existing implementations remain unchanged. Candidate `8a511a271749666c0e99eb8f467ee9dedfa012ff` passed exact-SHA storage run `52259051884` and application/build/smoke run `52259051893`; therefore the storage foundation is qualified for synthetic business-domain development. This is not production readiness, real-data authorization, or binary-distribution clearance; evidence and limits are in `EVIDENCE.md`.
 
 ## Package boundaries and dependency direction
 

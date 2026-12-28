@@ -13,11 +13,12 @@ For each later decision append one compact entry:
 
 ## DEC-0C.8 — storage foundation contract consolidation (2026-12-28)
 
-- Status: review complete; hosted qualification pending. Scope: package responsibilities, dependency direction, error and lifecycle contracts, migration/transaction ownership, backup sequence and restore behavior, and preparation for synthetic Phase 1 work. No production code, dependency, or runtime behavior changed.
+- Status: QUALIFIED for synthetic business-domain development. Scope: package responsibilities, dependency direction, error and lifecycle contracts, migration/transaction ownership, backup sequence and restore behavior, and preparation for Phase 1. No production code, dependency, or runtime behavior changed.
 - Contract: `docs/engineering/STORAGE-CONTRACTS.md` records that `internal/storage` centrally owns `user_version` and migrations; application services own one transaction per business operation; `keycustody.Vault` owns the open store/key lifecycle; and callers supply backup sequence/freshness knowledge. Adiantum page authentication, trusted anti-rollback, and production limits are not claimed.
 - Review: the existing `TestVaultBackupAndPortableRestore` is the single integration flow; no package-boundary defect requiring a source fix was found. Corrected the stale 0C.7 prose to retain failed-candidate history while stating the later passing candidate is qualified. The isolated 64 MiB/64 KiB limits remain test bounds.
-- Phase 1 proposal: catalog-first, ordered slices are recorded in `STORAGE-CONTRACTS.md`; do not start implementation until this consolidation candidate passes existing bounded hosted workflows.
-- Next action: publish the reviewed documentation candidate and dispatch the existing storage and Phase 0B workflows; add exact candidate SHA/run IDs and change this decision to QUALIFIED only after both pass.
+- Phase 1 proposal: catalog-first, ordered slices are recorded in `STORAGE-CONTRACTS.md`; this candidate passed the existing bounded hosted workflows, so the storage foundation is qualified for synthetic domain work. This does not start Phase 1 implementation by itself.
+- Evidence: candidate `8a511a271749666c0e99eb8f467ee9dedfa012ff` passed exact-SHA storage run `52259051884` and Phase 0B application/build/smoke run `52259051893`; both reported that same head SHA. Storage qualification passed the locked dependency/license/parser checks, frontend checks/build, and Go matrix with `CGO_ENABLED=0` on Linux amd64, hosted Windows amd64 and Windows 386. The app workflow passed frontend/Go regression, Linux build/smoke, and Windows cross-builds. See `EVIDENCE.md` for limits and warning.
+- Next action: begin the proposed Phase 1A.1 composition/data-path and synthetic-isolation slice; keep real data unauthorized and do not implement catalog writes before the server-side actor/permission boundary.
 
 ## DEC-0B-CI — bounded GitHub Actions for the new project (2026-12-27)
 
