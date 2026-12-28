@@ -150,13 +150,19 @@ func TestMigrationIsAtomicAndRepeatedOpenIsIdempotent(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "migration.sqlite")
 	key := testKey(t)
 	fixture := openFixture(t, path, key, "rwc")
-	if _, err := fixture.ExecContext(ctx, `CREATE TABLE storage_metadata (payload TEXT NOT NULL)`); err != nil {
-		t.Fatalf("create intentional migration conflict: %v", err)
+	if _, err := fixture.ExecContext(ctx, `CREATE TABLE storage_metadata (id INTEGER PRIMARY KEY CHECK (id = 1), payload TEXT NOT NULL)`); err != nil {
+		t.Fatalf("create schema-v1 metadata with preservation sentinel: %v", err)
 	}
-	if _, err := fixture.ExecContext(ctx, `INSERT INTO storage_metadata (payload) VALUES (?)`, testSentinel); err != nil {
+	if _, err := fixture.ExecContext(ctx, `INSERT INTO storage_metadata (id, payload) VALUES (1, ?)`, testSentinel); err != nil {
 		t.Fatalf("insert preexisting synthetic data: %v", err)
 	}
-	if _, err := fixture.ExecContext(ctx, `PRAGMA user_version = 0`); err != nil {
+	if _, err := fixture.ExecContext(ctx, `CREATE TABLE categories (payload TEXT NOT NULL)`); err != nil {
+		t.Fatalf("create intentional schema-v1 migration conflict: %v", err)
+	}
+	if _, err := fixture.ExecContext(ctx, `INSERT INTO categories (payload) VALUES (?)`, testSentinel); err != nil {
+		t.Fatalf("insert migration conflict sentinel: %v", err)
+	}
+	if _, err := fixture.ExecContext(ctx, `PRAGMA user_version = 1`); err != nil {
 		t.Fatalf("set pre-migration schema version: %v", err)
 	}
 	if err := fixture.Close(); err != nil {
@@ -177,10 +183,14 @@ func TestMigrationIsAtomicAndRepeatedOpenIsIdempotent(t *testing.T) {
 		t.Fatalf("preexisting row after failed migration = %q, %v", got, err)
 	}
 	var version int
-	if err := fixture.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil || version != 0 {
-		t.Fatalf("schema version after failed migration = %d, %v; want 0", version, err)
+	if err := fixture.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil || version != 1 {
+		t.Fatalf("schema version after failed migration = %d, %v; want 1", version, err)
 	}
-	if _, err := fixture.ExecContext(ctx, `DROP TABLE storage_metadata`); err != nil {
+	var conflictPayload string
+	if err := fixture.QueryRowContext(ctx, `SELECT payload FROM categories`).Scan(&conflictPayload); err != nil || conflictPayload != testSentinel {
+		t.Fatalf("preexisting migration conflict after rollback = %q, %v", conflictPayload, err)
+	}
+	if _, err := fixture.ExecContext(ctx, `DROP TABLE categories`); err != nil {
 		t.Fatalf("remove only the test's migration conflict: %v", err)
 	}
 	if err := fixture.Close(); err != nil {
@@ -215,6 +225,35 @@ func TestMigrationIsAtomicAndRepeatedOpenIsIdempotent(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatalf("verify migration ran once: %v", err)
+	}
+}
+
+func TestOpenRejectsUninitializedSchemaZeroWithoutInitializingIt(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "uninitialized-schema.sqlite")
+	key := testKey(t)
+	fixture := openFixture(t, path, key, "rwc")
+	if _, err := fixture.ExecContext(ctx, `PRAGMA user_version = 0`); err != nil {
+		t.Fatalf("mark encrypted empty fixture schema v0: %v", err)
+	}
+	if err := fixture.Close(); err != nil {
+		t.Fatalf("close uninitialized fixture: %v", err)
+	}
+	before := snapshotArtifacts(t, path)
+	if _, err := Open(ctx, path, key); !errors.Is(err, ErrInvalidDatabase) {
+		t.Fatalf("open uninitialized schema-v0 database error = %v; want ErrInvalidDatabase", err)
+	}
+	if after := snapshotArtifacts(t, path); !equalSnapshots(before, after) {
+		t.Fatal("opening an uninitialized schema-v0 database modified its artifacts")
+	}
+	fixture = openFixture(t, path, key, "rw")
+	defer fixture.Close()
+	var version, tables int
+	if err := fixture.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil || version != 0 {
+		t.Fatalf("schema version after rejected open = %d, %v; want 0", version, err)
+	}
+	if err := fixture.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table'`).Scan(&tables); err != nil || tables != 0 {
+		t.Fatalf("tables after rejected open = %d, %v; want 0", tables, err)
 	}
 }
 

@@ -87,7 +87,7 @@ func Create(ctx context.Context, path string, key []byte) (*Store, error) {
 		return nil, ErrDatabaseCreate
 	}
 
-	store, err := openDatabase(ctx, absolute, key)
+	store, err := openDatabase(ctx, absolute, key, true)
 	if err != nil {
 		removeCreatedFile(absolute, createdInfo)
 		return nil, err
@@ -112,7 +112,7 @@ func Open(ctx context.Context, path string, key []byte) (*Store, error) {
 	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 || info.Size() == 0 {
 		return nil, ErrInvalidDatabase
 	}
-	return openDatabase(ctx, absolute, key)
+	return openDatabase(ctx, absolute, key, false)
 }
 
 // SchemaVersion returns the committed SQLite user_version for this store.
@@ -225,7 +225,7 @@ func validateInputs(ctx context.Context, path string, key []byte) error {
 	return nil
 }
 
-func openDatabase(ctx context.Context, path string, key []byte) (*Store, error) {
+func openDatabase(ctx context.Context, path string, key []byte, allowUninitialized bool) (*Store, error) {
 	db, err := sql.Open("sqlite3", dataSourceName(path, key))
 	if err != nil {
 		return nil, ErrInvalidDatabase
@@ -252,7 +252,7 @@ func openDatabase(ctx context.Context, path string, key []byte) (*Store, error) 
 		_ = db.Close()
 		return nil, ErrInvalidDatabase
 	}
-	if err := migrate(ctx, db); err != nil {
+	if err := migrate(ctx, db, allowUninitialized); err != nil {
 		_ = db.Close()
 		return nil, err
 	}
@@ -264,7 +264,7 @@ func openDatabase(ctx context.Context, path string, key []byte) (*Store, error) 
 	return store, nil
 }
 
-func migrate(ctx context.Context, db *sql.DB) error {
+func migrate(ctx context.Context, db *sql.DB, allowUninitialized bool) error {
 	select {
 	case migrationLock <- struct{}{}:
 		defer func() { <-migrationLock }()
@@ -277,6 +277,9 @@ func migrate(ctx context.Context, db *sql.DB) error {
 	}
 	if version < 0 || version > currentSchemaVersion {
 		return ErrUnsupportedSchema
+	}
+	if version == 0 && !allowUninitialized {
+		return ErrInvalidDatabase
 	}
 	for version < currentSchemaVersion {
 		var statements []string
