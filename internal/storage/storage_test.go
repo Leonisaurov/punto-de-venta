@@ -36,8 +36,8 @@ func TestCreateTransactionPersistenceAndEncryptedArtifact(t *testing.T) {
 		t.Fatalf("create encrypted store: %v", err)
 	}
 	closeStoreOnCleanup(t, store)
-	if version, err := store.SchemaVersion(ctx); err != nil || version != 5 {
-		t.Fatalf("initial schema version = %d, %v; want 5", version, err)
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 6 {
+		t.Fatalf("initial schema version = %d, %v; want 6", version, err)
 	}
 	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `CREATE TABLE synthetic_records (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)`); err != nil {
