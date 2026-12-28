@@ -9,8 +9,10 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"runtime"
@@ -27,7 +29,76 @@ const sentinel = "PVD-SYNTHETIC-ENCRYPTION-SENTINEL-7c9f14b2"
 
 func TestMain(m *testing.M) {
 	fmt.Printf("TEST_PROCESS GOOS=%s GOARCH=%s\n", runtime.GOOS, runtime.GOARCH)
+	if os.Getenv("PVD_SQLITE_INTERRUPTED_WRITER") == "1" {
+		os.Exit(runInterruptedWriter())
+	}
 	os.Exit(m.Run())
+}
+
+func runInterruptedWriter() int {
+	fail := func(format string, args ...any) int {
+		fmt.Fprintf(os.Stderr, format+"\n", args...)
+		return 1
+	}
+	encodedKey, err := io.ReadAll(os.Stdin)
+	if err != nil {
+		return fail("read ephemeral writer key from stdin: %v", err)
+	}
+	key, err := hex.DecodeString(strings.TrimSpace(string(encodedKey)))
+	if err != nil {
+		return fail("decode ephemeral writer key")
+	}
+	path := os.Getenv("PVD_SQLITE_WRITER_DB")
+	readyPath := os.Getenv("PVD_SQLITE_WRITER_READY")
+	expectedHash, err := hex.DecodeString(os.Getenv("PVD_SQLITE_WRITER_ORIGINAL_SHA256"))
+	if err != nil || len(expectedHash) != sha256.Size || path == "" || readyPath == "" {
+		return fail("writer recovery helper received incomplete fixture metadata")
+	}
+	db, err := sql.Open("sqlite3", dataSourceName(path, key, "rw"))
+	if err != nil {
+		return fail("open encrypted writer fixture: %v", err)
+	}
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	if err := db.Ping(); err != nil {
+		return fail("connect encrypted writer fixture: %v", err)
+	}
+	var mode string
+	if err := db.QueryRow(`PRAGMA journal_mode=DELETE`).Scan(&mode); err != nil || !strings.EqualFold(mode, "delete") {
+		return fail("select rollback journal mode: %v", err)
+	}
+	for _, pragma := range []string{`PRAGMA synchronous=FULL`, `PRAGMA cache_size=1`, `PRAGMA cache_spill=ON`} {
+		if _, err := db.Exec(pragma); err != nil {
+			return fail("configure controlled writer durability: %v", err)
+		}
+	}
+	tx, err := db.BeginTx(context.Background(), nil)
+	if err != nil {
+		return fail("begin uncommitted writer transaction: %v", err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`UPDATE records SET payload=? WHERE id=1`, "uncommitted-"+strings.Repeat("u", 2*1024*1024)); err != nil {
+		return fail("write controlled uncommitted payload: %v", err)
+	}
+	journal, err := os.ReadFile(path + "-journal")
+	if err != nil || len(journal) == 0 {
+		return fail("writer did not create a nonempty rollback journal: %v", err)
+	}
+	if bytes.Contains(journal, []byte(sentinel)) {
+		return fail("synthetic plaintext sentinel appeared in the rollback journal")
+	}
+	currentFile, err := os.ReadFile(path)
+	if err != nil {
+		return fail("read database during uncommitted write: %v", err)
+	}
+	currentHash := sha256.Sum256(currentFile)
+	if bytes.Equal(currentHash[:], expectedHash) {
+		return fail("uncommitted writer did not spill modified database pages to disk")
+	}
+	if err := os.WriteFile(readyPath, []byte("ready"), 0o600); err != nil {
+		return fail("signal writer readiness: %v", err)
+	}
+	select {}
 }
 
 func TestEncryptedTransactionsReopenAndIntegrity(t *testing.T) {
@@ -477,6 +548,131 @@ func TestTemporarySQLiteStorageIsObservedInPrivateDirectory(t *testing.T) {
 	}
 	if err := tx.Rollback(); err != nil {
 		t.Fatalf("rollback temporary storage workload: %v", err)
+	}
+	assertSentinelAbsent(t, artifactPaths(dbPath)...)
+}
+
+func TestInterruptedWriterRecovery(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("controlled process-interruption recovery runs on hosted Linux only")
+	}
+	root := t.TempDir()
+	dbPath := filepath.Join(root, "interrupted.sqlite")
+	readyPath := filepath.Join(root, "writer-ready")
+	key := newKey(t)
+	db := openDatabase(t, dbPath, key, "rwc")
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE records (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)`); err != nil {
+		t.Fatalf("create recovery fixture schema: %v", err)
+	}
+	const originalPayload = sentinel + "-pre-interruption"
+	if _, err := db.Exec(`INSERT INTO records (payload) VALUES (?)`, originalPayload); err != nil {
+		t.Fatalf("write committed recovery fixture: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close recovery fixture before child writer: %v", err)
+	}
+	originalFile, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatalf("read recovery fixture before child writer: %v", err)
+	}
+	originalHash := sha256.Sum256(originalFile)
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatalf("locate current test executable: %v", err)
+	}
+	cmd := exec.Command(executable)
+	cmd.Env = append(os.Environ(),
+		"PVD_SQLITE_INTERRUPTED_WRITER=1",
+		"PVD_SQLITE_WRITER_DB="+dbPath,
+		"PVD_SQLITE_WRITER_READY="+readyPath,
+		"PVD_SQLITE_WRITER_ORIGINAL_SHA256="+hex.EncodeToString(originalHash[:]),
+	)
+	cmd.Stdin = bytes.NewReader([]byte(hex.EncodeToString(key)))
+	var childStdout, childStderr bytes.Buffer
+	cmd.Stdout = &childStdout
+	cmd.Stderr = &childStderr
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start isolated writer process: %v", err)
+	}
+	waitCh := make(chan error, 1)
+	go func() { waitCh <- cmd.Wait() }()
+	waitFinished := false
+	defer func() {
+		if !waitFinished {
+			_ = cmd.Process.Kill()
+			<-waitCh
+		}
+	}()
+
+	ticker := time.NewTicker(10 * time.Millisecond)
+	defer ticker.Stop()
+	deadline := time.NewTimer(15 * time.Second)
+	defer deadline.Stop()
+	ready := false
+	for !ready {
+		select {
+		case waitErr := <-waitCh:
+			waitFinished = true
+			t.Fatalf("writer process exited before preparing its interrupted transaction: %v; stdout=%s stderr=%s", waitErr, childStdout.String(), childStderr.String())
+		case <-ticker.C:
+			_, err := os.Stat(readyPath)
+			ready = err == nil
+		case <-deadline.C:
+			_ = cmd.Process.Kill()
+			<-waitCh
+			waitFinished = true
+			t.Fatal("writer process did not prepare a durable uncommitted write within 15 seconds")
+		}
+	}
+
+	journalPath := dbPath + "-journal"
+	journal, err := os.ReadFile(journalPath)
+	if err != nil || len(journal) == 0 {
+		t.Fatalf("writer did not leave a nonempty rollback journal before interruption: %v", err)
+	}
+	if bytes.Contains(journal, []byte(sentinel)) {
+		t.Fatal("synthetic plaintext sentinel appeared in the interrupted rollback journal")
+	}
+	interruptedFile, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatalf("read database pages before interrupting writer: %v", err)
+	}
+	if bytes.Equal(interruptedFile, originalFile) {
+		t.Fatal("uncommitted write did not spill modified database pages to disk; recovery path was not exercised")
+	}
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatalf("interrupt writer process: %v", err)
+	}
+	waitErr := <-waitCh
+	waitFinished = true
+	if waitErr == nil || !strings.Contains(waitErr.Error(), "killed") {
+		t.Fatalf("writer was not confirmed interrupted: %v", waitErr)
+	}
+
+	db = openDatabase(t, dbPath, key, "rw")
+	var recovered string
+	if err := db.QueryRow(`SELECT payload FROM records WHERE id=1`).Scan(&recovered); err != nil {
+		db.Close()
+		t.Fatalf("read row after SQLite hot-journal recovery: %v", err)
+	}
+	if recovered != originalPayload {
+		db.Close()
+		t.Fatal("interrupted transaction was not rolled back to the committed record")
+	}
+	assertIntegrity(t, db)
+	if err := db.Close(); err != nil {
+		t.Fatalf("close database after process-interruption recovery: %v", err)
+	}
+	recoveredFile, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatalf("read recovered encrypted database: %v", err)
+	}
+	if !bytes.Equal(recoveredFile, originalFile) {
+		t.Fatal("SQLite recovery did not restore the original encrypted database bytes")
+	}
+	if _, err := os.Stat(journalPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("rollback journal remains after recovery: %v", err)
 	}
 	assertSentinelAbsent(t, artifactPaths(dbPath)...)
 }
