@@ -27,3 +27,7 @@ Follow `docs/engineering/RESOURCE_POLICY.md`. TCR is a development aid, not a pr
 Keep `docs/engineering/CHECKPOINT.md`, `DECISIONS.md`, and `EVIDENCE.md` concise and current. Record exact changed files, commands, results, limitations, and the next smallest task. Distinguish implemented work from verified behavior. Do not mark a gate passed based on plans, partial checks, or emulation alone.
 
 Do not perform destructive Git operations, overwrite existing work, publish private data, or publish to a protected branch. Make changes small and reviewable; do not scaffold unrelated modules.
+
+## Standing owner authorization
+
+For routine work in the canonical repository `Leonisaurov/punto-de-venta`, the owner has authorized Git status, log, diff, fetch and pull; local branch management; staging relevant project files; local commits; pushes to authorized branches including `develop`; and creating/monitoring GitHub Actions runs and correcting implementation failures. Engineering documentation and checkpoints may be published with these changes without repeated confirmation. This standing authorization does not permit destructive history rewriting, force-pushes, repository deletion or visibility changes, secret exposure, paid services, or modifications to unrelated repositories. Mandatory tool-level permission controls still apply.
