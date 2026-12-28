@@ -620,8 +620,9 @@ func mutateArtifact(path string, mutate func([]byte) []byte) error {
 	if len(contents) == 0 {
 		return errors.New("synthetic artifact is empty")
 	}
+	original := bytes.Clone(contents)
 	modified := mutate(contents)
-	if bytes.Equal(modified, contents) {
+	if bytes.Equal(modified, original) {
 		return errors.New("synthetic artifact mutation changed no bytes")
 	}
 	return os.WriteFile(path, modified, 0o600)
