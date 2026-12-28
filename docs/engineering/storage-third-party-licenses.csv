@@ -1,4 +1,6 @@
-github.com/Leonisaurov/punto-de-venta/internal/storage,https://github.com/Leonisaurov/punto-de-venta/blob/HEAD/LICENSE,AGPL-3.0
+filippo.io/age,https://github.com/FiloSottile/age/blob/v1.4.0/LICENSE,BSD-3-Clause
+filippo.io/hpke,https://github.com/FiloSottile/hpke/blob/v0.4.0/LICENSE,BSD-3-Clause
+github.com/Leonisaurov/punto-de-venta/internal,https://github.com/Leonisaurov/punto-de-venta/blob/HEAD/LICENSE,AGPL-3.0
 github.com/ncruces/go-sqlite3,https://github.com/ncruces/go-sqlite3/blob/v0.39.1/LICENSE,MIT
 github.com/ncruces/go-sqlite3-wasm/v6,Unknown,Unknown
 github.com/ncruces/julianday,https://github.com/ncruces/julianday/blob/v1.0.0/LICENSE,MIT

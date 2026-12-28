@@ -1,4 +1,9 @@
 github.com/Leonisaurov/punto-de-venta
+c2sp.org/CCTV/age v0.0.0-20260829155415-4448f2097b2d
+filippo.io/age v1.4.0
+filippo.io/edwards25519 v1.2.0
+filippo.io/hpke v0.4.0
+filippo.io/nistec v0.0.4
 github.com/dchest/siphash v1.2.3
 github.com/google/uuid v1.6.0
 github.com/ncruces/go-sqlite3 v0.39.1
@@ -8,6 +13,7 @@ github.com/ncruces/sort v1.0.3
 github.com/ncruces/wasm2go v0.5.0
 github.com/ncruces/wbt v1.0.0
 github.com/psanford/httpreadat v0.1.0
+github.com/rogpeppe/go-internal v1.16.0
 github.com/segmentio/go-hll v1.0.1
 github.com/twmb/murmur3 v1.2.2
 golang.org/x/crypto v0.62.0
