@@ -937,7 +937,7 @@ func TestCatalogRecordsAndIdempotencySurviveAuthenticatedBackupRestore(t *testin
 	if err != nil || inspected.BackupID != manifest.BackupID || inspected.Sequence != manifest.Sequence {
 		t.Fatalf("inspect catalog backup: manifest=%+v err=%v", inspected, err)
 	}
-	restored, restoredRecovery, restoredManifest, err := keycustody.RestoreBackup(ctx, keycustody.RestoreBackupOptions{
+	restored, _, restoredManifest, err := keycustody.RestoreBackup(ctx, keycustody.RestoreBackupOptions{
 		BackupDirectory: backupDirectory, BackupCredential: recoveryCredential,
 		DestinationDirectory: filepath.Join(root, "restored"), NewOwnerPassphrase: "synthetic restored catalog owner passphrase",
 		Confirmation: keycustody.RestoreConfirmation{Confirmed: true, BackupID: inspected.BackupID, Sequence: inspected.Sequence},
