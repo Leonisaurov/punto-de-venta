@@ -18,6 +18,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -61,7 +62,7 @@ func TestInstallationSpecificCAAndServerCertificateProfile(t *testing.T) {
 	if err != nil {
 		t.Fatalf("parse persisted server certificate: %v", err)
 	}
-	if !root.IsCA || !root.BasicConstraintsValid || root.MaxPathLen != 0 || !root.MaxPathLenZero || root.KeyUsage&x509.KeyUsageCertSign == 0 {
+	if !root.IsCA || !root.BasicConstraintsValid || root.MaxPathLen != 0 || !root.MaxPathLenZero || root.KeyUsage&x509.KeyUsageCertSign == 0 || root.Subject.SerialNumber != firstRoot.InstallationID {
 		t.Fatalf("CA constraints or signing usage are invalid: %+v", root)
 	}
 	if !leaf.BasicConstraintsValid || leaf.IsCA || leaf.KeyUsage != x509.KeyUsageDigitalSignature || leaf.Subject.CommonName != "" {
@@ -136,8 +137,21 @@ func TestExplicitInitializationValidationAndLeafRotation(t *testing.T) {
 		{IPAddresses: []string{"0.0.0.0"}},
 		{IPAddresses: []string{"224.0.0.1"}},
 		{IPAddresses: []string{"fe80::1%eth0"}},
+		{IPAddresses: []string{"fe80::1"}},
 		{IPAddresses: []string{"::ffff:192.0.2.1"}},
+		{DNSNames: []string{strings.Repeat("a", 64) + ".local"}},
 	}
+	tooManyNames := SubjectAltNames{}
+	for index := 0; index <= maxSANEntries; index++ {
+		tooManyNames.DNSNames = append(tooManyNames.DNSNames, "pos-"+strconv.Itoa(index)+".local")
+	}
+	invalidNames = append(invalidNames, tooManyNames)
+	oversizedSANSet := SubjectAltNames{}
+	for index := 0; index < 9; index++ {
+		oversizedSANSet.DNSNames = append(oversizedSANSet.DNSNames,
+			strings.Repeat("a", 60)+strconv.Itoa(index)+"."+strings.Repeat("b", 63)+"."+strings.Repeat("c", 63)+"."+strings.Repeat("d", 63))
+	}
+	invalidNames = append(invalidNames, oversizedSANSet)
 	for index, names := range invalidNames {
 		if _, err := Initialize(ctx, vault, names); !errors.Is(err, ErrInvalidSAN) {
 			t.Errorf("invalid SAN set %d error = %v; want ErrInvalidSAN", index, err)
@@ -156,6 +170,39 @@ func TestExplicitInitializationValidationAndLeafRotation(t *testing.T) {
 	secondExport, err := ExportRootCertificate(ctx, vault)
 	if err != nil || secondExport.Fingerprint != firstRoot.Fingerprint {
 		t.Fatalf("repeated initialization replaced existing root: %+v, %v", secondExport, err)
+	}
+	installationID, err := vault.InstallationID()
+	if err != nil {
+		t.Fatalf("read installation binding for immutable trust tests: %v", err)
+	}
+	for _, mutation := range []struct {
+		name  string
+		query string
+		args  []any
+	}{
+		{
+			name:  "ca-key-update",
+			query: `UPDATE installation_tls_authorities SET ca_private_key_der = server_private_key_der WHERE installation_id = ?`,
+			args:  []any{installationID},
+		},
+		{
+			name:  "delete",
+			query: `DELETE FROM installation_tls_authorities WHERE installation_id = ?`,
+			args:  []any{installationID},
+		},
+		{
+			name:  "replace",
+			query: `INSERT OR REPLACE INTO installation_tls_authorities SELECT * FROM installation_tls_authorities WHERE installation_id = ?`,
+			args:  []any{installationID},
+		},
+	} {
+		t.Run(mutation.name, func(t *testing.T) {
+			assertTLSMutationRejected(t, vault, mutation.query, mutation.args...)
+		})
+	}
+	unchangedRoot, err := ExportRootCertificate(ctx, vault)
+	if err != nil || unchangedRoot.Fingerprint != firstRoot.Fingerprint {
+		t.Fatalf("rejected SQL mutations changed trust material: %+v, %v", unchangedRoot, err)
 	}
 
 	oldLeaf, err := CurrentServerCertificate(ctx, vault)
@@ -178,6 +225,9 @@ func TestExplicitInitializationValidationAndLeafRotation(t *testing.T) {
 	rotatedMaterial := readLocalTLSMaterial(t, vault)
 	defer clear(rotatedMaterial.caPrivateKey)
 	defer clear(rotatedMaterial.serverPrivateKey)
+	if bytes.Equal(before.serverPrivateKey, rotatedMaterial.serverPrivateKey) {
+		t.Fatal("leaf rotation reused the previous server private key")
+	}
 	rootPEM, _ := pem.Decode(afterRoot.PEM)
 	root, _ := x509.ParseCertificate(rootPEM.Bytes)
 	leaf, err := x509.ParseCertificate(rotatedMaterial.serverCertificate)
@@ -194,6 +244,19 @@ func TestExplicitInitializationValidationAndLeafRotation(t *testing.T) {
 	if renewed.Fingerprint == rotated.Fingerprint || renewed.DNSNames[0] != "counter.local" {
 		t.Fatalf("renewed server leaf = %+v; want a new certificate preserving SANs", renewed)
 	}
+	renewedMaterial := readLocalTLSMaterial(t, vault)
+	defer clear(renewedMaterial.caPrivateKey)
+	defer clear(renewedMaterial.serverPrivateKey)
+	if bytes.Equal(rotatedMaterial.serverPrivateKey, renewedMaterial.serverPrivateKey) {
+		t.Fatal("server certificate renewal reused the previous leaf private key")
+	}
+	renewedLeaf, err := x509.ParseCertificate(renewedMaterial.serverCertificate)
+	if err != nil {
+		t.Fatalf("parse renewed server certificate: %v", err)
+	}
+	if err := verifyLeaf(root, renewedLeaf, "counter.local"); err != nil {
+		t.Fatalf("existing trusted root rejected renewed leaf: %v", err)
+	}
 }
 
 func TestMalformedAndExpiredIdentityFailClosedWithoutRegeneration(t *testing.T) {
@@ -209,6 +272,7 @@ func TestMalformedAndExpiredIdentityFailClosedWithoutRegeneration(t *testing.T) 
 	if err != nil {
 		t.Fatalf("generate synthetic mismatched leaf key: %v", err)
 	}
+	defer clearECDSAKey(wrongKey)
 	wrongKeyDER, err := x509.MarshalPKCS8PrivateKey(wrongKey)
 	if err != nil {
 		t.Fatalf("encode synthetic mismatched leaf key: %v", err)
@@ -224,12 +288,60 @@ func TestMalformedAndExpiredIdentityFailClosedWithoutRegeneration(t *testing.T) 
 		t.Fatalf("corrupt existing identity was silently replaced: %v", err)
 	}
 
+	malformedVault, _, _ := newLocalTLSVault(t, "malformed")
+	if _, err := Initialize(ctx, malformedVault, SubjectAltNames{DNSNames: []string{"malformed.local"}}); err != nil {
+		t.Fatalf("initialize malformed-certificate fixture: %v", err)
+	}
+	if err := updateLocalTLSMaterial(ctx, malformedVault, `UPDATE installation_tls_authorities SET server_certificate_der = ? WHERE installation_id = ?`, []byte("not a DER certificate")); err != nil {
+		t.Fatalf("corrupt synthetic server certificate: %v", err)
+	}
+	if _, err := ExportRootCertificate(ctx, malformedVault); !errors.Is(err, ErrInvalidIdentity) {
+		t.Fatalf("malformed certificate export error = %v; want ErrInvalidIdentity", err)
+	}
+
+	mismatchedCAVault, _, _ := newLocalTLSVault(t, "mismatched-ca")
+	mismatchedInstallationID, err := mismatchedCAVault.InstallationID()
+	if err != nil {
+		t.Fatalf("read mismatched CA fixture installation ID: %v", err)
+	}
+	wrongCAKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate synthetic mismatched CA key: %v", err)
+	}
+	wrongCAKeyDER, err := x509.MarshalPKCS8PrivateKey(wrongCAKey)
+	if err != nil {
+		t.Fatalf("encode synthetic mismatched CA key: %v", err)
+	}
+	defer clear(wrongCAKeyDER)
+	defer clearECDSAKey(wrongCAKey)
+	if err := insertLocalTLSMaterial(ctx, mismatchedCAVault, mismatchedInstallationID, localTLSMaterial{
+		caCertificate: original.caCertificate, caPrivateKey: wrongCAKeyDER,
+		serverCertificate: original.serverCertificate, serverPrivateKey: original.serverPrivateKey,
+	}); err != nil {
+		t.Fatalf("insert synthetic mismatched CA material: %v", err)
+	}
+	if _, err := ExportRootCertificate(ctx, mismatchedCAVault); !errors.Is(err, ErrInvalidIdentity) {
+		t.Fatalf("mismatched CA key export error = %v; want ErrInvalidIdentity", err)
+	}
+
+	reboundVault, _, _ := newLocalTLSVault(t, "rebound-ca")
+	reboundInstallationID, err := reboundVault.InstallationID()
+	if err != nil {
+		t.Fatalf("read rebound fixture installation ID: %v", err)
+	}
+	if err := insertLocalTLSMaterial(ctx, reboundVault, reboundInstallationID, original); err != nil {
+		t.Fatalf("insert synthetic authority with the wrong installation binding: %v", err)
+	}
+	if _, err := ExportRootCertificate(ctx, reboundVault); !errors.Is(err, ErrInvalidIdentity) {
+		t.Fatalf("rebound CA export error = %v; want ErrInvalidIdentity", err)
+	}
+
 	expiredVault, _, _ := newLocalTLSVault(t, "expired")
 	installationID, err := expiredVault.InstallationID()
 	if err != nil {
 		t.Fatalf("read synthetic installation identifier: %v", err)
 	}
-	expired := makeExpiredMaterial(t)
+	expired := makeExpiredMaterial(t, installationID)
 	defer clear(expired.caPrivateKey)
 	defer clear(expired.serverPrivateKey)
 	if err := insertLocalTLSMaterial(ctx, expiredVault, installationID, expired); err != nil {
@@ -307,9 +419,7 @@ func TestLoopbackHTTPSUsesTrustedTLSAndNeverFallsBackToHTTP(t *testing.T) {
 		if plainResponse != nil {
 			_ = plainResponse.Body.Close()
 		}
-		if plainResponse != nil && plainResponse.StatusCode == http.StatusOK {
-			t.Fatal("TLS listener accepted a plaintext HTTP fallback")
-		}
+		t.Fatal("TLS listener accepted a plaintext HTTP request")
 	}
 	cancel()
 	select {
@@ -319,6 +429,26 @@ func TestLoopbackHTTPSUsesTrustedTLSAndNeverFallsBackToHTTP(t *testing.T) {
 		}
 	case <-time.After(4 * time.Second):
 		t.Fatal("HTTPS listener did not shut down after context cancellation")
+	}
+}
+
+func TestHTTPSListenerRejectsMissingIdentityAndNonLoopbackBeforeServing(t *testing.T) {
+	ctx := context.Background()
+	vault, _, _ := newLocalTLSVault(t, "listener-guard")
+	if err := Serve(ctx, vault, syntheticAddressListener{address: &net.TCPAddr{IP: net.ParseIP("192.0.2.10"), Port: 8443}}, http.NotFoundHandler()); !errors.Is(err, ErrLoopbackOnly) {
+		t.Fatalf("non-loopback HTTPS listener error = %v; want ErrLoopbackOnly", err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen on isolated synthetic loopback: %v", err)
+	}
+	defer listener.Close()
+	wrappedLoopback := syntheticAddressListener{inner: listener, address: listener.Addr()}
+	if err := Serve(ctx, vault, wrappedLoopback, http.NotFoundHandler()); !errors.Is(err, ErrLoopbackOnly) {
+		t.Fatalf("wrapped loopback listener error = %v; want ErrLoopbackOnly", err)
+	}
+	if err := Serve(ctx, vault, listener, http.NotFoundHandler()); !errors.Is(err, ErrNotInitialized) {
+		t.Fatalf("HTTPS without explicit identity error = %v; want ErrNotInitialized", err)
 	}
 }
 
@@ -388,6 +518,27 @@ type localTLSMaterial struct {
 	serverPrivateKey  []byte
 }
 
+type syntheticAddressListener struct {
+	inner   net.Listener
+	address net.Addr
+}
+
+func (listener syntheticAddressListener) Accept() (net.Conn, error) {
+	if listener.inner != nil {
+		return listener.inner.Accept()
+	}
+	return nil, errors.New("synthetic listener must not accept connections")
+}
+
+func (listener syntheticAddressListener) Close() error {
+	if listener.inner != nil {
+		return listener.inner.Close()
+	}
+	return nil
+}
+
+func (listener syntheticAddressListener) Addr() net.Addr { return listener.address }
+
 func newLocalTLSVault(t *testing.T, name string) (*keycustody.Vault, string, string) {
 	t.Helper()
 	directory := filepath.Join(t.TempDir(), name)
@@ -456,6 +607,22 @@ func countLocalTLSAuthorities(t *testing.T, vault *keycustody.Vault) int {
 	return count
 }
 
+func assertTLSMutationRejected(t *testing.T, vault *keycustody.Vault, statement string, arguments ...any) {
+	t.Helper()
+	var statementErr error
+	if err := vault.WithStore(func(store *storage.Store) error {
+		return store.Transaction(context.Background(), func(tx *sql.Tx) error {
+			_, statementErr = tx.ExecContext(context.Background(), statement, arguments...)
+			return nil
+		})
+	}); err != nil {
+		t.Fatalf("run isolated TLS immutability transaction: %v", err)
+	}
+	if statementErr == nil {
+		t.Fatalf("SQL mutation unexpectedly succeeded: %s", statement)
+	}
+}
+
 func verifyLeaf(root, leaf *x509.Certificate, serverName string) error {
 	pool := x509.NewCertPool()
 	pool.AddCert(root)
@@ -463,7 +630,7 @@ func verifyLeaf(root, leaf *x509.Certificate, serverName string) error {
 	return err
 }
 
-func makeExpiredMaterial(t *testing.T) localTLSMaterial {
+func makeExpiredMaterial(t *testing.T, installationID string) localTLSMaterial {
 	t.Helper()
 	caKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -476,7 +643,7 @@ func makeExpiredMaterial(t *testing.T) localTLSMaterial {
 	serial := big.NewInt(1)
 	expiredAt := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
 	caTemplate := &x509.Certificate{
-		SerialNumber: serial, Subject: pkix.Name{CommonName: "synthetic expired CA"},
+		SerialNumber: serial, Subject: pkix.Name{CommonName: "synthetic expired CA", SerialNumber: installationID},
 		NotBefore: expiredAt.Add(-time.Hour), NotAfter: expiredAt,
 		KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageCRLSign, BasicConstraintsValid: true, IsCA: true,
 		MaxPathLen: 0, MaxPathLenZero: true,

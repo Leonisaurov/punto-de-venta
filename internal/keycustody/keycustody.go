@@ -4,6 +4,7 @@ package keycustody
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
@@ -294,6 +295,20 @@ func (vault *Vault) WithStore(callback func(*storage.Store) error) error {
 		return ErrLocked
 	}
 	return callback(vault.store)
+}
+
+// InstallationID returns the stable, non-secret installation binding while
+// unlocked. It is an identifier only, not a credential or key accessor.
+func (vault *Vault) InstallationID() (string, error) {
+	if vault == nil {
+		return "", ErrLocked
+	}
+	vault.mu.Lock()
+	defer vault.mu.Unlock()
+	if vault.state != StateUnlocked || vault.store == nil {
+		return "", ErrLocked
+	}
+	return hex.EncodeToString(vault.bundle.InstallationID[:]), nil
 }
 
 // Lock closes the owned store and clears the bundle arrays held by Vault.

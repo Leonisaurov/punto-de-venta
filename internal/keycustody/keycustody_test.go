@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -34,6 +35,15 @@ func TestInitializeChangePassphraseAndExplicitLifecycle(t *testing.T) {
 	if vault.State() != StateUnlocked {
 		t.Fatalf("initial state = %v; want unlocked", vault.State())
 	}
+	installationID, err := vault.InstallationID()
+	if err != nil {
+		t.Fatalf("read non-secret installation identifier: %v", err)
+	}
+	decodedInstallationID, err := hex.DecodeString(installationID)
+	if err != nil || len(decodedInstallationID) != 16 || hex.EncodeToString(decodedInstallationID) != installationID {
+		t.Fatalf("installation identifier has invalid opaque encoding: %q, %v", installationID, err)
+	}
+	clear(decodedInstallationID)
 	if err := vault.UnlockOwner(ctx, "synthetic original owner passphrase"); !errors.Is(err, ErrAlreadyUnlocked) {
 		t.Fatalf("unlock while already unlocked error = %v; want ErrAlreadyUnlocked", err)
 	}
@@ -41,6 +51,9 @@ func TestInitializeChangePassphraseAndExplicitLifecycle(t *testing.T) {
 	bundleBeforeLock := vault.bundle
 	if err := vault.Lock(); err != nil {
 		t.Fatalf("lock installation for persisted-artifact inspection: %v", err)
+	}
+	if _, err := vault.InstallationID(); !errors.Is(err, ErrLocked) {
+		t.Fatalf("installation identifier while locked = %v; want ErrLocked", err)
 	}
 	beforeArtifacts := readInstallationFiles(t, directory)
 	databaseBefore := sha256.Sum256(beforeArtifacts[databaseFilename])
@@ -78,6 +91,10 @@ func TestInitializeChangePassphraseAndExplicitLifecycle(t *testing.T) {
 	}
 	if err := reopened.UnlockOwner(ctx, "synthetic replacement owner passphrase"); err != nil {
 		t.Fatalf("unlock with replacement owner passphrase: %v", err)
+	}
+	reopenedInstallationID, err := reopened.InstallationID()
+	if err != nil || reopenedInstallationID != installationID {
+		t.Fatalf("installation identifier changed across owner-envelope rotation: %q, %v", reopenedInstallationID, err)
 	}
 	if !keyenvelope.Equal(bundleBeforeLock, reopened.bundle) {
 		t.Fatal("passphrase change did not preserve the installation key bundle")

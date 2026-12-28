@@ -243,6 +243,9 @@ func TestTLSIdentityV4ToV5MigrationPreservesDataAndRollsBackAtomically(t *testin
 		if _, err := tx.ExecContext(ctx, `INSERT INTO tls_migration_sentinel (payload) VALUES (?)`, testSentinel); err != nil {
 			return err
 		}
+		if err := insertTLSMigrationPreservationRecords(ctx, tx); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `DROP TABLE installation_tls_authorities`); err != nil {
 			return err
 		}
@@ -267,12 +270,35 @@ func TestTLSIdentityV4ToV5MigrationPreservesDataAndRollsBackAtomically(t *testin
 		if err := tx.QueryRowContext(ctx, `SELECT payload FROM tls_migration_sentinel`).Scan(&payload); err != nil || payload != testSentinel {
 			return fmt.Errorf("preserved v4 sentinel = %q, %v", payload, err)
 		}
-		var rows int
-		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM installation_tls_authorities`).Scan(&rows); err != nil {
+		for _, table := range []string{
+			"tls_migration_sentinel", "categories", "products", "roles", "actors",
+			"role_permission_grants", "actor_permission_overrides", "actor_password_credentials",
+			"audit_records", "outbox_events", "idempotency_records",
+		} {
+			var rows int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+table).Scan(&rows); err != nil {
+				return err
+			}
+			if rows != 1 {
+				return fmt.Errorf("preserved v4 table %s row count = %d, want 1", table, rows)
+			}
+		}
+		var tlsRows int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM installation_tls_authorities`).Scan(&tlsRows); err != nil {
 			return err
 		}
-		if rows != 0 {
-			return fmt.Errorf("migration created %d TLS identities; want none", rows)
+		if tlsRows != 0 {
+			return fmt.Errorf("migration created %d TLS identities; want none", tlsRows)
+		}
+		var details, eventPayload, replay string
+		if err := tx.QueryRowContext(ctx, `SELECT details_json FROM audit_records WHERE id = ?`, "00000000000000000000000000000005").Scan(&details); err != nil || details != testSentinel {
+			return fmt.Errorf("preserved v4 audit details = %q, %v", details, err)
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT payload_json FROM outbox_events WHERE id = ?`, "00000000000000000000000000000006").Scan(&eventPayload); err != nil || eventPayload != testSentinel {
+			return fmt.Errorf("preserved v4 outbox payload = %q, %v", eventPayload, err)
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT response_json FROM idempotency_records WHERE scope = ? AND idempotency_key = ?`, "tls-migration", "preserved").Scan(&replay); err != nil || replay != testSentinel {
+			return fmt.Errorf("preserved v4 idempotency result = %q, %v", replay, err)
 		}
 		return nil
 	}); err != nil {
@@ -336,6 +362,45 @@ func TestTLSIdentityV4ToV5MigrationPreservesDataAndRollsBackAtomically(t *testin
 	}
 }
 
+func insertTLSMigrationPreservationRecords(ctx context.Context, tx *sql.Tx) error {
+	const (
+		categoryID = "00000000000000000000000000000001"
+		productID  = "00000000000000000000000000000002"
+		roleID     = "00000000000000000000000000000003"
+		actorID    = "00000000000000000000000000000004"
+	)
+	statements := []struct {
+		query string
+		args  []any
+	}{
+		{query: `INSERT INTO categories (id, name) VALUES (?, ?)`, args: []any{categoryID, "TLS migration category"}},
+		{query: `INSERT INTO products (id, name, category_id, base_price_minor, currency_code, currency_scale) VALUES (?, ?, ?, ?, ?, ?)`, args: []any{productID, "TLS migration product", categoryID, int64(1234), "USD", 2}},
+		{query: `INSERT INTO roles (role_id, name) VALUES (?, ?)`, args: []any{roleID, "TLS migration role"}},
+		{query: `INSERT INTO actors (actor_id, role_id) VALUES (?, ?)`, args: []any{actorID, roleID}},
+		{query: `INSERT INTO role_permission_grants (role_id, permission_id) VALUES (?, ?)`, args: []any{roleID, "catalog.read"}},
+		{query: `INSERT INTO actor_permission_overrides (actor_id, permission_id, effect) VALUES (?, ?, ?)`, args: []any{actorID, "catalog.edit", "deny"}},
+		{query: `INSERT INTO actor_password_credentials (credential_id, actor_id, method, method_version, verifier_format_version, algorithm, algorithm_version, profile_id, salt, verifier, time_cost, memory_kib, parallelism, state, generation, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`, args: []any{
+			"00000000000000000000000000000007", actorID, "password", 1, 1, "argon2id", 19, "synthetic-test-profile",
+			bytes.Repeat([]byte{0x2a}, 16), bytes.Repeat([]byte{0x3b}, 32), 2, 19456, 1, "enabled", 1, "2026-12-28T00:00:00Z",
+		}},
+		{query: `INSERT INTO audit_records (id, actor_id, action, entity_type, entity_id, occurred_at, details_json) VALUES (?, ?, ?, ?, ?, ?, ?)`, args: []any{
+			"00000000000000000000000000000005", actorID, "synthetic.migration", "product", productID, "2026-12-28T00:00:00Z", testSentinel,
+		}},
+		{query: `INSERT INTO outbox_events (id, event_type, aggregate_type, aggregate_id, aggregate_version, occurred_at, payload_json) VALUES (?, ?, ?, ?, ?, ?, ?)`, args: []any{
+			"00000000000000000000000000000006", "synthetic.migration", "product", productID, 1, "2026-12-28T00:00:00Z", testSentinel,
+		}},
+		{query: `INSERT INTO idempotency_records (scope, idempotency_key, request_hash, response_json, created_at) VALUES (?, ?, ?, ?, ?)`, args: []any{
+			"tls-migration", "preserved", bytes.Repeat([]byte{0x4c}, 32), testSentinel, "2026-12-28T00:00:00Z",
+		}},
+	}
+	for _, statement := range statements {
+		if _, err := tx.ExecContext(ctx, statement.query, statement.args...); err != nil {
+			return fmt.Errorf("seed schema-v4 TLS migration records: %w", err)
+		}
+	}
+	return nil
+}
+
 func TestOpenRejectsUninitializedSchemaZeroWithoutInitializingIt(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "uninitialized-schema.sqlite")
@@ -365,7 +430,7 @@ func TestOpenRejectsUninitializedSchemaZeroWithoutInitializingIt(t *testing.T) {
 	}
 }
 
-func TestOpenMigratesSchemaV1ToV4PreservingExistingRecords(t *testing.T) {
+func TestOpenMigratesSchemaV1ToV5PreservingExistingRecords(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "schema-v1.sqlite")
 	key := testKey(t)
@@ -394,8 +459,8 @@ func TestOpenMigratesSchemaV1ToV4PreservingExistingRecords(t *testing.T) {
 		t.Fatalf("migrate existing schema-v1 database: %v", err)
 	}
 	closeStoreOnCleanup(t, store)
-	if version, err := store.SchemaVersion(ctx); err != nil || version != 4 {
-		t.Fatalf("schema version after migration = %d, %v; want 4", version, err)
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 5 {
+		t.Fatalf("schema version after migration = %d, %v; want 5", version, err)
 	}
 	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
 		var payload string
@@ -432,7 +497,7 @@ func TestOpenMigratesSchemaV1ToV4PreservingExistingRecords(t *testing.T) {
 	}
 }
 
-func TestOpenMigratesEncryptedSchemaV2ToV4PreservingCatalogAndHistory(t *testing.T) {
+func TestOpenMigratesEncryptedSchemaV2ToV5PreservingCatalogAndHistory(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "schema-v2.sqlite")
 	key := testKey(t)
@@ -446,8 +511,8 @@ func TestOpenMigratesEncryptedSchemaV2ToV4PreservingCatalogAndHistory(t *testing
 		t.Fatalf("migrate encrypted schema v2 to v3: %v", err)
 	}
 	closeStoreOnCleanup(t, store)
-	if version, err := store.SchemaVersion(ctx); err != nil || version != 4 {
-		t.Fatalf("schema version after v2-to-v4 migration = %d, %v; want 4", version, err)
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 5 {
+		t.Fatalf("schema version after v2-to-v5 migration = %d, %v; want 5", version, err)
 	}
 	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
 		var categoryName, productName, historicalActor string
@@ -495,8 +560,8 @@ func TestOpenMigratesEncryptedSchemaV2ToV4PreservingCatalogAndHistory(t *testing
 		t.Fatalf("reopen schema-v3 store: %v", err)
 	}
 	closeStoreOnCleanup(t, store)
-	if version, err := store.SchemaVersion(ctx); err != nil || version != 4 {
-		t.Fatalf("schema version after repeated v4 open = %d, %v; want 4", version, err)
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 5 {
+		t.Fatalf("schema version after repeated v5 open = %d, %v; want 5", version, err)
 	}
 }
 
@@ -536,7 +601,7 @@ func TestSchemaV2ToV3MigrationFailureRollsBackAtomically(t *testing.T) {
 	}
 }
 
-func TestOpenMigratesEncryptedSchemaV3ToV4PreservingIdentityAndHistory(t *testing.T) {
+func TestOpenMigratesEncryptedSchemaV3ToV5PreservingIdentityAndHistory(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "schema-v3.sqlite")
 	key := testKey(t)
@@ -550,8 +615,8 @@ func TestOpenMigratesEncryptedSchemaV3ToV4PreservingIdentityAndHistory(t *testin
 		t.Fatalf("migrate encrypted schema v3 to v4: %v", err)
 	}
 	closeStoreOnCleanup(t, store)
-	if version, err := store.SchemaVersion(ctx); err != nil || version != 4 {
-		t.Fatalf("schema version after v3-to-v4 migration = %d, %v; want 4", version, err)
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 5 {
+		t.Fatalf("schema version after v3-to-v5 migration = %d, %v; want 5", version, err)
 	}
 	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
 		var actorID, roleID, categoryName, productName, historicalActor string
@@ -595,15 +660,15 @@ func TestOpenMigratesEncryptedSchemaV3ToV4PreservingIdentityAndHistory(t *testin
 		t.Fatalf("verify v3 identity and business history survived: %v", err)
 	}
 	if err := store.Close(); err != nil {
-		t.Fatalf("close migrated schema-v4 store: %v", err)
+		t.Fatalf("close migrated schema-v5 store: %v", err)
 	}
 	store, err = Open(ctx, path, key)
 	if err != nil {
-		t.Fatalf("reopen schema-v4 store: %v", err)
+		t.Fatalf("reopen schema-v5 store: %v", err)
 	}
 	closeStoreOnCleanup(t, store)
-	if version, err := store.SchemaVersion(ctx); err != nil || version != 4 {
-		t.Fatalf("schema version after repeated v4 open = %d, %v; want 4", version, err)
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 5 {
+		t.Fatalf("schema version after repeated v5 open = %d, %v; want 5", version, err)
 	}
 }
 
@@ -621,10 +686,10 @@ func TestStaleV3MigrationDoesNotReplayAfterAnotherOpenerAdvancesSchema(t *testin
 	}
 	closeStoreOnCleanup(t, store)
 	if err := applyMigration(ctx, store.db, schemaV4Migration, 4); err != nil {
-		t.Fatalf("stale opener should observe the already committed v4 migration: %v", err)
+		t.Fatalf("stale opener should observe the already committed v5 migration: %v", err)
 	}
-	if version, err := store.SchemaVersion(ctx); err != nil || version != 4 {
-		t.Fatalf("schema version after stale migration attempt = %d, %v; want 4", version, err)
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 5 {
+		t.Fatalf("schema version after stale migration attempt = %d, %v; want 5", version, err)
 	}
 }
 
@@ -662,8 +727,8 @@ func TestConcurrentOpenersMigrateSchemaV3Once(t *testing.T) {
 		t.Fatalf("open schema after concurrent migrations: %v", err)
 	}
 	closeStoreOnCleanup(t, store)
-	if version, err := store.SchemaVersion(ctx); err != nil || version != 4 {
-		t.Fatalf("schema version after concurrent migrations = %d, %v; want 4", version, err)
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 5 {
+		t.Fatalf("schema version after concurrent migrations = %d, %v; want 5", version, err)
 	}
 }
 

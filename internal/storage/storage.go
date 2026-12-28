@@ -15,7 +15,7 @@ import (
 
 const (
 	databaseKeySize      = 32
-	currentSchemaVersion = 4
+	currentSchemaVersion = 5
 )
 
 var (
@@ -297,6 +297,9 @@ func migrate(ctx context.Context, db *sql.DB, allowUninitialized bool) error {
 		case 3:
 			statements = schemaV4Migration
 			nextVersion = 4
+		case 4:
+			statements = schemaV5Migration
+			nextVersion = 5
 		default:
 			return ErrUnsupportedSchema
 		}
@@ -447,6 +450,23 @@ var schemaV4Migration = []string{
 		WHEN OLD.state = 'revoked' AND NEW.state <> 'revoked' BEGIN SELECT RAISE(ABORT, 'revoked credentials cannot be re-enabled'); END`,
 	`CREATE TRIGGER actor_password_credentials_generation_monotonic BEFORE UPDATE ON actor_password_credentials
 		WHEN NEW.generation <= OLD.generation BEGIN SELECT RAISE(ABORT, 'credential generation must increase'); END`,
+}
+
+var schemaV5Migration = []string{
+	`CREATE TABLE installation_tls_authorities (
+		installation_id TEXT NOT NULL PRIMARY KEY CHECK (typeof(installation_id) = 'text' AND length(installation_id) = 32 AND installation_id NOT GLOB '*[^0-9a-f]*'),
+		format_version INTEGER NOT NULL CHECK (typeof(format_version) = 'integer' AND format_version = 1),
+		ca_certificate_der BLOB NOT NULL CHECK (typeof(ca_certificate_der) = 'blob' AND length(ca_certificate_der) BETWEEN 1 AND 8192),
+		ca_private_key_der BLOB NOT NULL CHECK (typeof(ca_private_key_der) = 'blob' AND length(ca_private_key_der) BETWEEN 1 AND 4096),
+		server_certificate_der BLOB NOT NULL CHECK (typeof(server_certificate_der) = 'blob' AND length(server_certificate_der) BETWEEN 1 AND 8192),
+		server_private_key_der BLOB NOT NULL CHECK (typeof(server_private_key_der) = 'blob' AND length(server_private_key_der) BETWEEN 1 AND 4096)
+	)`,
+	`CREATE TRIGGER installation_tls_authorities_identity_immutable BEFORE UPDATE OF installation_id, format_version ON installation_tls_authorities
+		WHEN NEW.installation_id <> OLD.installation_id OR NEW.format_version <> OLD.format_version BEGIN SELECT RAISE(ABORT, 'TLS identity binding is immutable'); END`,
+	`CREATE TRIGGER installation_tls_authorities_ca_immutable BEFORE UPDATE OF ca_certificate_der, ca_private_key_der ON installation_tls_authorities
+		WHEN NEW.ca_certificate_der <> OLD.ca_certificate_der OR NEW.ca_private_key_der <> OLD.ca_private_key_der BEGIN SELECT RAISE(ABORT, 'TLS authority material is immutable'); END`,
+	`CREATE TRIGGER installation_tls_authorities_no_delete BEFORE DELETE ON installation_tls_authorities
+		BEGIN SELECT RAISE(ABORT, 'TLS authority history is retained'); END`,
 }
 
 func applyMigration(ctx context.Context, db *sql.DB, statements []string, nextVersion int) error {
