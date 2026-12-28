@@ -98,7 +98,9 @@ func runInterruptedWriter() int {
 	if err := os.WriteFile(readyPath, []byte("ready"), 0o600); err != nil {
 		return fail("signal writer readiness: %v", err)
 	}
-	select {}
+	for {
+		time.Sleep(time.Hour)
+	}
 }
 
 func TestEncryptedTransactionsReopenAndIntegrity(t *testing.T) {
@@ -642,7 +644,7 @@ func TestInterruptedWriterRecovery(t *testing.T) {
 		t.Fatal("uncommitted write did not spill modified database pages to disk; recovery path was not exercised")
 	}
 	if err := cmd.Process.Kill(); err != nil {
-		t.Fatalf("interrupt writer process: %v", err)
+		t.Fatalf("interrupt writer process: %v; stdout=%s stderr=%s", err, childStdout.String(), childStderr.String())
 	}
 	waitErr := <-waitCh
 	waitFinished = true
