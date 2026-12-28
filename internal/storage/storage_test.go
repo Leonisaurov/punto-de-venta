@@ -304,7 +304,7 @@ func closeStoreOnCleanup(t *testing.T, store *Store) {
 
 func openFixture(t *testing.T, path string, key []byte, mode string) *sql.DB {
 	t.Helper()
-	database, err := sql.Open("sqlite3", dataSourceName(path, key, mode))
+	database, err := sql.Open("sqlite3", testDataSourceName(path, key, mode))
 	if err != nil {
 		t.Fatalf("prepare encrypted SQLite fixture connection: %v", err)
 	}
@@ -317,7 +317,7 @@ func openFixture(t *testing.T, path string, key []byte, mode string) *sql.DB {
 	return database
 }
 
-func dataSourceName(path string, key []byte, mode string) string {
+func testDataSourceName(path string, key []byte, mode string) string {
 	absolute, err := filepath.Abs(path)
 	if err != nil {
 		panic("test fixture path must be absolute")
