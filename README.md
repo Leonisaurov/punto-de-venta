@@ -9,6 +9,8 @@ Las publicaciones y actualizaciones oficiales serán gratuitas. No se requiere u
 
 ## Modo demo
 
+Antes de iniciarlo por primera vez, compila los activos frontend con los pasos de «Construir la aplicación».
+
 El modo debe indicarse explícitamente y solo acepta una dirección IP loopback:
 
 ```sh
@@ -19,10 +21,27 @@ El servidor escucha por defecto en `127.0.0.1:8080` y expone:
 
 - `GET /healthz` — estado básico del proceso.
 - `GET /version` — versión compilada (por ahora `dev`).
+- `GET /` — interfaz Svelte mínima, servida desde los activos integrados en el ejecutable.
 
-Este servidor usa HTTP sin TLS solo en modo demo y loopback. No implementa usuarios, permisos, ventas, persistencia, SQLite, cifrado, facturación ni una interfaz Svelte; no uses datos reales ni lo expongas a la red. No existe un modo de producción ni un fallback de almacenamiento en texto claro.
+Este servidor usa HTTP sin TLS solo en modo demo y loopback. La interfaz muestra el estado real de `/healthz` y la versión de `/version`; no implementa usuarios, permisos, ventas, persistencia, SQLite, cifrado ni facturación. No uses datos reales ni lo expongas a la red. No existe un modo de producción ni un fallback de almacenamiento en texto claro.
 
-El cifrado compatible con Windows amd64/386, TLS local confiable, recuperación de datos, autorización, migraciones y empaquetado Svelte siguen siendo requisitos y puertas de calificación pendientes según la especificación maestra.
+## Construir la aplicación
+
+Node.js y npm solo se necesitan para validar y compilar el frontend durante el desarrollo. Desde la raíz del repositorio:
+
+```sh
+cd internal/webui
+npm ci
+npm run check
+npm run build
+cd ../..
+go test ./...
+go build -o punto-de-venta ./cmd/punto
+```
+
+`internal/webui/dist/site` es salida generada por Vite y queda integrada en el ejecutable mediante `go:embed`; al ejecutarlo no necesita Node.js, el código fuente del frontend, un servidor web separado ni conexión a Internet. El lockfile versionado fija las dependencias de desarrollo.
+
+El cifrado compatible con Windows amd64/386, TLS local confiable, recuperación de datos, autorización y migraciones siguen siendo requisitos y puertas de calificación pendientes según la especificación maestra. La interfaz inicial no implica que esas capacidades estén implementadas.
 
 ## Licencia
 

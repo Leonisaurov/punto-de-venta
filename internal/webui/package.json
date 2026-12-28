@@ -1,0 +1,17 @@
+{
+  "name": "punto-de-venta-web",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "check": "svelte-check --tsconfig ./tsconfig.json",
+    "build": "vite build"
+  },
+  "devDependencies": {
+    "@sveltejs/vite-plugin-svelte": "7.4.0",
+    "svelte": "5.63.0",
+    "svelte-check": "4.8.1",
+    "typescript": "6.0.3",
+    "vite": "8.4.2"
+  }
+}

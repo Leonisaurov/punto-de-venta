@@ -3,6 +3,8 @@ package httpapi
 import (
 	"encoding/json"
 	"net/http"
+
+	"github.com/Leonisaurov/punto-de-venta/internal/webui"
 )
 
 func NewHandler(version string) http.Handler {
@@ -13,6 +15,7 @@ func NewHandler(version string) http.Handler {
 	mux.HandleFunc("GET /version", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, map[string]string{"version": version})
 	})
+	mux.Handle("GET /", webui.Handler())
 	return mux
 }
 

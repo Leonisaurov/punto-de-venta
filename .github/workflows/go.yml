@@ -1,4 +1,4 @@
-name: Go foundation
+name: Phase 0B qualification
 
 on:
   push:
@@ -7,6 +7,9 @@ on:
     paths:
       - go.mod
       - '**/*.go'
+      - 'internal/webui/**'
+      - 'tools/ci-smoke-demo.py'
+      - 'README.md'
       - .github/workflows/go.yml
   pull_request:
     branches:
@@ -14,28 +17,104 @@ on:
     paths:
       - go.mod
       - '**/*.go'
+      - 'internal/webui/**'
+      - 'tools/ci-smoke-demo.py'
+      - 'README.md'
       - .github/workflows/go.yml
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: punto-venta-go-foundation
+  group: punto-de-venta-foundation-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  test:
+  frontend-lock:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
+    outputs:
+      committed: ${{ steps.detect.outputs.committed }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - id: detect
+        name: Detect committed frontend lockfile
+        shell: bash
+        run: |
+          if [[ -f internal/webui/package-lock.json ]]; then
+            echo 'committed=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'committed=false' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        if: steps.detect.outputs.committed == 'false'
+        with:
+          node-version: '24'
+      - name: Generate the initial lockfile
+        if: steps.detect.outputs.committed == 'false'
+        working-directory: internal/webui
+        run: npm install --package-lock-only --ignore-scripts --no-audit --no-fund
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.detect.outputs.committed == 'false'
+        with:
+          name: frontend-package-lock
+          path: internal/webui/package-lock.json
+          if-no-files-found: error
+          retention-days: 1
+
+  qualify:
+    needs: frontend-lock
+    if: needs.frontend-lock.outputs.committed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: Install locked frontend dependencies
+        working-directory: internal/webui
+        run: npm ci --no-audit --no-fund
+      - name: Report frontend toolchain
+        working-directory: internal/webui
+        run: |
+          node --version
+          npm --version
+          npm ls --depth=0
+      - name: Check Svelte and TypeScript
+        working-directory: internal/webui
+        run: npm run check
+      - name: Build embedded frontend assets
+        working-directory: internal/webui
+        run: npm run build
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.27.5'
           cache: false
-      - name: Test
+      - name: Test Go packages with embedded assets
         run: go test ./...
+      - name: Build Linux executable
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$RUNNER_TEMP/punto-linux-amd64" ./cmd/punto
       - name: Cross-build Windows targets
         run: |
-          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./...
-          GOOS=windows GOARCH=386 CGO_ENABLED=0 go build ./...
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/punto-windows-amd64.exe" ./cmd/punto
+          GOOS=windows GOARCH=386 CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/punto-windows-386.exe" ./cmd/punto
+      - name: Smoke test isolated Linux executable
+        run: python3 tools/ci-smoke-demo.py "$RUNNER_TEMP/punto-linux-amd64"
+      - name: Report build sizes
+        run: |
+          asset_bytes="$(python3 -c 'from pathlib import Path; print(sum(p.stat().st_size for p in Path("internal/webui/dist/site").rglob("*") if p.is_file()))')"
+          linux_bytes="$(stat -c '%s' "$RUNNER_TEMP/punto-linux-amd64")"
+          windows_amd64_bytes="$(stat -c '%s' "$RUNNER_TEMP/punto-windows-amd64.exe")"
+          windows_386_bytes="$(stat -c '%s' "$RUNNER_TEMP/punto-windows-386.exe")"
+          {
+            echo '### Phase 0B build sizes'
+            echo
+            echo '| Output | Bytes |'
+            echo '| --- | ---: |'
+            echo "| Frontend assets (uncompressed total) | $asset_bytes |"
+            echo "| Linux amd64 executable | $linux_bytes |"
+            echo "| Windows amd64 executable (cross-build) | $windows_amd64_bytes |"
+            echo "| Windows 386 executable (cross-build) | $windows_386_bytes |"
+          } >> "$GITHUB_STEP_SUMMARY"
