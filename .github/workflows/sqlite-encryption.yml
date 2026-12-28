@@ -1,0 +1,171 @@
+name: Phase 0C.2 SQLite encryption experiment
+
+on:
+  push:
+    branches:
+      - develop
+    paths:
+      - experiments/sqlite-encryption/**
+      - .github/workflows/sqlite-encryption.yml
+  pull_request:
+    branches:
+      - develop
+    paths:
+      - experiments/sqlite-encryption/**
+      - .github/workflows/sqlite-encryption.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: punto-de-venta-sqlite-encryption-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dependency-lock:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    outputs:
+      locked: ${{ steps.detect.outputs.locked }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - id: detect
+        name: Detect reviewed module lock
+        shell: bash
+        run: |
+          if [[ -f experiments/sqlite-encryption/go.sum && -f experiments/sqlite-encryption/module-versions.txt && -f experiments/sqlite-encryption/THIRD_PARTY_LICENSES.csv ]]; then
+            echo 'locked=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'locked=false' >> "$GITHUB_OUTPUT"
+          fi
+      - name: Generate the initial module lock and dependency license inventory
+        if: steps.detect.outputs.locked == 'false'
+        working-directory: experiments/sqlite-encryption
+        shell: bash
+        run: |
+          go mod tidy
+          go mod verify
+          go list -m all > module-versions.txt
+          go run github.com/google/go-licenses@v1.6.0 report ./... > THIRD_PARTY_LICENSES.csv
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.detect.outputs.locked == 'false'
+        with:
+          name: sqlite-encryption-dependency-bootstrap
+          path: |
+            experiments/sqlite-encryption/go.mod
+            experiments/sqlite-encryption/go.sum
+            experiments/sqlite-encryption/module-versions.txt
+            experiments/sqlite-encryption/THIRD_PARTY_LICENSES.csv
+          if-no-files-found: error
+          retention-days: 1
+      - name: Verify the reviewed module lock and license inventory
+        if: steps.detect.outputs.locked == 'true'
+        working-directory: experiments/sqlite-encryption
+        shell: bash
+        run: |
+          go mod tidy -diff
+          go mod verify
+          go list -m all > "$RUNNER_TEMP/module-versions.txt"
+          diff -u module-versions.txt "$RUNNER_TEMP/module-versions.txt"
+          go run github.com/google/go-licenses@v1.6.0 report ./... > "$RUNNER_TEMP/THIRD_PARTY_LICENSES.csv"
+          diff -u THIRD_PARTY_LICENSES.csv "$RUNNER_TEMP/THIRD_PARTY_LICENSES.csv"
+
+  linux-amd64:
+    needs: dependency-lock
+    if: needs.dependency-lock.outputs.locked == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CGO_ENABLED: '0'
+      GOOS: linux
+      GOARCH: amd64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Report toolchain and process architecture
+        run: |
+          go version
+          go env GOOS GOARCH CGO_ENABLED
+        working-directory: experiments/sqlite-encryption
+      - name: Verify dependency checksums
+        run: go mod verify
+        working-directory: experiments/sqlite-encryption
+      - name: Run encrypted SQLite qualification suite
+        run: go test -mod=readonly -v ./...
+        working-directory: experiments/sqlite-encryption
+
+  windows-amd64:
+    needs: dependency-lock
+    if: needs.dependency-lock.outputs.locked == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      CGO_ENABLED: '0'
+      GOOS: windows
+      GOARCH: amd64
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Report native runner and process architecture
+        run: |
+          go version
+          go env GOOS GOARCH CGO_ENABLED
+        working-directory: experiments/sqlite-encryption
+      - name: Verify dependency checksums
+        run: go mod verify
+        working-directory: experiments/sqlite-encryption
+      - name: Run encrypted SQLite qualification suite natively
+        run: go test -mod=readonly -v ./...
+        working-directory: experiments/sqlite-encryption
+
+  windows-386:
+    needs: dependency-lock
+    if: needs.dependency-lock.outputs.locked == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      CGO_ENABLED: '0'
+      GOOS: windows
+      GOARCH: '386'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Report cross-compilation target
+        run: |
+          go version
+          go env GOOS GOARCH CGO_ENABLED
+        working-directory: experiments/sqlite-encryption
+      - name: Verify dependency checksums
+        run: go mod verify
+        working-directory: experiments/sqlite-encryption
+      - name: Compile the Windows 386 test executable
+        run: go test -mod=readonly -c -o "$env:RUNNER_TEMP\sqlite-encryption-386.test.exe" ./...
+        working-directory: experiments/sqlite-encryption
+      - name: Run Windows 386 suite when hosted compatibility is available
+        shell: pwsh
+        run: |
+          $testBinary = Join-Path $env:RUNNER_TEMP 'sqlite-encryption-386.test.exe'
+          $wow64Kernel = Join-Path $env:WINDIR 'SysWOW64\kernel32.dll'
+          if (Test-Path $wow64Kernel) {
+            Write-Output '32-bit Windows compatibility files are present; executing the 386 test binary.'
+            & $testBinary -test.v
+            if ($LASTEXITCODE -ne 0) {
+              exit $LASTEXITCODE
+            }
+          } else {
+            Write-Output '32-bit Windows compatibility is unavailable; compilation passed, runtime execution not qualified.'
+          }

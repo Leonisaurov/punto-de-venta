@@ -10,6 +10,7 @@ on:
       - 'internal/webui/**'
       - 'tools/ci-smoke-demo.py'
       - 'README.md'
+      - '!experiments/**'
       - .github/workflows/go.yml
   pull_request:
     branches:
@@ -20,6 +21,7 @@ on:
       - 'internal/webui/**'
       - 'tools/ci-smoke-demo.py'
       - 'README.md'
+      - '!experiments/**'
       - .github/workflows/go.yml
   workflow_dispatch:
 

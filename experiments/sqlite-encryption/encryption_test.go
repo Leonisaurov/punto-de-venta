@@ -1,0 +1,638 @@
+package encryption_test
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"reflect"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+
+	sqlite3 "github.com/ncruces/go-sqlite3"
+	_ "github.com/ncruces/go-sqlite3/driver"
+	_ "github.com/ncruces/go-sqlite3/vfs/adiantum"
+)
+
+const sentinel = "PVD-SYNTHETIC-ENCRYPTION-SENTINEL-7c9f14b2"
+
+func TestMain(m *testing.M) {
+	fmt.Printf("TEST_PROCESS GOOS=%s GOARCH=%s\n", runtime.GOOS, runtime.GOARCH)
+	os.Exit(m.Run())
+}
+
+func TestEncryptedTransactionsReopenAndIntegrity(t *testing.T) {
+	root := t.TempDir()
+	dbPath := filepath.Join(root, "primary.sqlite")
+	key := newKey(t)
+	db := openDatabase(t, dbPath, key, "rwc")
+	defer db.Close()
+
+	if _, err := db.Exec(`CREATE TABLE records (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)`); err != nil {
+		t.Fatalf("create encrypted schema: %v", err)
+	}
+
+	tx, err := db.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("begin commit transaction: %v", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO records (payload) VALUES (?)`, sentinel); err != nil {
+		t.Fatalf("insert synthetic record: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit synthetic record: %v", err)
+	}
+
+	tx, err = db.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("begin rollback transaction: %v", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO records (payload) VALUES (?)`, "rolled-back synthetic record"); err != nil {
+		t.Fatalf("insert rollback record: %v", err)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("rollback synthetic record: %v", err)
+	}
+
+	var count int
+	if err := db.QueryRow(`SELECT COUNT(*) FROM records`).Scan(&count); err != nil {
+		t.Fatalf("read committed records: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("record count after rollback = %d, want 1", count)
+	}
+
+	// Hold two database/sql connections at once so the pool must supply distinct
+	// SQLite connections rather than reusing one sequentially.
+	db.SetMaxOpenConns(2)
+	first, err := db.Conn(context.Background())
+	if err != nil {
+		t.Fatalf("reserve first connection: %v", err)
+	}
+	second, err := db.Conn(context.Background())
+	if err != nil {
+		first.Close()
+		t.Fatalf("reserve second connection: %v", err)
+	}
+	var firstRaw, secondRaw any
+	if err := first.Raw(func(raw any) error { firstRaw = raw; return nil }); err != nil {
+		t.Fatalf("inspect first controlled connection: %v", err)
+	}
+	if err := second.Raw(func(raw any) error { secondRaw = raw; return nil }); err != nil {
+		second.Close()
+		first.Close()
+		t.Fatalf("inspect second controlled connection: %v", err)
+	}
+	firstSQLite, firstOK := firstRaw.(*sqlite3.Conn)
+	secondSQLite, secondOK := secondRaw.(*sqlite3.Conn)
+	if !firstOK || !secondOK {
+		t.Fatalf("driver exposed unexpected raw connection types: %T and %T", firstRaw, secondRaw)
+	}
+	if firstSQLite == secondSQLite {
+		t.Fatal("two reserved database/sql connections share one SQLite connection")
+	}
+	for i, conn := range []*sql.Conn{first, second} {
+		var got string
+		if err := conn.QueryRowContext(context.Background(), `SELECT payload FROM records WHERE id = 1`).Scan(&got); err != nil {
+			t.Fatalf("read from controlled connection %d: %v", i+1, err)
+		}
+		if got != sentinel {
+			t.Fatalf("controlled connection %d returned unexpected synthetic value", i+1)
+		}
+	}
+	if err := second.Close(); err != nil {
+		t.Fatalf("release second connection: %v", err)
+	}
+	if err := first.Close(); err != nil {
+		t.Fatalf("release first connection: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close encrypted database: %v", err)
+	}
+
+	db = openDatabase(t, dbPath, key, "rw")
+	defer db.Close()
+	var got string
+	if err := db.QueryRow(`SELECT payload FROM records WHERE id = 1`).Scan(&got); err != nil {
+		t.Fatalf("read committed record after reopen: %v", err)
+	}
+	if got != sentinel {
+		t.Fatal("reopened database returned unexpected synthetic value")
+	}
+	assertIntegrity(t, db)
+	if err := db.Close(); err != nil {
+		t.Fatalf("close reopened database: %v", err)
+	}
+	assertSentinelAbsent(t, artifactPaths(dbPath)...)
+	assertEncryptedHeader(t, dbPath)
+}
+
+func TestWrongKeyReadFailsWithoutChangingDatabase(t *testing.T) {
+	root := t.TempDir()
+	dbPath := filepath.Join(root, "wrong-key.sqlite")
+	key := newKey(t)
+	db := openDatabase(t, dbPath, key, "rwc")
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE records (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)`); err != nil {
+		t.Fatalf("create encrypted schema: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO records (payload) VALUES (?)`, sentinel); err != nil {
+		t.Fatalf("insert synthetic record: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close database before wrong-key read: %v", err)
+	}
+
+	before := snapshotArtifacts(t, dbPath)
+	wrongKey := newKey(t)
+	wrongDB, err := sql.Open("sqlite3", dataSourceName(dbPath, wrongKey, "rw"))
+	if err != nil {
+		t.Fatalf("prepare no-create wrong-key connection: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	pingErr := wrongDB.PingContext(ctx)
+	var count int
+	readErr := wrongDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM records`).Scan(&count)
+	closeErr := wrongDB.Close()
+	if pingErr != nil {
+		t.Fatalf("wrong-key connection did not reach the actual database-read phase: %v", pingErr)
+	}
+	if readErr == nil {
+		t.Fatal("wrong key allowed an actual query to read the existing database")
+	}
+	if closeErr != nil {
+		t.Fatalf("close wrong-key connection: %v", closeErr)
+	}
+	after := snapshotArtifacts(t, dbPath)
+	if !reflect.DeepEqual(before, after) {
+		t.Fatal("failed wrong-key read changed an existing database artifact")
+	}
+
+	db = openDatabase(t, dbPath, key, "rw")
+	defer db.Close()
+	if err := db.QueryRow(`SELECT COUNT(*) FROM records`).Scan(&count); err != nil {
+		t.Fatalf("read existing database with original key after wrong-key attempt: %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("record count after wrong-key attempt = %d, want 1", count)
+	}
+}
+
+func TestWALFileIsNonemptyAndDoesNotContainSentinel(t *testing.T) {
+	root := t.TempDir()
+	dbPath := filepath.Join(root, "wal.sqlite")
+	db := openDatabase(t, dbPath, newKey(t), "rwc")
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+
+	var mode string
+	if err := db.QueryRow(`PRAGMA journal_mode=WAL`).Scan(&mode); err != nil {
+		t.Fatalf("enable WAL: %v", err)
+	}
+	if !strings.EqualFold(mode, "wal") {
+		t.Fatalf("SQLite selected journal mode %q, want WAL", mode)
+	}
+	if _, err := db.Exec(`PRAGMA wal_autocheckpoint=0`); err != nil {
+		t.Fatalf("disable automatic WAL checkpoint for inspection: %v", err)
+	}
+	if _, err := db.Exec(`CREATE TABLE records (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)`); err != nil {
+		t.Fatalf("create WAL database schema: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO records (payload) VALUES (?)`, sentinel+strings.Repeat("w", 8192)); err != nil {
+		t.Fatalf("write WAL sentinel record: %v", err)
+	}
+
+	walPath := dbPath + "-wal"
+	info, err := os.Stat(walPath)
+	if err != nil {
+		t.Fatalf("observe WAL file while database remains open: %v", err)
+	}
+	if info.Size() == 0 {
+		t.Fatal("WAL file exists but is empty; it does not demonstrate persisted WAL content")
+	}
+	assertSentinelAbsent(t, artifactPaths(dbPath)...)
+	if err := db.Close(); err != nil {
+		t.Fatalf("close WAL database: %v", err)
+	}
+}
+
+func TestRollbackJournalIsNonemptyAndDoesNotContainSentinel(t *testing.T) {
+	root := t.TempDir()
+	dbPath := filepath.Join(root, "rollback.sqlite")
+	key := newKey(t)
+	db := openDatabase(t, dbPath, key, "rwc")
+	defer db.Close()
+	if _, err := db.Exec(`CREATE TABLE records (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)`); err != nil {
+		t.Fatalf("create rollback-journal schema: %v", err)
+	}
+	if _, err := db.Exec(`INSERT INTO records (payload) VALUES (?)`, sentinel+strings.Repeat("o", 8192)); err != nil {
+		t.Fatalf("write initial rollback-journal record: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close initial database: %v", err)
+	}
+
+	db = openDatabase(t, dbPath, key, "rw")
+	defer db.Close()
+	db.SetMaxOpenConns(1)
+	var mode string
+	if err := db.QueryRow(`PRAGMA journal_mode=DELETE`).Scan(&mode); err != nil {
+		t.Fatalf("select rollback journal mode: %v", err)
+	}
+	if !strings.EqualFold(mode, "delete") {
+		t.Fatalf("SQLite selected journal mode %q, want DELETE", mode)
+	}
+	if _, err := db.Exec(`PRAGMA cache_size=1`); err != nil {
+		t.Fatalf("constrain test connection cache: %v", err)
+	}
+	tx, err := db.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("begin journal-producing transaction: %v", err)
+	}
+	if _, err := tx.Exec(`UPDATE records SET payload=? WHERE id=1`, "replacement synthetic payload"+strings.Repeat("n", 8192)); err != nil {
+		tx.Rollback()
+		t.Fatalf("update existing record in open transaction: %v", err)
+	}
+	journalPath := dbPath + "-journal"
+	info, err := os.Stat(journalPath)
+	if err != nil {
+		tx.Rollback()
+		t.Fatalf("observe rollback journal before transaction ends: %v", err)
+	}
+	if info.Size() == 0 {
+		tx.Rollback()
+		t.Fatal("rollback journal exists but is empty; it does not demonstrate journal content")
+	}
+	assertSentinelAbsent(t, journalPath)
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("rollback journal-producing transaction: %v", err)
+	}
+	var got string
+	if err := db.QueryRow(`SELECT payload FROM records WHERE id=1`).Scan(&got); err != nil {
+		t.Fatalf("read restored row after rollback: %v", err)
+	}
+	if !strings.HasPrefix(got, sentinel) {
+		t.Fatal("rollback did not restore the original synthetic record")
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close rollback-journal database: %v", err)
+	}
+}
+
+func TestOnlineEncryptedBackupAndRestore(t *testing.T) {
+	root := t.TempDir()
+	sourcePath := filepath.Join(root, "source.sqlite")
+	backupPath := filepath.Join(root, "backup.sqlite")
+	restoredPath := filepath.Join(root, "restored.sqlite")
+	sourceKey := newKey(t)
+	backupKey := newKey(t)
+	restoredKey := newKey(t)
+
+	source := openDatabase(t, sourcePath, sourceKey, "rwc")
+	defer source.Close()
+	if _, err := source.Exec(`CREATE TABLE records (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)`); err != nil {
+		t.Fatalf("create source schema: %v", err)
+	}
+	tx, err := source.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("begin source transaction: %v", err)
+	}
+	if _, err := tx.Exec(`INSERT INTO records (payload) VALUES (?)`, sentinel+strings.Repeat("b", 8192)); err != nil {
+		tx.Rollback()
+		t.Fatalf("insert source record: %v", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatalf("commit source record: %v", err)
+	}
+	if err := source.Close(); err != nil {
+		t.Fatalf("close source before backup: %v", err)
+	}
+
+	sourceConn, err := sqlite3.Open(dataSourceName(sourcePath, sourceKey, "rw"))
+	if err != nil {
+		t.Fatalf("open source for SQLite online backup: %v", err)
+	}
+	defer sourceConn.Close()
+	if err := sourceConn.Backup("main", dataSourceName(backupPath, backupKey, "rwc")); err != nil {
+		sourceConn.Close()
+		t.Fatalf("execute SQLite online backup through encrypted destination VFS: %v", err)
+	}
+	if err := sourceConn.Close(); err != nil {
+		t.Fatalf("close online-backup source: %v", err)
+	}
+	if info, err := os.Stat(backupPath); err != nil || info.Size() == 0 {
+		t.Fatalf("online backup did not produce a nonempty destination: stat error %v", err)
+	}
+	backup := openDatabase(t, backupPath, backupKey, "rw")
+	assertRecordAndIntegrity(t, backup)
+	if err := backup.Close(); err != nil {
+		t.Fatalf("close verified backup: %v", err)
+	}
+	assertSentinelAbsent(t, artifactPaths(backupPath)...)
+	assertEncryptedHeader(t, backupPath)
+	assertWrongKeyReadFailsAndPreserves(t, backupPath, newKey(t))
+
+	restoreConn, err := sqlite3.Open(dataSourceName(restoredPath, restoredKey, "rwc"))
+	if err != nil {
+		t.Fatalf("create fresh encrypted restore destination: %v", err)
+	}
+	defer restoreConn.Close()
+	if err := restoreConn.Restore("main", dataSourceName(backupPath, backupKey, "ro")); err != nil {
+		restoreConn.Close()
+		t.Fatalf("restore using SQLite online backup API through independent encrypted VFS keys: %v", err)
+	}
+	if err := restoreConn.Close(); err != nil {
+		t.Fatalf("close online-restore destination: %v", err)
+	}
+
+	restored := openDatabase(t, restoredPath, restoredKey, "rw")
+	assertRecordAndIntegrity(t, restored)
+	if err := restored.Close(); err != nil {
+		t.Fatalf("close restored database: %v", err)
+	}
+	assertSentinelAbsent(t, artifactPaths(restoredPath)...)
+	assertEncryptedHeader(t, restoredPath)
+}
+
+func TestTemporarySQLiteStorageIsObservedInPrivateDirectory(t *testing.T) {
+	root := t.TempDir()
+	tempDir := filepath.Join(root, "sqlite-temp")
+	if err := os.Mkdir(tempDir, 0o700); err != nil {
+		t.Fatalf("create private SQLite temporary directory: %v", err)
+	}
+	t.Setenv("TMPDIR", tempDir)
+	t.Setenv("TEMP", tempDir)
+	t.Setenv("TMP", tempDir)
+	dbPath := filepath.Join(root, "temp-workload.sqlite")
+	db := openDatabase(t, dbPath, newKey(t), "rwc")
+	db.SetMaxOpenConns(1)
+	defer db.Close()
+	if _, err := db.Exec(`PRAGMA temp_store=FILE`); err != nil {
+		t.Fatalf("request file-backed temporary storage: %v", err)
+	}
+	var tempStore int
+	if err := db.QueryRow(`PRAGMA temp_store`).Scan(&tempStore); err != nil {
+		t.Fatalf("inspect selected temporary storage mode: %v", err)
+	}
+	if tempStore != 1 {
+		t.Fatalf("SQLite selected temp_store=%d, want FILE (1)", tempStore)
+	}
+	if _, err := db.Exec(`PRAGMA temp.cache_size=1`); err != nil {
+		t.Fatalf("set bounded temporary database cache: %v", err)
+	}
+	tx, err := db.BeginTx(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("begin temporary storage workload: %v", err)
+	}
+	if _, err := tx.Exec(`CREATE TEMP TABLE temp_payload (value TEXT NOT NULL)`); err != nil {
+		tx.Rollback()
+		t.Fatalf("create temporary workload table: %v", err)
+	}
+	statement, err := tx.PrepareContext(context.Background(), `INSERT INTO temp_payload (value) VALUES (?)`)
+	if err != nil {
+		tx.Rollback()
+		t.Fatalf("prepare temporary workload inserts: %v", err)
+	}
+	const rowCount = 256
+	for i := 0; i < rowCount; i++ {
+		value := fmt.Sprintf("%04d-%s", rowCount-i, strings.Repeat("t", 8192))
+		if i == 0 {
+			value = sentinel + strings.Repeat("t", 8192)
+		}
+		if _, err := statement.ExecContext(context.Background(), value); err != nil {
+			statement.Close()
+			tx.Rollback()
+			t.Fatalf("insert temporary synthetic row %d: %v", i, err)
+		}
+	}
+	if err := statement.Close(); err != nil {
+		tx.Rollback()
+		t.Fatalf("close temporary workload statement: %v", err)
+	}
+	rows, err := tx.QueryContext(context.Background(), `SELECT value FROM temp_payload ORDER BY value DESC`)
+	if err != nil {
+		tx.Rollback()
+		t.Fatalf("sort temporary workload: %v", err)
+	}
+	totalBytes := 0
+	for rows.Next() {
+		var value string
+		if err := rows.Scan(&value); err != nil {
+			rows.Close()
+			tx.Rollback()
+			t.Fatalf("read sorted temporary workload: %v", err)
+		}
+		totalBytes += len(value)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		tx.Rollback()
+		t.Fatalf("iterate sorted temporary workload: %v", err)
+	}
+	if err := rows.Close(); err != nil {
+		tx.Rollback()
+		t.Fatalf("close sorted temporary workload: %v", err)
+	}
+	if totalBytes < rowCount*8192 {
+		tx.Rollback()
+		t.Fatalf("temporary workload read %d bytes, below expected bound", totalBytes)
+	}
+
+	files := nonemptyFilesIn(t, tempDir)
+	if len(files) == 0 {
+		t.Log("No nonempty SQLite temporary files were observed in the private fixture directory after the forced FILE workload; temporary-file encryption remains unqualified.")
+	} else {
+		paths := make([]string, len(files))
+		for i, path := range files {
+			paths[i] = path
+		}
+		assertSentinelAbsent(t, paths...)
+		t.Logf("Observed %d nonempty SQLite temporary file(s) in the private fixture directory; the synthetic sentinel was absent.", len(files))
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatalf("rollback temporary storage workload: %v", err)
+	}
+	assertSentinelAbsent(t, artifactPaths(dbPath)...)
+}
+
+func openDatabase(t *testing.T, path string, key []byte, mode string) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite3", dataSourceName(path, key, mode))
+	if err != nil {
+		t.Fatalf("open encrypted SQLite database: %v", err)
+	}
+	db.SetMaxOpenConns(2)
+	db.SetMaxIdleConns(2)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := db.PingContext(ctx); err != nil {
+		db.Close()
+		t.Fatalf("initialize encrypted SQLite connection: %v", err)
+	}
+	return db
+}
+
+func dataSourceName(path string, key []byte, mode string) string {
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		panic("test fixture path must be absolute")
+	}
+	uriPath := filepath.ToSlash(absolute)
+	if runtime.GOOS == "windows" && len(uriPath) >= 2 && uriPath[1] == ':' {
+		uriPath = "/" + uriPath
+	}
+	query := url.Values{}
+	query.Set("hexkey", hex.EncodeToString(key))
+	query.Set("mode", mode)
+	query.Set("vfs", "adiantum")
+	return (&url.URL{Scheme: "file", Path: uriPath, RawQuery: query.Encode()}).String()
+}
+
+func newKey(t *testing.T) []byte {
+	t.Helper()
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		t.Fatal("generate ephemeral test key")
+	}
+	t.Cleanup(func() {
+		for i := range key {
+			key[i] = 0
+		}
+	})
+	return key
+}
+
+func assertRecordAndIntegrity(t *testing.T, db *sql.DB) {
+	t.Helper()
+	var got string
+	if err := db.QueryRow(`SELECT payload FROM records WHERE id=1`).Scan(&got); err != nil {
+		t.Fatalf("read backed-up synthetic record: %v", err)
+	}
+	if !strings.HasPrefix(got, sentinel) {
+		t.Fatal("backup or restored database returned unexpected synthetic content")
+	}
+	assertIntegrity(t, db)
+}
+
+func assertIntegrity(t *testing.T, db *sql.DB) {
+	t.Helper()
+	var result string
+	if err := db.QueryRow(`PRAGMA integrity_check`).Scan(&result); err != nil {
+		t.Fatalf("run SQLite integrity_check: %v", err)
+	}
+	if result != "ok" {
+		t.Fatalf("SQLite integrity_check returned %q, want ok", result)
+	}
+}
+
+func assertWrongKeyReadFailsAndPreserves(t *testing.T, dbPath string, wrongKey []byte) {
+	t.Helper()
+	before := snapshotArtifacts(t, dbPath)
+	db, err := sql.Open("sqlite3", dataSourceName(dbPath, wrongKey, "rw"))
+	if err != nil {
+		t.Fatalf("prepare no-create wrong-key connection: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	pingErr := db.PingContext(ctx)
+	var count int
+	readErr := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM records`).Scan(&count)
+	closeErr := db.Close()
+	if pingErr != nil {
+		t.Fatalf("wrong-key connection did not reach the actual database-read phase: %v", pingErr)
+	}
+	if readErr == nil {
+		t.Fatal("wrong key allowed an actual query to read the existing database")
+	}
+	if closeErr != nil {
+		t.Fatalf("close wrong-key connection: %v", closeErr)
+	}
+	if after := snapshotArtifacts(t, dbPath); !reflect.DeepEqual(before, after) {
+		t.Fatal("failed wrong-key read changed an existing database artifact")
+	}
+}
+
+func artifactPaths(dbPath string) []string {
+	return []string{dbPath, dbPath + "-wal", dbPath + "-journal", dbPath + "-shm"}
+}
+
+func snapshotArtifacts(t *testing.T, dbPath string) map[string][32]byte {
+	t.Helper()
+	snapshot := make(map[string][32]byte)
+	for _, path := range artifactPaths(dbPath) {
+		contents, err := os.ReadFile(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			t.Fatalf("read database artifact %s: %v", filepath.Base(path), err)
+		}
+		snapshot[filepath.Base(path)] = sha256.Sum256(contents)
+	}
+	return snapshot
+}
+
+func assertSentinelAbsent(t *testing.T, paths ...string) {
+	t.Helper()
+	for _, path := range paths {
+		contents, err := os.ReadFile(path)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			t.Fatalf("read fixture artifact %s: %v", filepath.Base(path), err)
+		}
+		if bytes.Contains(contents, []byte(sentinel)) {
+			t.Fatalf("synthetic plaintext sentinel appeared in persistent artifact %s", filepath.Base(path))
+		}
+	}
+}
+
+func assertEncryptedHeader(t *testing.T, path string) {
+	t.Helper()
+	contents, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read encrypted database header: %v", err)
+	}
+	if len(contents) == 0 {
+		t.Fatal("encrypted database file is empty")
+	}
+	if bytes.HasPrefix(contents, []byte("SQLite format 3\x00")) {
+		t.Fatal("database begins with the plaintext SQLite file header")
+	}
+}
+
+func nonemptyFilesIn(t *testing.T, directory string) []string {
+	t.Helper()
+	var paths []string
+	err := filepath.WalkDir(directory, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		info, err := entry.Info()
+		if err != nil {
+			return err
+		}
+		if info.Mode().IsRegular() && info.Size() > 0 {
+			paths = append(paths, path)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("inspect only the private SQLite temporary fixture: %v", err)
+	}
+	return paths
+}
