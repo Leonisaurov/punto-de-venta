@@ -1,16 +1,23 @@
 package catalogservice
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
+	"time"
 
 	"github.com/Leonisaurov/punto-de-venta/internal/authorization"
 	"github.com/Leonisaurov/punto-de-venta/internal/catalog"
+	"github.com/Leonisaurov/punto-de-venta/internal/keycustody"
 	"github.com/Leonisaurov/punto-de-venta/internal/money"
 	"github.com/Leonisaurov/punto-de-venta/internal/storage"
 )
@@ -563,5 +570,578 @@ func TestCatalogDataPersistsWhenEncryptedStoreClosesAndReopens(t *testing.T) {
 	got, err := service.GetProduct(context.Background(), fixture.actor, product.ID.String(), ReadOptions{})
 	if err != nil || got.ID != product.ID || got.BasePrice.MinorUnits() != 9223372036854775807 || got.BasePrice.Currency().Code() != "USD" {
 		t.Fatalf("reopened product = %+v, %v", got, err)
+	}
+}
+
+type concurrentResult[T any] struct {
+	value T
+	err   error
+}
+
+func runConcurrently[T any](calls ...func() (T, error)) []concurrentResult[T] {
+	ready := make(chan struct{}, len(calls))
+	start := make(chan struct{})
+	results := make(chan concurrentResult[T], len(calls))
+	for _, call := range calls {
+		go func(call func() (T, error)) {
+			ready <- struct{}{}
+			<-start
+			value, err := call()
+			results <- concurrentResult[T]{value: value, err: err}
+		}(call)
+	}
+	for range calls {
+		<-ready
+	}
+	close(start)
+	completed := make([]concurrentResult[T], 0, len(calls))
+	for range calls {
+		completed = append(completed, <-results)
+	}
+	return completed
+}
+
+func TestConcurrentIdenticalCreateCommitsOneMutation(t *testing.T) {
+	fixture := newServiceFixture(t, fullCatalogGrants()...)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	results := runConcurrently(
+		func() (catalog.Category, error) {
+			return fixture.service.CreateCategory(ctx, fixture.actor, "Concurrente", "same-retry")
+		},
+		func() (catalog.Category, error) {
+			return fixture.service.CreateCategory(ctx, fixture.actor, "Concurrente", "same-retry")
+		},
+	)
+	if results[0].err != nil || results[1].err != nil {
+		t.Fatalf("identical concurrent results errors = %v, %v; want both successful", results[0].err, results[1].err)
+	}
+	if results[0].value.ID != results[1].value.ID || results[0].value.Version != 1 || results[1].value.Version != 1 {
+		t.Fatalf("identical concurrent results differ: %+v and %+v", results[0].value, results[1].value)
+	}
+	if got := counts(t, fixture.store); got != (recordCounts{categories: 1, audits: 1, events: 1, idempotency: 1}) {
+		t.Fatalf("identical concurrent calls committed duplicate records: %+v", got)
+	}
+}
+
+func TestConcurrentConflictingCreateRequestsCannotBothUseOneKey(t *testing.T) {
+	fixture := newServiceFixture(t, fullCatalogGrants()...)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	results := runConcurrently(
+		func() (catalog.Category, error) {
+			return fixture.service.CreateCategory(ctx, fixture.actor, "Primera", "conflicting-retry")
+		},
+		func() (catalog.Category, error) {
+			return fixture.service.CreateCategory(ctx, fixture.actor, "Segunda", "conflicting-retry")
+		},
+	)
+	successes, conflicts := 0, 0
+	for _, result := range results {
+		if result.err == nil {
+			successes++
+		} else if errors.Is(result.err, ErrIdempotencyConflict) {
+			conflicts++
+		} else {
+			t.Fatalf("unexpected concurrent conflicting request error: %v", result.err)
+		}
+	}
+	if successes != 1 || conflicts != 1 {
+		t.Fatalf("concurrent same-key outcomes: successes=%d conflicts=%d; want one each", successes, conflicts)
+	}
+	if got := counts(t, fixture.store); got != (recordCounts{categories: 1, audits: 1, events: 1, idempotency: 1}) {
+		t.Fatalf("conflicting requests committed inconsistent records: %+v", got)
+	}
+}
+
+func TestConcurrentUpdatesWithSameExpectedVersionHaveOneWinner(t *testing.T) {
+	fixture := newServiceFixture(t, fullCatalogGrants()...)
+	category := createCategory(t, fixture, "Concurrente", "concurrent-update-setup")
+	before := counts(t, fixture.store)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	results := runConcurrently(
+		func() (catalog.Category, error) {
+			return fixture.service.UpdateCategory(ctx, fixture.actor, category.ID.String(), category.Version, "Nombre A", "update-a")
+		},
+		func() (catalog.Category, error) {
+			return fixture.service.UpdateCategory(ctx, fixture.actor, category.ID.String(), category.Version, "Nombre B", "update-b")
+		},
+	)
+	successes, conflicts := 0, 0
+	for _, result := range results {
+		if result.err == nil {
+			successes++
+			if result.value.Version != category.Version+1 {
+				t.Fatalf("winning update version = %d; want %d", result.value.Version, category.Version+1)
+			}
+		} else if errors.Is(result.err, ErrVersionConflict) {
+			conflicts++
+		} else {
+			t.Fatalf("unexpected concurrent update error: %v", result.err)
+		}
+	}
+	if successes != 1 || conflicts != 1 {
+		t.Fatalf("same-version update outcomes: successes=%d conflicts=%d; want one each", successes, conflicts)
+	}
+	current, err := fixture.service.GetCategory(ctx, fixture.actor, category.ID.String(), ReadOptions{})
+	if err != nil || current.Version != category.Version+1 || (current.Name != "Nombre A" && current.Name != "Nombre B") {
+		t.Fatalf("concurrent update winner state = %+v, %v", current, err)
+	}
+	if got, want := counts(t, fixture.store), (recordCounts{categories: before.categories, audits: before.audits + 1, events: before.events + 1, idempotency: before.idempotency + 1}); got != want {
+		t.Fatalf("concurrent updates wrote other than one complete mutation: got=%+v want=%+v", got, want)
+	}
+}
+
+func TestIdempotentRetrySurvivesEncryptedStoreAndServiceRestart(t *testing.T) {
+	fixture := newServiceFixture(t, fullCatalogGrants()...)
+	ctx := context.Background()
+	if _, err := fixture.service.CreateCategory(ctx, fixture.actor, "Original", "lost-response"); err != nil {
+		t.Fatalf("commit operation whose response is treated as lost: %v", err)
+	}
+	created, err := fixture.service.ListCategories(ctx, fixture.actor, ReadOptions{})
+	if err != nil || len(created) != 1 || created[0].Version != 1 {
+		t.Fatalf("read committed synthetic entity before restart: %+v, %v", created, err)
+	}
+	if _, err := fixture.service.UpdateCategory(ctx, fixture.actor, created[0].ID.String(), 1, "Actual posterior", "advance-version"); err != nil {
+		t.Fatalf("advance entity after the original response was lost: %v", err)
+	}
+	if err := fixture.store.Close(); err != nil {
+		t.Fatalf("close encrypted installation before restart: %v", err)
+	}
+	reopened, err := storage.Open(ctx, fixture.path, fixture.key)
+	if err != nil {
+		t.Fatalf("reopen encrypted installation after process restart: %v", err)
+	}
+	t.Cleanup(func() { _ = reopened.Close() })
+	policy, err := authorization.NewPolicy(authorization.PolicyInput{
+		RoleGrants: map[authorization.RoleID][]authorization.Permission{testRole: fullCatalogGrants()},
+	})
+	if err != nil {
+		t.Fatalf("reconstruct synthetic policy after restart: %v", err)
+	}
+	restartedService, err := New(reopened, policy, fixture.currency)
+	if err != nil {
+		t.Fatalf("reconstruct catalog service after restart: %v", err)
+	}
+	beforeRetry := counts(t, reopened)
+	replayed, err := restartedService.CreateCategory(ctx, fixture.actor, "Original", "lost-response")
+	if err != nil || replayed.ID != created[0].ID || replayed.Name != "Original" || replayed.Version != 1 {
+		t.Fatalf("post-restart retry = %+v, %v; want the original version-1 result", replayed, err)
+	}
+	current, err := restartedService.GetCategory(ctx, fixture.actor, created[0].ID.String(), ReadOptions{})
+	if err != nil || current.Name != "Actual posterior" || current.Version != 2 {
+		t.Fatalf("post-restart retry changed current entity: %+v, %v", current, err)
+	}
+	if _, err := restartedService.CreateCategory(ctx, fixture.actor, "Different request", "lost-response"); !errors.Is(err, ErrIdempotencyConflict) {
+		t.Fatalf("post-restart idempotency-key reuse error = %v; want ErrIdempotencyConflict", err)
+	}
+	deniedActor := mustPrincipal(t, string(fixture.actor.UserID()), map[authorization.Permission]authorization.Override{
+		authorization.PermissionCatalogCreate: authorization.OverrideDeny,
+	})
+	if _, err := restartedService.CreateCategory(ctx, deniedActor, "Original", "lost-response"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("post-restart replay without permission error = %v; want ErrForbidden", err)
+	}
+	if after := counts(t, reopened); after != beforeRetry {
+		t.Fatalf("post-restart retry/rejections wrote duplicate or partial records: before=%+v after=%+v", beforeRetry, after)
+	}
+}
+
+func TestAuditInsertionFailureRollsBackAndAllowsRetry(t *testing.T) {
+	fixture := newServiceFixture(t, fullCatalogGrants()...)
+	ctx := context.Background()
+	if err := fixture.store.Transaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `CREATE TRIGGER test_reject_catalog_audit BEFORE INSERT ON audit_records WHEN NEW.action = 'catalog.category.created' BEGIN SELECT RAISE(ABORT, 'synthetic audit failure'); END`)
+		return err
+	}); err != nil {
+		t.Fatalf("install test-only audit failure trigger: %v", err)
+	}
+	before := counts(t, fixture.store)
+	if _, err := fixture.service.CreateCategory(ctx, fixture.actor, "Audit rollback", "retry-after-audit-failure"); !errors.Is(err, ErrPersistence) {
+		t.Fatalf("triggered audit insertion error = %v; want ErrPersistence", err)
+	}
+	if after := counts(t, fixture.store); after != before {
+		t.Fatalf("audit failure partially committed catalog state: before=%+v after=%+v", before, after)
+	}
+	if err := fixture.store.Transaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DROP TRIGGER test_reject_catalog_audit`)
+		return err
+	}); err != nil {
+		t.Fatalf("remove test-only audit failure trigger: %v", err)
+	}
+	if _, err := fixture.service.CreateCategory(ctx, fixture.actor, "Audit rollback", "retry-after-audit-failure"); err != nil {
+		t.Fatalf("retry after rolled-back audit insertion: %v", err)
+	}
+	if got := counts(t, fixture.store); got != (recordCounts{categories: 1, audits: 1, events: 1, idempotency: 1}) {
+		t.Fatalf("audit failure retry counts = %+v", got)
+	}
+}
+
+func TestIdempotencyInsertionFailureRollsBackAllAssociatedRecords(t *testing.T) {
+	fixture := newServiceFixture(t, fullCatalogGrants()...)
+	ctx := context.Background()
+	if err := fixture.store.Transaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `CREATE TRIGGER test_reject_catalog_idempotency BEFORE INSERT ON idempotency_records WHEN NEW.idempotency_key = 'retry-after-idempotency-failure' BEGIN SELECT RAISE(ABORT, 'synthetic idempotency failure'); END`)
+		return err
+	}); err != nil {
+		t.Fatalf("install test-only idempotency failure trigger: %v", err)
+	}
+	before := counts(t, fixture.store)
+	if _, err := fixture.service.CreateCategory(ctx, fixture.actor, "Idempotency rollback", "retry-after-idempotency-failure"); !errors.Is(err, ErrPersistence) {
+		t.Fatalf("triggered idempotency insertion error = %v; want ErrPersistence", err)
+	}
+	if after := counts(t, fixture.store); after != before {
+		t.Fatalf("idempotency failure partially committed associated records: before=%+v after=%+v", before, after)
+	}
+	if err := fixture.store.Transaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DROP TRIGGER test_reject_catalog_idempotency`)
+		return err
+	}); err != nil {
+		t.Fatalf("remove test-only idempotency failure trigger: %v", err)
+	}
+	if _, err := fixture.service.CreateCategory(ctx, fixture.actor, "Idempotency rollback", "retry-after-idempotency-failure"); err != nil {
+		t.Fatalf("retry after rolled-back idempotency insertion: %v", err)
+	}
+	if got := counts(t, fixture.store); got != (recordCounts{categories: 1, audits: 1, events: 1, idempotency: 1}) {
+		t.Fatalf("idempotency failure retry counts = %+v", got)
+	}
+}
+
+func TestSelectedEntityUpdateFailurePreservesContentsAndVersion(t *testing.T) {
+	fixture := newServiceFixture(t, fullCatalogGrants()...)
+	ctx := context.Background()
+	category := createCategory(t, fixture, "Preservada", "update-failure-setup")
+	if err := fixture.store.Transaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `CREATE TRIGGER test_reject_catalog_update BEFORE UPDATE OF name ON categories WHEN NEW.name = 'Update rechazado' BEGIN SELECT RAISE(ABORT, 'synthetic mutation failure'); END`)
+		return err
+	}); err != nil {
+		t.Fatalf("install test-only catalog update failure trigger: %v", err)
+	}
+	before := counts(t, fixture.store)
+	if _, err := fixture.service.UpdateCategory(ctx, fixture.actor, category.ID.String(), category.Version, "Update rechazado", "retry-after-update-failure"); !errors.Is(err, ErrPersistence) {
+		t.Fatalf("triggered catalog update error = %v; want ErrPersistence", err)
+	}
+	if after := counts(t, fixture.store); after != before {
+		t.Fatalf("failed selected-entity update wrote associated records: before=%+v after=%+v", before, after)
+	}
+	current, err := fixture.service.GetCategory(ctx, fixture.actor, category.ID.String(), ReadOptions{})
+	if err != nil || current.Name != "Preservada" || current.Version != category.Version {
+		t.Fatalf("entity after failed update = %+v, %v; want unchanged contents/version", current, err)
+	}
+	if err := fixture.store.Transaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DROP TRIGGER test_reject_catalog_update`)
+		return err
+	}); err != nil {
+		t.Fatalf("remove test-only catalog update failure trigger: %v", err)
+	}
+	updated, err := fixture.service.UpdateCategory(ctx, fixture.actor, category.ID.String(), category.Version, "Update aceptado", "retry-after-update-failure")
+	if err != nil || updated.Name != "Update aceptado" || updated.Version != category.Version+1 {
+		t.Fatalf("retry after failed selected-entity update = %+v, %v", updated, err)
+	}
+}
+
+func TestCanceledCatalogMutationPropagatesCancellationWithoutWrites(t *testing.T) {
+	fixture := newServiceFixture(t, fullCatalogGrants()...)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	before := counts(t, fixture.store)
+	if _, err := fixture.service.CreateCategory(ctx, fixture.actor, "Cancelada", "canceled-command"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled catalog command error = %v; want context.Canceled", err)
+	}
+	if after := counts(t, fixture.store); after != before {
+		t.Fatalf("canceled catalog command wrote records: before=%+v after=%+v", before, after)
+	}
+}
+
+func TestCatalogRecordsAndIdempotencySurviveAuthenticatedBackupRestore(t *testing.T) {
+	ctx := context.Background()
+	root := t.TempDir()
+	const sentinel = "PVD-SYNTHETIC-CATALOG-BACKUP-84c91f"
+	const ownerPassphrase = "synthetic catalog backup owner passphrase"
+	vault, recoveryCredential, err := keycustody.Initialize(ctx, filepath.Join(root, "source"), ownerPassphrase)
+	if err != nil {
+		t.Fatalf("initialize isolated encrypted source installation: %v", err)
+	}
+	t.Cleanup(func() { _ = vault.Close() })
+	currency := mustCurrency(t, "USD", 2)
+	policy, err := authorization.NewPolicy(authorization.PolicyInput{
+		RoleGrants: map[authorization.RoleID][]authorization.Permission{testRole: fullCatalogGrants()},
+	})
+	if err != nil {
+		t.Fatalf("create synthetic backup-test policy: %v", err)
+	}
+	actor := mustPrincipal(t, "00000000000000000000000000000001", nil)
+	var service *Service
+	var sourceSnapshot [][]string
+	var originalCategory catalog.Category
+	var archivedCategory catalog.Category
+	var pricedProduct catalog.Product
+	var zeroProduct catalog.Product
+	var productInArchivedCategory catalog.Product
+	err = vault.WithStore(func(store *storage.Store) error {
+		service, err = New(store, policy, currency)
+		if err != nil {
+			return err
+		}
+		originalCategory, err = service.CreateCategory(ctx, actor, "Bebidas", "backup-active-category")
+		if err != nil {
+			return err
+		}
+		if _, err = service.UpdateCategory(ctx, actor, originalCategory.ID.String(), originalCategory.Version, "Bebidas frías", "backup-category-update"); err != nil {
+			return err
+		}
+		archivedCategory, err = service.CreateCategory(ctx, actor, "Archivada", "backup-archived-category")
+		if err != nil {
+			return err
+		}
+		pricedProduct, err = service.CreateProduct(ctx, actor, "Agua", originalCategory.ID.String(), mustMoney(t, 1999, currency), "backup-priced-product")
+		if err != nil {
+			return err
+		}
+		pricedProduct, err = service.ModifyProductPrice(ctx, actor, pricedProduct.ID.String(), pricedProduct.Version, mustMoney(t, 2250, currency), "backup-price-change")
+		if err != nil {
+			return err
+		}
+		zeroProduct, err = service.CreateProduct(ctx, actor, "Agua gratuita", originalCategory.ID.String(), mustMoney(t, 0, currency), "backup-zero-product")
+		if err != nil {
+			return err
+		}
+		zeroProduct, err = service.ArchiveProduct(ctx, actor, zeroProduct.ID.String(), zeroProduct.Version, "backup-archive-product")
+		if err != nil {
+			return err
+		}
+		productInArchivedCategory, err = service.CreateProduct(ctx, actor, sentinel, archivedCategory.ID.String(), mustMoney(t, 7, currency), "backup-product-in-archived-category")
+		if err != nil {
+			return err
+		}
+		archivedCategory, err = service.ArchiveCategory(ctx, actor, archivedCategory.ID.String(), archivedCategory.Version, "backup-archive-category")
+		if err != nil {
+			return err
+		}
+		sourceSnapshot, err = catalogPersistenceSnapshot(ctx, store)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("create synthetic catalog state in Vault: %v", err)
+	}
+	backupDirectory := filepath.Join(root, "authenticated-backup")
+	createdAt := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+	manifest, err := vault.CreateBackup(ctx, keycustody.BackupOptions{
+		DestinationDir: backupDirectory, Sequence: 9, CreatedAt: createdAt,
+		OwnerPassphrase: ownerPassphrase, RecoveryCredential: recoveryCredential,
+	})
+	if err != nil {
+		t.Fatalf("create authenticated encrypted catalog backup: %v", err)
+	}
+	inspected, err := keycustody.InspectBackup(backupDirectory, recoveryCredential)
+	if err != nil || inspected.BackupID != manifest.BackupID || inspected.Sequence != manifest.Sequence {
+		t.Fatalf("inspect catalog backup: manifest=%+v err=%v", inspected, err)
+	}
+	restored, restoredRecovery, restoredManifest, err := keycustody.RestoreBackup(ctx, keycustody.RestoreBackupOptions{
+		BackupDirectory: backupDirectory, BackupCredential: recoveryCredential,
+		DestinationDirectory: filepath.Join(root, "restored"), NewOwnerPassphrase: "synthetic restored catalog owner passphrase",
+		Confirmation: keycustody.RestoreConfirmation{Confirmed: true, BackupID: inspected.BackupID, Sequence: inspected.Sequence},
+	})
+	if err != nil {
+		t.Fatalf("restore authenticated catalog backup into fresh installation: %v", err)
+	}
+	t.Cleanup(func() { _ = restored.Close() })
+	if restoredManifest.BackupID != manifest.BackupID || restoredManifest.Sequence != manifest.Sequence {
+		t.Fatalf("restore returned different backup metadata: got=%+v want=%+v", restoredManifest, manifest)
+	}
+	var restoredService *Service
+	var restoredStore *storage.Store
+	var restoredSnapshot [][]string
+	err = restored.WithStore(func(store *storage.Store) error {
+		restoredStore = store
+		restoredService, err = New(store, policy, currency)
+		if err != nil {
+			return err
+		}
+		restoredSnapshot, err = catalogPersistenceSnapshot(ctx, store)
+		return err
+	})
+	if err != nil {
+		t.Fatalf("construct catalog service for restored Vault: %v", err)
+	}
+	if !reflect.DeepEqual(restoredSnapshot, sourceSnapshot) {
+		t.Fatalf("restored catalog/domain history snapshot differs from source:\nrestored=%v\nsource=%v", restoredSnapshot, sourceSnapshot)
+	}
+	if got := counts(t, restoredStore); got != (recordCounts{categories: 2, products: 3, audits: 9, events: 9, idempotency: 9}) {
+		t.Fatalf("restored durable catalog record counts = %+v", got)
+	}
+	categories, err := restoredService.ListCategories(ctx, actor, ReadOptions{IncludeArchived: true})
+	if err != nil || len(categories) != 2 {
+		t.Fatalf("restored categories = %+v, %v; want active and archived categories", categories, err)
+	}
+	categoryByID := make(map[catalog.ID]catalog.Category, len(categories))
+	for _, category := range categories {
+		categoryByID[category.ID] = category
+	}
+	gotOriginalCategory := categoryByID[originalCategory.ID]
+	if gotOriginalCategory.ID != originalCategory.ID || gotOriginalCategory.Name != "Bebidas frías" || gotOriginalCategory.Version != 2 || !gotOriginalCategory.IsActive {
+		t.Fatalf("restored category identity/name/state/version mismatch: %+v", categories)
+	}
+	gotArchivedCategory := categoryByID[archivedCategory.ID]
+	if gotArchivedCategory.ID != archivedCategory.ID || gotArchivedCategory.Version != 2 || gotArchivedCategory.IsActive {
+		t.Fatalf("restored archived category identity/state/version mismatch: %+v", gotArchivedCategory)
+	}
+	products, err := restoredService.ListProducts(ctx, actor, ReadOptions{IncludeArchived: true})
+	if err != nil || len(products) != 3 {
+		t.Fatalf("restored products = %+v, %v; want priced, zero, and archived-category products", products, err)
+	}
+	productByID := make(map[catalog.ID]catalog.Product, len(products))
+	for _, product := range products {
+		productByID[product.ID] = product
+	}
+	gotPriced := productByID[pricedProduct.ID]
+	if gotPriced.ID != pricedProduct.ID || gotPriced.CategoryID != originalCategory.ID || gotPriced.Version != 2 || gotPriced.BasePrice.MinorUnits() != 2250 ||
+		gotPriced.BasePrice.Currency().Code() != "USD" || gotPriced.BasePrice.Currency().Scale() != 2 || !gotPriced.IsActive {
+		t.Fatalf("restored changed-price product mismatch: %+v", gotPriced)
+	}
+	gotZero := productByID[zeroProduct.ID]
+	if gotZero.ID != zeroProduct.ID || gotZero.Version != 2 || gotZero.BasePrice.MinorUnits() != 0 || gotZero.IsActive {
+		t.Fatalf("restored zero-price archived product mismatch: %+v", gotZero)
+	}
+	gotArchivedCategoryProduct := productByID[productInArchivedCategory.ID]
+	if gotArchivedCategoryProduct.ID != productInArchivedCategory.ID || gotArchivedCategoryProduct.CategoryID != archivedCategory.ID || !gotArchivedCategoryProduct.IsActive {
+		t.Fatalf("restored product under archived category mismatch: %+v", gotArchivedCategoryProduct)
+	}
+	beforeRetry := counts(t, restoredStore)
+	replayed, err := restoredService.CreateCategory(ctx, actor, "Bebidas", "backup-active-category")
+	if err != nil || replayed.ID != originalCategory.ID || replayed.Version != 1 || replayed.Name != "Bebidas" {
+		t.Fatalf("restored authorized retry = %+v, %v; want original version-1 result", replayed, err)
+	}
+	current, err := restoredService.GetCategory(ctx, actor, originalCategory.ID.String(), ReadOptions{})
+	if err != nil || current.Name != "Bebidas frías" || current.Version != 2 {
+		t.Fatalf("restored idempotent retry changed current catalog entity: %+v, %v", current, err)
+	}
+	if after := counts(t, restoredStore); after != beforeRetry {
+		t.Fatalf("restored idempotent retry duplicated catalog or history rows: before=%+v after=%+v", beforeRetry, after)
+	}
+	if err := vault.Lock(); err != nil {
+		t.Fatalf("close source Vault after backup/restore: %v", err)
+	}
+	for _, directory := range []string{filepath.Join(root, "source"), backupDirectory, filepath.Join(root, "restored")} {
+		assertNoSyntheticPlaintext(t, directory, []byte(sentinel))
+	}
+	if err := vault.UnlockOwner(ctx, ownerPassphrase); err != nil {
+		t.Fatalf("reopen original source installation: %v", err)
+	}
+	if err := vault.WithStore(func(store *storage.Store) error {
+		finalSnapshot, err := catalogPersistenceSnapshot(ctx, store)
+		if err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(finalSnapshot, sourceSnapshot) {
+			return fmt.Errorf("source installation changed during backup/restore")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify source installation remains unchanged: %v", err)
+	}
+	if err := restored.Lock(); err != nil {
+		t.Fatalf("lock restored installation before reopening it: %v", err)
+	}
+	reopenedRestored, err := keycustody.Open(filepath.Join(root, "restored"))
+	if err != nil {
+		t.Fatalf("reopen restored installation in fresh manager: %v", err)
+	}
+	t.Cleanup(func() { _ = reopenedRestored.Close() })
+	if err := reopenedRestored.UnlockOwner(ctx, "synthetic restored catalog owner passphrase"); err != nil {
+		t.Fatalf("unlock reopened restored installation: %v", err)
+	}
+	if err := reopenedRestored.WithStore(func(store *storage.Store) error {
+		finalSnapshot, err := catalogPersistenceSnapshot(ctx, store)
+		if err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(finalSnapshot, sourceSnapshot) {
+			return fmt.Errorf("reopened restored snapshot differs from source")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify catalog and durable history after restored Vault reopen: %v", err)
+	}
+}
+
+func catalogPersistenceSnapshot(ctx context.Context, store *storage.Store) ([][]string, error) {
+	var snapshot [][]string
+	err := store.Transaction(ctx, func(tx *sql.Tx) error {
+		for _, table := range []struct {
+			name  string
+			order string
+		}{
+			{name: "categories", order: "id"},
+			{name: "products", order: "id"},
+			{name: "audit_records", order: "id"},
+			{name: "outbox_events", order: "id"},
+			{name: "idempotency_records", order: "scope, idempotency_key"},
+		} {
+			rows, err := tx.QueryContext(ctx, "SELECT * FROM "+table.name+" ORDER BY "+table.order)
+			if err != nil {
+				return err
+			}
+			columns, err := rows.Columns()
+			if err != nil {
+				_ = rows.Close()
+				return err
+			}
+			for rows.Next() {
+				values := make([]any, len(columns))
+				destinations := make([]any, len(columns))
+				for index := range values {
+					destinations[index] = &values[index]
+				}
+				if err := rows.Scan(destinations...); err != nil {
+					_ = rows.Close()
+					return err
+				}
+				row := []string{table.name}
+				for _, value := range values {
+					switch typed := value.(type) {
+					case []byte:
+						row = append(row, "bytes:"+hex.EncodeToString(typed))
+					case nil:
+						row = append(row, "<null>")
+					default:
+						row = append(row, fmt.Sprintf("%T:%v", value, value))
+					}
+				}
+				snapshot = append(snapshot, row)
+			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			if err := rows.Close(); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return snapshot, err
+}
+
+func assertNoSyntheticPlaintext(t *testing.T, directory string, sentinel []byte) {
+	t.Helper()
+	err := filepath.Walk(directory, func(path string, info os.FileInfo, err error) error {
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return nil
+		}
+		contents, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		if bytes.Contains(contents, sentinel) {
+			return fmt.Errorf("synthetic plaintext sentinel appears in %s", info.Name())
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("inspect isolated encrypted artifacts under %s: %v", filepath.Base(directory), err)
 	}
 }
