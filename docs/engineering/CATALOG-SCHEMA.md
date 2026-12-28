@@ -1,6 +1,6 @@
 # Phase 1B.1 — catalog schema and value contracts
 
-Status: schema/value primitives were qualified for synthetic use on candidate `10c856b0acd7b9678271057bfeb4a54b6b772884` (storage run `52266374442`; application/build/smoke run `52266374336`). Phase 1B.2 adds a synthetic-only service contract and commands; its exact-candidate hosted result is recorded in `EVIDENCE.md`. No authentication, business HTTP endpoint, UI, or real-data path is added.
+Status: schema/value primitives were qualified for synthetic use on candidate `10c856b0acd7b9678271057bfeb4a54b6b772884` (storage run `52266374442`; application/build/smoke run `52266374336`). Phase 1B.2's service candidate `43c3bbd684e543a8368c526d3a2c5863fc5c711f` passed hosted storage run `52356413357` and application/build/smoke run `52356413502`; schema version remains 2. No authentication, business HTTP endpoint, UI, or real-data path is added.
 
 ## Migration ownership
 

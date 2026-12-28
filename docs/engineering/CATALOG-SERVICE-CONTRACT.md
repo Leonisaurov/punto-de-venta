@@ -1,6 +1,6 @@
 # Phase 1B.2 — synthetic catalog service contract
 
-Status: implementation is present; exact-candidate hosted qualification is pending. This contract covers synthetic data only. It does not authorize real data, production readiness, HTTP business endpoints, or binary distribution.
+Status: candidate `43c3bbd684e543a8368c526d3a2c5863fc5c711f` passed storage run `52356413357` and application/build/smoke run `52356413502`. This contract covers synthetic data only. It does not authorize real data, production readiness, HTTP business endpoints, or binary distribution.
 
 ## Responsibilities and public operations
 
@@ -55,4 +55,4 @@ The service is not referenced by `internal/app`, the HTTP server, demo endpoints
 
 This work does not change schema version 2 or the existing storage/key-custody/backup lifecycle. Adiantum still lacks authenticated active-page integrity and cryptographic anti-rollback. Production authentication and persistent actor resolution, TLS, physical Windows 10, physical power-loss durability, representative low-resource hardware, source-provenance/notices, and binary-distribution gates remain open. Hosted Windows is not physical Windows 10 qualification.
 
-Next checkpoint after the exact hosted matrix passes: Phase 1B.3 — catalog failure, restart, and persistence qualification, limited to concrete remaining integration gaps rather than duplicating passing tests.
+Next checkpoint: Phase 1B.3 — catalog failure, restart, and persistence qualification, limited to concrete remaining integration gaps rather than duplicating passing tests.
