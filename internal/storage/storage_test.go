@@ -36,8 +36,8 @@ func TestCreateTransactionPersistenceAndEncryptedArtifact(t *testing.T) {
 		t.Fatalf("create encrypted store: %v", err)
 	}
 	closeStoreOnCleanup(t, store)
-	if version, err := store.SchemaVersion(ctx); err != nil || version != 4 {
-		t.Fatalf("initial schema version = %d, %v; want 4", version, err)
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 5 {
+		t.Fatalf("initial schema version = %d, %v; want 5", version, err)
 	}
 	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `CREATE TABLE synthetic_records (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)`); err != nil {
@@ -211,8 +211,8 @@ func TestMigrationIsAtomicAndRepeatedOpenIsIdempotent(t *testing.T) {
 	}
 	closeStoreOnCleanup(t, store)
 	defer store.Close()
-	if version, err := store.SchemaVersion(ctx); err != nil || version != 4 {
-		t.Fatalf("schema version after repeated open = %d, %v; want 4", version, err)
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 5 {
+		t.Fatalf("schema version after repeated open = %d, %v; want 5", version, err)
 	}
 	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
 		var count int
@@ -225,6 +225,114 @@ func TestMigrationIsAtomicAndRepeatedOpenIsIdempotent(t *testing.T) {
 		return nil
 	}); err != nil {
 		t.Fatalf("verify migration ran once: %v", err)
+	}
+}
+
+func TestTLSIdentityV4ToV5MigrationPreservesDataAndRollsBackAtomically(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "tls-migration.sqlite")
+	key := testKey(t)
+	store, err := Create(ctx, path, key)
+	if err != nil {
+		t.Fatalf("create encrypted schema-v5 fixture: %v", err)
+	}
+	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `CREATE TABLE tls_migration_sentinel (payload TEXT NOT NULL)`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO tls_migration_sentinel (payload) VALUES (?)`, testSentinel); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DROP TABLE installation_tls_authorities`); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `PRAGMA user_version = 4`)
+		return err
+	}); err != nil {
+		t.Fatalf("prepare encrypted schema-v4 upgrade fixture: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close schema-v4 fixture: %v", err)
+	}
+
+	store, err = Open(ctx, path, key)
+	if err != nil {
+		t.Fatalf("migrate encrypted schema v4 to v5: %v", err)
+	}
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 5 {
+		t.Fatalf("migrated schema version = %d, %v; want 5", version, err)
+	}
+	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
+		var payload string
+		if err := tx.QueryRowContext(ctx, `SELECT payload FROM tls_migration_sentinel`).Scan(&payload); err != nil || payload != testSentinel {
+			return fmt.Errorf("preserved v4 sentinel = %q, %v", payload, err)
+		}
+		var rows int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM installation_tls_authorities`).Scan(&rows); err != nil {
+			return err
+		}
+		if rows != 0 {
+			return fmt.Errorf("migration created %d TLS identities; want none", rows)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify migrated schema preservation and no implicit TLS identity: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close migrated schema-v5 fixture: %v", err)
+	}
+	store, err = Open(ctx, path, key)
+	if err != nil {
+		t.Fatalf("repeat opening schema v5: %v", err)
+	}
+	closeStoreOnCleanup(t, store)
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 5 {
+		t.Fatalf("reopened schema version = %d, %v; want 5", version, err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close repeated schema-v5 fixture: %v", err)
+	}
+
+	rollbackPath := filepath.Join(t.TempDir(), "tls-migration-rollback.sqlite")
+	rollbackKey := testKey(t)
+	rollbackStore, err := Create(ctx, rollbackPath, rollbackKey)
+	if err != nil {
+		t.Fatalf("create encrypted rollback fixture: %v", err)
+	}
+	if err := rollbackStore.Transaction(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DROP TABLE installation_tls_authorities`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `CREATE TABLE installation_tls_authorities (marker TEXT NOT NULL)`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO installation_tls_authorities (marker) VALUES (?)`, testSentinel); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `PRAGMA user_version = 4`)
+		return err
+	}); err != nil {
+		t.Fatalf("prepare intentional schema-v5 migration conflict: %v", err)
+	}
+	if err := rollbackStore.Close(); err != nil {
+		t.Fatalf("close rollback fixture: %v", err)
+	}
+	before := snapshotArtifacts(t, rollbackPath)
+	if _, err := Open(ctx, rollbackPath, rollbackKey); !errors.Is(err, ErrMigration) {
+		t.Fatalf("conflicting TLS migration error = %v; want ErrMigration", err)
+	}
+	if after := snapshotArtifacts(t, rollbackPath); !equalSnapshots(before, after) {
+		t.Fatal("failed TLS migration modified encrypted database artifacts")
+	}
+	fixture := openFixture(t, rollbackPath, rollbackKey, "rw")
+	defer fixture.Close()
+	var version int
+	if err := fixture.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil || version != 4 {
+		t.Fatalf("schema version after rolled-back TLS migration = %d, %v; want 4", version, err)
+	}
+	var marker string
+	if err := fixture.QueryRowContext(ctx, `SELECT marker FROM installation_tls_authorities`).Scan(&marker); err != nil || marker != testSentinel {
+		t.Fatalf("preexisting conflict row after TLS migration rollback = %q, %v", marker, err)
 	}
 }
 

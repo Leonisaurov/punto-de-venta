@@ -2,6 +2,8 @@ package server
 
 import (
 	"context"
+	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -93,5 +95,29 @@ func TestServeGracefulShutdownWaitsForActiveRequest(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("server did not stop after the request finished")
+	}
+}
+
+func TestServeTLSRejectsMissingAndObsoleteConfiguration(t *testing.T) {
+	tests := []struct {
+		name   string
+		config *tls.Config
+	}{
+		{name: "missing"},
+		{name: "missing-certificate", config: &tls.Config{MinVersion: tls.VersionTLS12}},
+		{name: "obsolete-minimum", config: &tls.Config{MinVersion: tls.VersionTLS10, Certificates: []tls.Certificate{{}}}},
+		{name: "obsolete-maximum", config: &tls.Config{MinVersion: tls.VersionTLS12, MaxVersion: tls.VersionTLS10, Certificates: []tls.Certificate{{}}}},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			if err != nil {
+				t.Fatalf("listen on test loopback: %v", err)
+			}
+			defer listener.Close()
+			if err := ServeTLS(context.Background(), listener, http.NotFoundHandler(), test.config); !errors.Is(err, ErrInvalidTLSConfig) {
+				t.Fatalf("invalid TLS config error = %v; want ErrInvalidTLSConfig", err)
+			}
+		})
 	}
 }
