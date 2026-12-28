@@ -685,8 +685,8 @@ func TestStaleV3MigrationDoesNotReplayAfterAnotherOpenerAdvancesSchema(t *testin
 		t.Fatalf("first opener migrates schema v3: %v", err)
 	}
 	closeStoreOnCleanup(t, store)
-	if err := applyMigration(ctx, store.db, schemaV4Migration, 4); err != nil {
-		t.Fatalf("stale opener should observe the already committed v5 migration: %v", err)
+	if err := applyMigration(ctx, store.db, schemaV4Migration, 4); !errors.Is(err, ErrMigration) {
+		t.Fatalf("stale v3 migration against schema v5 error = %v; want ErrMigration", err)
 	}
 	if version, err := store.SchemaVersion(ctx); err != nil || version != 5 {
 		t.Fatalf("schema version after stale migration attempt = %d, %v; want 5", version, err)

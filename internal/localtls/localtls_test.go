@@ -413,14 +413,20 @@ func TestLoopbackHTTPSUsesTrustedTLSAndNeverFallsBackToHTTP(t *testing.T) {
 			transport.CloseIdleConnections()
 		}
 	}
-	plainClient := &http.Client{Timeout: 3 * time.Second, Transport: &http.Transport{Proxy: nil}}
+	plainTransport := &http.Transport{Proxy: nil}
+	plainClient := &http.Client{Timeout: 3 * time.Second, Transport: plainTransport}
 	plainResponse, plainErr := plainClient.Get("http://" + listener.Addr().String())
 	if plainErr == nil {
-		if plainResponse != nil {
-			_ = plainResponse.Body.Close()
+		body, readErr := io.ReadAll(plainResponse.Body)
+		_ = plainResponse.Body.Close()
+		if readErr != nil || plainResponse.StatusCode != http.StatusBadRequest || strings.Contains(string(body), "synthetic-tls-ok") {
+			plainTransport.CloseIdleConnections()
+			t.Fatalf("plaintext request was not rejected by the HTTPS server: status=%d body=%q readErr=%v", plainResponse.StatusCode, body, readErr)
 		}
-		t.Fatal("TLS listener accepted a plaintext HTTP request")
+	} else if plainResponse != nil {
+		_ = plainResponse.Body.Close()
 	}
+	plainTransport.CloseIdleConnections()
 	cancel()
 	select {
 	case err := <-serveResult:
