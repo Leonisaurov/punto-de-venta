@@ -53,6 +53,7 @@ jobs:
           go list -m all > module-versions.txt
           go run github.com/google/go-licenses@v1.6.0 report ./... > THIRD_PARTY_LICENSES.csv
           test -s THIRD_PARTY_LICENSES.csv || { echo 'Dependency license inventory is empty.' >&2; exit 1; }
+          awk -F, '$NF == "Unknown" && $1 != "github.com/Leonisaurov/punto-de-venta/experiments/sqlite-encryption" && $1 != "github.com/ncruces/go-sqlite3-wasm/v6" { print "Unreviewed unknown license: " $1 > "/dev/stderr"; unknown = 1 } END { exit unknown }' THIRD_PARTY_LICENSES.csv
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: steps.detect.outputs.locked == 'false'
         with:
@@ -75,6 +76,7 @@ jobs:
           diff -u module-versions.txt "$RUNNER_TEMP/module-versions.txt"
           go run github.com/google/go-licenses@v1.6.0 report ./... > "$RUNNER_TEMP/THIRD_PARTY_LICENSES.csv"
           test -s "$RUNNER_TEMP/THIRD_PARTY_LICENSES.csv" || { echo 'Dependency license inventory is empty.' >&2; exit 1; }
+          awk -F, '$NF == "Unknown" && $1 != "github.com/Leonisaurov/punto-de-venta/experiments/sqlite-encryption" && $1 != "github.com/ncruces/go-sqlite3-wasm/v6" { print "Unreviewed unknown license: " $1 > "/dev/stderr"; unknown = 1 } END { exit unknown }' "$RUNNER_TEMP/THIRD_PARTY_LICENSES.csv"
           diff -u THIRD_PARTY_LICENSES.csv "$RUNNER_TEMP/THIRD_PARTY_LICENSES.csv"
 
   linux-amd64:
