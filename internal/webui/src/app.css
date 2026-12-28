@@ -21,6 +21,7 @@
 body {
 	min-inline-size: 320px;
 	min-block-size: 100vh;
+	min-block-size: 100dvh;
 	margin: 0;
 }
 
@@ -86,6 +87,7 @@ main {
 	display: grid;
 	align-content: center;
 	padding-block: clamp(4rem, 12vh, 8rem);
+	padding-block: clamp(4rem, 12dvh, 8rem);
 }
 
 .opening {
