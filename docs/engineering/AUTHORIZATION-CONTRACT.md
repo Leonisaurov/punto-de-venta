@@ -1,6 +1,6 @@
 # Phase 1C.1 — server-side authorization contract
 
-Status: implementation in progress; hosted qualification is pending. This is a synthetic-only policy boundary, not authentication, session security, production authorization integration, or permission administration.
+Status: Phase 1C.1 synthetic policy boundary qualified on candidate `ffc36d6e7fa196afa2948d790c6125947f92a6e9`. This is not authentication, session security, production authorization integration, or permission administration.
 
 ## Principal and trust boundary
 
@@ -40,6 +40,6 @@ The eventual authenticated principal/policy resolution must be made consistent w
 
 ## Qualification and limitations
 
-Focused synthetic tests cover invalid/missing/disabled principals, unknown permissions, explicit role grants and default denial, inherited/allow/deny precedence, owner-versus-administrator distinction, reserved-permission escalation, role-label non-authority, explanation data, input-map isolation, and device identity independence. Hosted qualification must retain the existing CGO-free Linux amd64, hosted Windows amd64/386 storage matrix plus frontend and application smoke regressions. Hosted Windows is not physical Windows 10 qualification.
+Focused synthetic tests cover invalid/missing/disabled principals, unknown permissions, explicit role grants and default denial, inherited/allow/deny precedence, owner-versus-administrator distinction, reserved-permission escalation, role-label non-authority, explanation data, input-map isolation, and device identity independence. Storage Actions run `52269384396` passed dependency/license/parser checks, frontend validation/build, and the full Go suite with `CGO_ENABLED=0`; verbose test output reported the actual processes as `linux/amd64`, `windows/amd64`, and `windows/386`. Application/build/smoke run `52269384315` also passed on the same candidate. Hosted Windows is not physical Windows 10 qualification.
 
 This policy package does not qualify authentication, sessions, TLS, production permission administration, authorization of real data, audit integration, physical Windows 10, or production readiness. It is not wired to live application operations, so no catalog command is yet authorized or implemented.
