@@ -39,6 +39,16 @@ For each later decision append one compact entry:
 - Limits: hosted Windows does not qualify physical Windows 10; power-loss durability, low-resource physical hardware, active-page authentication, cryptographic anti-rollback, TLS, actor/permission implementation, complete source provenance/notices, production readiness, real-data use and binary distribution remain unqualified or blocked. See `CATALOG-SCHEMA.md` and `EVIDENCE.md`.
 - Next action: Phase 1C.1 — implement and qualify the smallest server-side actor/principal and deny-by-default permission boundary. Do not add catalog mutation commands until it exists.
 
+## DEC-1C.1 — server-side actor and permission boundary (2026-12-28)
+
+- Status: PROPOSED pending hosted qualification. Scope: Phase 1C.1, SEC-01 and invariant 3; synthetic policy evaluation only. No authentication, session, persistence, HTTP endpoint, catalog command, or schema migration is included.
+- Contract: `internal/authorization` keeps user ID, assigned role ID, optional device ID, actor state, individual overrides, and owner authority distinct. Permission IDs are `catalog.read`, `catalog.create`, `catalog.edit`, `catalog.price.modify`, and `catalog.archive`. Roles are configurable policy inputs, not a closed/defaulted role enum.
+- Precedence: invalid/missing/disabled principal, invalid policy, and unknown permission fail closed; explicit user deny wins; a reserved permission requires separately asserted trusted owner authority and ignores ordinary role/user grants; otherwise explicit user allow wins over inherited role grants, followed by default denial. Role label `owner` alone grants no owner authority. Decisions include stable explanation reason codes.
+- Trust and limits: `NewPrincipal` is a server-side trusted-claims constructor, not authentication. Owner authority must be asserted only by a future resolver after verifying the installation-bound owner identity. Current construction exists only in isolated tests; the package has no live caller. No default role responsibilities or reserved catalog permission are selected, no persistent role administration exists, and no catalog mutation command is authorized by this implementation alone.
+- Transaction contract: future service resolves identity/policy server-side and uses one `Store.Transaction` for policy-relevant reads, authorization, idempotency, optimistic version checks, domain writes, and corresponding audit/outbox writes. UI/device preferences are not authorization inputs; this evaluator owns no transaction.
+- Evidence: focused tests and bounded workflow updates are implemented; hosted Linux amd64 and Windows amd64/386 qualification, dependency/license lock, frontend, and application smoke results are pending exact-SHA CI. Local Go tests/builds remain blocked by the unchanged resource policy.
+- Next action: run and review the exact candidate's bounded hosted CI results, record SHAs/run IDs in `EVIDENCE.md`, and keep authentication/TLS/real-data and production gates open. Begin Phase 1B.2 only after this policy boundary qualifies.
+
 ## DEC-0B-CI — bounded GitHub Actions for the new project (2026-12-27)
 
 - Status: ACCEPTED; affected scope: Phase 0B Go foundation and `RESOURCE_POLICY.md` §§1–2, 5.
