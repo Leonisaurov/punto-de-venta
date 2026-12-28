@@ -271,6 +271,13 @@ func TestOpenMigratesSchemaV1ToV3PreservingExistingRecords(t *testing.T) {
 		if catalogTables != 5 {
 			return fmt.Errorf("schema-v2 foundation tables = %d, want 5", catalogTables)
 		}
+		var identityTables int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name IN ('roles', 'actors', 'role_permission_grants', 'actor_permission_overrides')`).Scan(&identityTables); err != nil {
+			return err
+		}
+		if identityTables != 4 {
+			return fmt.Errorf("schema-v3 identity tables = %d, want 4", identityTables)
+		}
 		return nil
 	}); err != nil {
 		t.Fatalf("verify migrated schema and preserved records: %v", err)
@@ -290,6 +297,7 @@ func TestOpenMigratesEncryptedSchemaV2ToV3PreservingCatalogAndHistory(t *testing
 	if err != nil {
 		t.Fatalf("migrate encrypted schema v2 to v3: %v", err)
 	}
+	closeStoreOnCleanup(t, store)
 	if version, err := store.SchemaVersion(ctx); err != nil || version != 3 {
 		t.Fatalf("schema version after v2-to-v3 migration = %d, %v; want 3", version, err)
 	}
@@ -353,7 +361,11 @@ func TestSchemaV2ToV3MigrationFailureRollsBackAtomically(t *testing.T) {
 		t.Fatalf("close conflicting schema-v2 fixture: %v", err)
 	}
 	before := snapshotArtifacts(t, path)
-	if _, err := Open(ctx, path, key); !errors.Is(err, ErrMigration) {
+	store, err := Open(ctx, path, key)
+	if store != nil {
+		closeStoreOnCleanup(t, store)
+	}
+	if !errors.Is(err, ErrMigration) {
 		t.Fatalf("conflicting schema-v3 migration error = %v; want ErrMigration", err)
 	}
 	if after := snapshotArtifacts(t, path); !equalSnapshots(before, after) {
@@ -574,6 +586,74 @@ func TestCatalogSchemaConstraintsAndTransactionalPrimitives(t *testing.T) {
 		return expectRejected(`INSERT INTO idempotency_records (scope, idempotency_key, request_hash, response_json, created_at) VALUES ('catalog.create', 'synthetic-key', ?, '{}', 'synthetic-time')`, make([]byte, 32))
 	}); err != nil {
 		t.Fatalf("verify schema constraints and transactional primitives: %v", err)
+	}
+}
+
+func TestPersistentIdentitySchemaEnforcesStableIDsUniquenessAndForeignKeys(t *testing.T) {
+	ctx := context.Background()
+	store, err := Create(ctx, filepath.Join(t.TempDir(), "identity-schema.sqlite"), testKey(t))
+	if err != nil {
+		t.Fatalf("create encrypted identity schema fixture: %v", err)
+	}
+	closeStoreOnCleanup(t, store)
+	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
+		expectRejected := func(statement string, args ...any) error {
+			if _, err := tx.ExecContext(ctx, statement, args...); err == nil {
+				return fmt.Errorf("identity constraint accepted invalid statement: %s", statement)
+			}
+			return nil
+		}
+		roleID := "0000000000000000000000000000000a"
+		actorID := "00000000000000000000000000000001"
+		permission := "catalog.read"
+		if _, err := tx.ExecContext(ctx, `INSERT INTO roles (role_id, name) VALUES (?, ?)`, roleID, "cashier"); err != nil {
+			return err
+		}
+		if err := expectRejected(`INSERT INTO roles (role_id, name) VALUES (?, ?)`, "0000000000000000000000000000000b", "Cashier"); err != nil {
+			return fmt.Errorf("case-insensitive role name uniqueness: %w", err)
+		}
+		if err := expectRejected(`UPDATE roles SET role_id = ? WHERE role_id = ?`, "0000000000000000000000000000000b", roleID); err != nil {
+			return fmt.Errorf("stable role identifier: %w", err)
+		}
+		if err := expectRejected(`DELETE FROM roles WHERE role_id = ?`, roleID); err != nil {
+			return fmt.Errorf("roles are disabled instead of deleted: %w", err)
+		}
+		if err := expectRejected(`INSERT INTO actors (actor_id, role_id) VALUES (?, ?)`, actorID, "0000000000000000000000000000000f"); err != nil {
+			return fmt.Errorf("actor role foreign key: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO actors (actor_id, role_id) VALUES (?, ?)`, actorID, roleID); err != nil {
+			return err
+		}
+		if err := expectRejected(`UPDATE actors SET actor_id = ? WHERE actor_id = ?`, "00000000000000000000000000000002", actorID); err != nil {
+			return fmt.Errorf("stable actor identifier: %w", err)
+		}
+		if err := expectRejected(`DELETE FROM actors WHERE actor_id = ?`, actorID); err != nil {
+			return fmt.Errorf("actors are disabled instead of deleted: %w", err)
+		}
+		if err := expectRejected(`INSERT INTO role_permission_grants (role_id, permission_id) VALUES (?, ?)`, "0000000000000000000000000000000f", permission); err != nil {
+			return fmt.Errorf("role grant foreign key: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO role_permission_grants (role_id, permission_id) VALUES (?, ?)`, roleID, permission); err != nil {
+			return err
+		}
+		if err := expectRejected(`INSERT INTO role_permission_grants (role_id, permission_id) VALUES (?, ?)`, roleID, permission); err != nil {
+			return fmt.Errorf("role grant uniqueness: %w", err)
+		}
+		if err := expectRejected(`INSERT INTO actor_permission_overrides (actor_id, permission_id, effect) VALUES (?, ?, 'allow')`, "00000000000000000000000000000002", permission); err != nil {
+			return fmt.Errorf("actor override foreign key: %w", err)
+		}
+		if err := expectRejected(`INSERT INTO actor_permission_overrides (actor_id, permission_id, effect) VALUES (?, ?, 'inherit')`, actorID, permission); err != nil {
+			return fmt.Errorf("override effect constraint: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO actor_permission_overrides (actor_id, permission_id, effect) VALUES (?, ?, 'allow')`, actorID, permission); err != nil {
+			return err
+		}
+		if err := expectRejected(`INSERT INTO actor_permission_overrides (actor_id, permission_id, effect) VALUES (?, ?, 'deny')`, actorID, permission); err != nil {
+			return fmt.Errorf("override uniqueness: %w", err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify persistent identity schema constraints: %v", err)
 	}
 }
 

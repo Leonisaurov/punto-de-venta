@@ -17,19 +17,23 @@ import (
 
 	"github.com/Leonisaurov/punto-de-venta/internal/authorization"
 	"github.com/Leonisaurov/punto-de-venta/internal/catalog"
+	"github.com/Leonisaurov/punto-de-venta/internal/identity"
 	"github.com/Leonisaurov/punto-de-venta/internal/keycustody"
 	"github.com/Leonisaurov/punto-de-venta/internal/money"
 	"github.com/Leonisaurov/punto-de-venta/internal/storage"
 )
 
-const testRole authorization.RoleID = "synthetic-catalog-operator"
+const (
+	testRole                   = "0000000000000000000000000000000a"
+	testActor identity.ActorID = "00000000000000000000000000000001"
+)
 
 type serviceFixture struct {
 	service  *Service
 	store    *storage.Store
 	path     string
 	key      []byte
-	actor    *authorization.Principal
+	actor    identity.ActorID
 	currency money.Currency
 }
 
@@ -46,19 +50,59 @@ func newServiceFixture(t *testing.T, grants ...authorization.Permission) *servic
 		t.Fatalf("create encrypted synthetic database: %v", err)
 	}
 	t.Cleanup(func() { _ = store.Close() })
-	policy, err := authorization.NewPolicy(authorization.PolicyInput{
-		RoleGrants: map[authorization.RoleID][]authorization.Permission{testRole: grants},
-	})
-	if err != nil {
-		t.Fatalf("create synthetic authorization policy: %v", err)
-	}
 	currency := mustCurrency(t, "USD", 2)
-	service, err := New(store, policy, currency)
+	if err := seedPersistentIdentity(t, store, testActor, testRole, "cashier", true, grants); err != nil {
+		t.Fatalf("seed synthetic persistent identity: %v", err)
+	}
+	service, err := New(store, currency)
 	if err != nil {
 		t.Fatalf("construct catalog service: %v", err)
 	}
-	actor := mustPrincipal(t, "00000000000000000000000000000001", nil)
-	return &serviceFixture{service: service, store: store, path: path, key: key, actor: actor, currency: currency}
+	return &serviceFixture{service: service, store: store, path: path, key: key, actor: testActor, currency: currency}
+}
+
+func seedPersistentIdentity(t *testing.T, store *storage.Store, actor identity.ActorID, roleID, roleName string, enabled bool, grants []authorization.Permission) error {
+	t.Helper()
+	actorEnabled := 0
+	if enabled {
+		actorEnabled = 1
+	}
+	return store.Transaction(context.Background(), func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(context.Background(), `INSERT INTO roles (role_id, name, is_enabled) VALUES (?, ?, 1)`, roleID, roleName); err != nil {
+			return err
+		}
+		for _, permission := range grants {
+			if _, err := tx.ExecContext(context.Background(), `INSERT INTO role_permission_grants (role_id, permission_id) VALUES (?, ?)`, roleID, string(permission)); err != nil {
+				return err
+			}
+		}
+		_, err := tx.ExecContext(context.Background(), `INSERT INTO actors (actor_id, role_id, is_enabled) VALUES (?, ?, ?)`, actor.String(), roleID, actorEnabled)
+		return err
+	})
+}
+
+func seedAdditionalActor(t *testing.T, store *storage.Store, actor identity.ActorID, roleID string, enabled bool) {
+	t.Helper()
+	actorEnabled := 0
+	if enabled {
+		actorEnabled = 1
+	}
+	if err := store.Transaction(context.Background(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(context.Background(), `INSERT INTO actors (actor_id, role_id, is_enabled) VALUES (?, ?, ?)`, actor.String(), roleID, actorEnabled)
+		return err
+	}); err != nil {
+		t.Fatalf("seed additional synthetic actor: %v", err)
+	}
+}
+
+func setActorOverride(t *testing.T, store *storage.Store, actor identity.ActorID, permission authorization.Permission, effect string) {
+	t.Helper()
+	if err := store.Transaction(context.Background(), func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(context.Background(), `INSERT INTO actor_permission_overrides (actor_id, permission_id, effect) VALUES (?, ?, ?) ON CONFLICT(actor_id, permission_id) DO UPDATE SET effect = excluded.effect`, actor.String(), string(permission), effect)
+		return err
+	}); err != nil {
+		t.Fatalf("update synthetic actor override: %v", err)
+	}
 }
 
 func fullCatalogGrants() []authorization.Permission {
@@ -69,20 +113,6 @@ func fullCatalogGrants() []authorization.Permission {
 		authorization.PermissionCatalogPriceModify,
 		authorization.PermissionCatalogArchive,
 	}
-}
-
-func mustPrincipal(t *testing.T, userID string, overrides map[authorization.Permission]authorization.Override) *authorization.Principal {
-	t.Helper()
-	principal, err := authorization.NewPrincipal(authorization.PrincipalInput{
-		UserID:    authorization.UserID(userID),
-		RoleID:    testRole,
-		State:     authorization.ActorActive,
-		Overrides: overrides,
-	})
-	if err != nil {
-		t.Fatalf("construct synthetic principal: %v", err)
-	}
-	return &principal
 }
 
 func mustCurrency(t *testing.T, code string, scale uint8) money.Currency {
@@ -216,28 +246,21 @@ func TestCreatePermissionIncludesInitialPriceButPriceAndArchivePermissionsStaySe
 
 func TestMissingDisabledInvalidAndNoncanonicalActorsFailClosed(t *testing.T) {
 	fixture := newServiceFixture(t, fullCatalogGrants()...)
-	disabled, err := authorization.NewPrincipal(authorization.PrincipalInput{
-		UserID: "00000000000000000000000000000002",
-		RoleID: testRole,
-		State:  authorization.ActorDisabled,
-	})
-	if err != nil {
-		t.Fatalf("construct disabled synthetic principal: %v", err)
-	}
-	invalidID := mustPrincipal(t, "synthetic-user", nil)
+	disabledActor := identity.ActorID("00000000000000000000000000000002")
+	missingActor := identity.ActorID("00000000000000000000000000000003")
+	seedAdditionalActor(t, fixture.store, disabledActor, testRole, false)
 	for _, test := range []struct {
-		name      string
-		principal *authorization.Principal
-		want      error
+		name  string
+		actor identity.ActorID
+		want  error
 	}{
-		{name: "missing principal", principal: nil, want: ErrForbidden},
-		{name: "zero principal", principal: &authorization.Principal{}, want: ErrForbidden},
-		{name: "disabled principal", principal: &disabled, want: ErrForbidden},
-		{name: "noncanonical audit identity", principal: invalidID, want: ErrInvalidActor},
+		{name: "missing persistent actor", actor: missingActor, want: ErrForbidden},
+		{name: "disabled persistent actor", actor: disabledActor, want: ErrForbidden},
+		{name: "invalid actor reference", actor: "synthetic-user", want: ErrInvalidActor},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			before := counts(t, fixture.store)
-			if _, err := fixture.service.CreateCategory(context.Background(), test.principal, "Rejected", "actor-rejection"); !errors.Is(err, test.want) {
+			if _, err := fixture.service.CreateCategory(context.Background(), test.actor, "Rejected", "actor-rejection"); !errors.Is(err, test.want) {
 				t.Fatalf("CreateCategory error = %v; want %v", err, test.want)
 			}
 			if after := counts(t, fixture.store); after != before {
@@ -276,6 +299,27 @@ func TestReadPermissionAndMissingEntityFailuresAreClosed(t *testing.T) {
 	}
 	if after := counts(t, readDenied.store); after != readCounts {
 		t.Fatalf("denied reads changed persisted records: before=%+v after=%+v", readCounts, after)
+	}
+}
+
+func TestOwnerAndAdministratorRoleNamesCannotGrantOwnerReservedPermission(t *testing.T) {
+	ctx := context.Background()
+	fixture := newServiceFixture(t, fullCatalogGrants()...)
+	service, err := New(fixture.store, fixture.currency, authorization.PermissionCatalogRead)
+	if err != nil {
+		t.Fatalf("construct catalog service with reserved synthetic read permission: %v", err)
+	}
+	setActorOverride(t, fixture.store, fixture.actor, authorization.PermissionCatalogRead, "allow")
+	for _, roleName := range []string{"owner", "administrator"} {
+		if err := fixture.store.Transaction(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `UPDATE roles SET name = ? WHERE role_id = ?`, roleName, testRole)
+			return err
+		}); err != nil {
+			t.Fatalf("set synthetic role label %q: %v", roleName, err)
+		}
+		if _, err := service.ListCategories(ctx, fixture.actor, ReadOptions{}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("role named %q accessed owner-reserved permission: %v", roleName, err)
+		}
 	}
 }
 
@@ -472,6 +516,12 @@ func TestIdempotencyReplaysBeforeVersionCheckAndIsActorScoped(t *testing.T) {
 	fixture := newServiceFixture(t, fullCatalogGrants()...)
 	ctx := context.Background()
 	created := createCategory(t, fixture, "Primera", "same-create-key")
+	var auditActor string
+	if err := fixture.store.Transaction(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT actor_id FROM audit_records WHERE entity_id = ? AND action = 'catalog.category.created'`, created.ID.String()).Scan(&auditActor)
+	}); err != nil || auditActor != fixture.actor.String() {
+		t.Fatalf("historical audit actor = %q, %v; want persisted actor identity %q", auditActor, err, fixture.actor)
+	}
 	replayed, err := fixture.service.CreateCategory(ctx, fixture.actor, "Primera", "same-create-key")
 	if err != nil || replayed.ID != created.ID || replayed.Version != created.Version {
 		t.Fatalf("identical create retry = %+v, %v; want original result %+v", replayed, err, created)
@@ -494,7 +544,8 @@ func TestIdempotencyReplaysBeforeVersionCheckAndIsActorScoped(t *testing.T) {
 	if err != nil || current.Version != 3 || current.Name != "Tercera" {
 		t.Fatalf("replay overwrote current category: %+v, %v", current, err)
 	}
-	actorB := mustPrincipal(t, "00000000000000000000000000000002", nil)
+	actorB := identity.ActorID("00000000000000000000000000000002")
+	seedAdditionalActor(t, fixture.store, actorB, testRole, true)
 	actorBResult, err := fixture.service.CreateCategory(ctx, actorB, "Actor B", "same-actor-key")
 	if err != nil {
 		t.Fatalf("actor B create: %v", err)
@@ -503,15 +554,82 @@ func TestIdempotencyReplaysBeforeVersionCheckAndIsActorScoped(t *testing.T) {
 	if err != nil || actorAResult.ID == actorBResult.ID {
 		t.Fatalf("same key across actors = %+v, %v; actor B result=%+v", actorAResult, err, actorBResult)
 	}
-	deniedActor := mustPrincipal(t, string(fixture.actor.UserID()), map[authorization.Permission]authorization.Override{
-		authorization.PermissionCatalogCreate: authorization.OverrideDeny,
-	})
+	setActorOverride(t, fixture.store, fixture.actor, authorization.PermissionCatalogCreate, "deny")
 	before := counts(t, fixture.store)
-	if _, err := fixture.service.CreateCategory(ctx, deniedActor, "Primera", "same-create-key"); !errors.Is(err, ErrForbidden) {
+	if _, err := fixture.service.CreateCategory(ctx, fixture.actor, "Primera", "same-create-key"); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("authorization on idempotent replay error = %v; want ErrForbidden", err)
 	}
 	if after := counts(t, fixture.store); after != before {
 		t.Fatalf("denied replay changed records: before=%+v after=%+v", before, after)
+	}
+}
+
+func TestPersistentAuthorizationChangesApplyWithoutServiceReconstruction(t *testing.T) {
+	ctx := context.Background()
+	fixture := newServiceFixture(t, authorization.PermissionCatalogRead, authorization.PermissionCatalogCreate)
+	category := createCategory(t, fixture, "Autorización dinámica", "dynamic-auth-create")
+	service := fixture.service
+
+	if err := fixture.store.Transaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DELETE FROM role_permission_grants WHERE role_id = ? AND permission_id = ?`, testRole, string(authorization.PermissionCatalogRead))
+		return err
+	}); err != nil {
+		t.Fatalf("revoke current role read grant: %v", err)
+	}
+	if _, err := service.GetCategory(ctx, fixture.actor, category.ID.String(), ReadOptions{}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("read after grant revocation = %v; want ErrForbidden", err)
+	}
+
+	const reassignedRole = "0000000000000000000000000000000b"
+	if err := fixture.store.Transaction(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO roles (role_id, name, is_enabled) VALUES (?, 'manager', 1)`, reassignedRole); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO role_permission_grants (role_id, permission_id) VALUES (?, ?)`, reassignedRole, string(authorization.PermissionCatalogRead)); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE actors SET role_id = ? WHERE actor_id = ?`, reassignedRole, fixture.actor.String())
+		return err
+	}); err != nil {
+		t.Fatalf("reassign actor to currently authorized role: %v", err)
+	}
+	if got, err := service.GetCategory(ctx, fixture.actor, category.ID.String(), ReadOptions{}); err != nil || got.ID != category.ID {
+		t.Fatalf("read after role reassignment without service reconstruction = %+v, %v", got, err)
+	}
+
+	if err := fixture.store.Transaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DELETE FROM role_permission_grants WHERE role_id = ? AND permission_id = ?`, reassignedRole, string(authorization.PermissionCatalogRead))
+		return err
+	}); err != nil {
+		t.Fatalf("revoke reassigned role read grant: %v", err)
+	}
+	if _, err := service.GetCategory(ctx, fixture.actor, category.ID.String(), ReadOptions{}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("read after current role grant revocation = %v; want ErrForbidden", err)
+	}
+
+	setActorOverride(t, fixture.store, fixture.actor, authorization.PermissionCatalogRead, "allow")
+	if got, err := service.GetCategory(ctx, fixture.actor, category.ID.String(), ReadOptions{}); err != nil || got.ID != category.ID {
+		t.Fatalf("read after individual allow without service reconstruction = %+v, %v", got, err)
+	}
+	setActorOverride(t, fixture.store, fixture.actor, authorization.PermissionCatalogRead, "deny")
+	if _, err := service.GetCategory(ctx, fixture.actor, category.ID.String(), ReadOptions{}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("read after individual deny = %v; want ErrForbidden", err)
+	}
+	if err := fixture.store.Transaction(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM actor_permission_overrides WHERE actor_id = ? AND permission_id = ?`, fixture.actor.String(), string(authorization.PermissionCatalogRead)); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `UPDATE actors SET is_enabled = 0 WHERE actor_id = ?`, fixture.actor.String())
+		return err
+	}); err != nil {
+		t.Fatalf("clear override and deactivate persistent actor: %v", err)
+	}
+	before := counts(t, fixture.store)
+	if _, err := service.GetCategory(ctx, fixture.actor, category.ID.String(), ReadOptions{}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("read after actor deactivation = %v; want ErrForbidden", err)
+	}
+	if after := counts(t, fixture.store); after != before {
+		t.Fatalf("denied read after actor deactivation changed records: before=%+v after=%+v", before, after)
 	}
 }
 
@@ -557,13 +675,7 @@ func TestCatalogDataPersistsWhenEncryptedStoreClosesAndReopens(t *testing.T) {
 		t.Fatalf("reopen existing encrypted store: %v", err)
 	}
 	t.Cleanup(func() { _ = reopened.Close() })
-	policy, err := authorization.NewPolicy(authorization.PolicyInput{
-		RoleGrants: map[authorization.RoleID][]authorization.Permission{testRole: fullCatalogGrants()},
-	})
-	if err != nil {
-		t.Fatalf("recreate synthetic authorization policy: %v", err)
-	}
-	service, err := New(reopened, policy, fixture.currency)
+	service, err := New(reopened, fixture.currency)
 	if err != nil {
 		t.Fatalf("construct service around reopened store: %v", err)
 	}
@@ -714,13 +826,7 @@ func TestIdempotentRetrySurvivesEncryptedStoreAndServiceRestart(t *testing.T) {
 		t.Fatalf("reopen encrypted installation after process restart: %v", err)
 	}
 	t.Cleanup(func() { _ = reopened.Close() })
-	policy, err := authorization.NewPolicy(authorization.PolicyInput{
-		RoleGrants: map[authorization.RoleID][]authorization.Permission{testRole: fullCatalogGrants()},
-	})
-	if err != nil {
-		t.Fatalf("reconstruct synthetic policy after restart: %v", err)
-	}
-	restartedService, err := New(reopened, policy, fixture.currency)
+	restartedService, err := New(reopened, fixture.currency)
 	if err != nil {
 		t.Fatalf("reconstruct catalog service after restart: %v", err)
 	}
@@ -736,10 +842,8 @@ func TestIdempotentRetrySurvivesEncryptedStoreAndServiceRestart(t *testing.T) {
 	if _, err := restartedService.CreateCategory(ctx, fixture.actor, "Different request", "lost-response"); !errors.Is(err, ErrIdempotencyConflict) {
 		t.Fatalf("post-restart idempotency-key reuse error = %v; want ErrIdempotencyConflict", err)
 	}
-	deniedActor := mustPrincipal(t, string(fixture.actor.UserID()), map[authorization.Permission]authorization.Override{
-		authorization.PermissionCatalogCreate: authorization.OverrideDeny,
-	})
-	if _, err := restartedService.CreateCategory(ctx, deniedActor, "Original", "lost-response"); !errors.Is(err, ErrForbidden) {
+	setActorOverride(t, reopened, fixture.actor, authorization.PermissionCatalogCreate, "deny")
+	if _, err := restartedService.CreateCategory(ctx, fixture.actor, "Original", "lost-response"); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("post-restart replay without permission error = %v; want ErrForbidden", err)
 	}
 	if after := counts(t, reopened); after != beforeRetry {
@@ -889,13 +993,7 @@ func TestCatalogRecordsAndIdempotencySurviveAuthenticatedBackupRestore(t *testin
 	}
 	t.Cleanup(func() { _ = vault.Close() })
 	currency := mustCurrency(t, "USD", 2)
-	policy, err := authorization.NewPolicy(authorization.PolicyInput{
-		RoleGrants: map[authorization.RoleID][]authorization.Permission{testRole: fullCatalogGrants()},
-	})
-	if err != nil {
-		t.Fatalf("create synthetic backup-test policy: %v", err)
-	}
-	actor := mustPrincipal(t, "00000000000000000000000000000001", nil)
+	actor := testActor
 	var service *Service
 	var sourceSnapshot [][]string
 	var originalCategory catalog.Category
@@ -904,7 +1002,10 @@ func TestCatalogRecordsAndIdempotencySurviveAuthenticatedBackupRestore(t *testin
 	var zeroProduct catalog.Product
 	var productInArchivedCategory catalog.Product
 	err = vault.WithStore(func(store *storage.Store) error {
-		service, err = New(store, policy, currency)
+		if err := seedPersistentIdentity(t, store, actor, testRole, "backup-operator", true, fullCatalogGrants()); err != nil {
+			return err
+		}
+		service, err = New(store, currency)
 		if err != nil {
 			return err
 		}
@@ -979,7 +1080,7 @@ func TestCatalogRecordsAndIdempotencySurviveAuthenticatedBackupRestore(t *testin
 	var restoredSnapshot [][]string
 	err = restored.WithStore(func(store *storage.Store) error {
 		restoredStore = store
-		restoredService, err = New(store, policy, currency)
+		restoredService, err = New(store, currency)
 		if err != nil {
 			return err
 		}
@@ -1097,6 +1198,10 @@ func catalogPersistenceSnapshot(ctx context.Context, store *storage.Store) ([][]
 			name  string
 			order string
 		}{
+			{name: "roles", order: "role_id"},
+			{name: "actors", order: "actor_id"},
+			{name: "role_permission_grants", order: "role_id, permission_id"},
+			{name: "actor_permission_overrides", order: "actor_id, permission_id"},
 			{name: "categories", order: "id"},
 			{name: "products", order: "id"},
 			{name: "audit_records", order: "id"},

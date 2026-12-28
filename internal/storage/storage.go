@@ -15,7 +15,7 @@ import (
 
 const (
 	databaseKeySize      = 32
-	currentSchemaVersion = 2
+	currentSchemaVersion = 3
 )
 
 var (
@@ -280,6 +280,9 @@ func migrate(ctx context.Context, db *sql.DB) error {
 		case 1:
 			statements = schemaV2Migration
 			nextVersion = 2
+		case 2:
+			statements = schemaV3Migration
+			nextVersion = 3
 		default:
 			return ErrUnsupportedSchema
 		}
@@ -359,6 +362,41 @@ var schemaV2Migration = []string{
 		response_json TEXT NOT NULL CHECK (length(response_json) > 0),
 		created_at TEXT NOT NULL CHECK (length(trim(created_at)) > 0),
 		PRIMARY KEY (scope, idempotency_key)
+	)`,
+}
+
+var schemaV3Migration = []string{
+	`CREATE TABLE roles (
+		role_id TEXT NOT NULL PRIMARY KEY CHECK (typeof(role_id) = 'text' AND length(role_id) = 32 AND role_id NOT GLOB '*[^0-9a-f]*'),
+		name TEXT NOT NULL CHECK (typeof(name) = 'text' AND length(trim(name)) > 0 AND name = trim(name)),
+		is_enabled INTEGER NOT NULL DEFAULT 1 CHECK (typeof(is_enabled) = 'integer' AND is_enabled IN (0, 1))
+	)`,
+	`CREATE UNIQUE INDEX roles_name_unique ON roles(name COLLATE NOCASE)`,
+	`CREATE TRIGGER roles_id_immutable BEFORE UPDATE OF role_id ON roles
+		WHEN NEW.role_id <> OLD.role_id BEGIN SELECT RAISE(ABORT, 'role id is immutable'); END`,
+	`CREATE TRIGGER roles_no_delete BEFORE DELETE ON roles
+		BEGIN SELECT RAISE(ABORT, 'roles are disabled, not deleted'); END`,
+	`CREATE TABLE actors (
+		actor_id TEXT NOT NULL PRIMARY KEY CHECK (typeof(actor_id) = 'text' AND length(actor_id) = 32 AND actor_id NOT GLOB '*[^0-9a-f]*'),
+		role_id TEXT NOT NULL REFERENCES roles(role_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		is_enabled INTEGER NOT NULL DEFAULT 1 CHECK (typeof(is_enabled) = 'integer' AND is_enabled IN (0, 1))
+	)`,
+	`CREATE INDEX actors_role_id ON actors(role_id)`,
+	`CREATE TRIGGER actors_id_immutable BEFORE UPDATE OF actor_id ON actors
+		WHEN NEW.actor_id <> OLD.actor_id BEGIN SELECT RAISE(ABORT, 'actor id is immutable'); END`,
+	`CREATE TRIGGER actors_no_delete BEFORE DELETE ON actors
+		BEGIN SELECT RAISE(ABORT, 'actors are disabled, not deleted'); END`,
+	`CREATE TABLE role_permission_grants (
+		role_id TEXT NOT NULL REFERENCES roles(role_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		permission_id TEXT NOT NULL CHECK (typeof(permission_id) = 'text' AND length(trim(permission_id)) > 0),
+		PRIMARY KEY (role_id, permission_id)
+	)`,
+	`CREATE INDEX role_permission_grants_permission ON role_permission_grants(permission_id)`,
+	`CREATE TABLE actor_permission_overrides (
+		actor_id TEXT NOT NULL REFERENCES actors(actor_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		permission_id TEXT NOT NULL CHECK (typeof(permission_id) = 'text' AND length(trim(permission_id)) > 0),
+		effect TEXT NOT NULL CHECK (typeof(effect) = 'text' AND effect IN ('allow', 'deny')),
+		PRIMARY KEY (actor_id, permission_id)
 	)`,
 }
 

@@ -13,6 +13,7 @@ import (
 
 	"github.com/Leonisaurov/punto-de-venta/internal/authorization"
 	"github.com/Leonisaurov/punto-de-venta/internal/catalog"
+	"github.com/Leonisaurov/punto-de-venta/internal/identity"
 	"github.com/Leonisaurov/punto-de-venta/internal/money"
 	"github.com/Leonisaurov/punto-de-venta/internal/storage"
 )
@@ -43,12 +44,12 @@ type ReadOptions struct {
 // Service coordinates catalog authorization, transactions, idempotency, and
 // durable mutation records. The caller retains ownership of the Store lifecycle.
 type Service struct {
-	store    *storage.Store
-	policy   authorization.Policy
-	currency money.Currency
+	store         *storage.Store
+	ownerReserved []authorization.Permission
+	currency      money.Currency
 }
 
-func New(store *storage.Store, policy authorization.Policy, currency money.Currency) (*Service, error) {
+func New(store *storage.Store, currency money.Currency, ownerReserved ...authorization.Permission) (*Service, error) {
 	if store == nil {
 		return nil, ErrInvalidService
 	}
@@ -56,15 +57,18 @@ func New(store *storage.Store, policy authorization.Policy, currency money.Curre
 	if err != nil {
 		return nil, ErrInvalidCurrency
 	}
-	return &Service{store: store, policy: policy, currency: validatedCurrency}, nil
+	if _, err := authorization.NewPolicy(authorization.PolicyInput{OwnerReserved: ownerReserved}); err != nil {
+		return nil, ErrInvalidService
+	}
+	return &Service{store: store, ownerReserved: append([]authorization.Permission(nil), ownerReserved...), currency: validatedCurrency}, nil
 }
 
-func (service *Service) CreateCategory(ctx context.Context, principal *authorization.Principal, name, idempotencyKey string) (catalog.Category, error) {
+func (service *Service) CreateCategory(ctx context.Context, actorRef identity.ActorID, name, idempotencyKey string) (catalog.Category, error) {
 	canonicalName := strings.TrimSpace(name)
 	request := struct {
 		Name string `json:"name"`
 	}{Name: canonicalName}
-	return mutate(service, ctx, principal, authorization.PermissionCatalogCreate, "category.create", idempotencyKey, request, marshalCategory, unmarshalCategory,
+	return mutate(service, ctx, actorRef, authorization.PermissionCatalogCreate, "category.create", idempotencyKey, request, marshalCategory, unmarshalCategory,
 		func(ctx context.Context, tx *sql.Tx, actorID catalog.ID, occurredAt string) (catalog.Category, error) {
 			name, err := catalog.NormalizeName(name)
 			if err != nil {
@@ -92,8 +96,8 @@ func (service *Service) CreateCategory(ctx context.Context, principal *authoriza
 		})
 }
 
-func (service *Service) GetCategory(ctx context.Context, principal *authorization.Principal, id string, options ReadOptions) (catalog.Category, error) {
-	return read(service, ctx, principal, authorization.PermissionCatalogRead, func(ctx context.Context, tx *sql.Tx) (catalog.Category, error) {
+func (service *Service) GetCategory(ctx context.Context, actorRef identity.ActorID, id string, options ReadOptions) (catalog.Category, error) {
+	return read(service, ctx, actorRef, authorization.PermissionCatalogRead, func(ctx context.Context, tx *sql.Tx) (catalog.Category, error) {
 		categoryID, err := parseCommandID(id)
 		if err != nil {
 			return catalog.Category{}, err
@@ -109,20 +113,20 @@ func (service *Service) GetCategory(ctx context.Context, principal *authorizatio
 	})
 }
 
-func (service *Service) ListCategories(ctx context.Context, principal *authorization.Principal, options ReadOptions) ([]catalog.Category, error) {
-	return read(service, ctx, principal, authorization.PermissionCatalogRead, func(ctx context.Context, tx *sql.Tx) ([]catalog.Category, error) {
+func (service *Service) ListCategories(ctx context.Context, actorRef identity.ActorID, options ReadOptions) ([]catalog.Category, error) {
+	return read(service, ctx, actorRef, authorization.PermissionCatalogRead, func(ctx context.Context, tx *sql.Tx) ([]catalog.Category, error) {
 		return catalog.ListCategories(ctx, tx, options.IncludeArchived)
 	})
 }
 
-func (service *Service) UpdateCategory(ctx context.Context, principal *authorization.Principal, id string, expectedVersion int64, name, idempotencyKey string) (catalog.Category, error) {
+func (service *Service) UpdateCategory(ctx context.Context, actorRef identity.ActorID, id string, expectedVersion int64, name, idempotencyKey string) (catalog.Category, error) {
 	canonicalName := strings.TrimSpace(name)
 	request := struct {
 		ID              string `json:"id"`
 		ExpectedVersion int64  `json:"expected_version"`
 		Name            string `json:"name"`
 	}{ID: id, ExpectedVersion: expectedVersion, Name: canonicalName}
-	return mutate(service, ctx, principal, authorization.PermissionCatalogEdit, "category.update", idempotencyKey, request, marshalCategory, unmarshalCategory,
+	return mutate(service, ctx, actorRef, authorization.PermissionCatalogEdit, "category.update", idempotencyKey, request, marshalCategory, unmarshalCategory,
 		func(ctx context.Context, tx *sql.Tx, actorID catalog.ID, occurredAt string) (catalog.Category, error) {
 			categoryID, err := parseCommandID(id)
 			if err != nil {
@@ -157,12 +161,12 @@ func (service *Service) UpdateCategory(ctx context.Context, principal *authoriza
 		})
 }
 
-func (service *Service) ArchiveCategory(ctx context.Context, principal *authorization.Principal, id string, expectedVersion int64, idempotencyKey string) (catalog.Category, error) {
+func (service *Service) ArchiveCategory(ctx context.Context, actorRef identity.ActorID, id string, expectedVersion int64, idempotencyKey string) (catalog.Category, error) {
 	request := struct {
 		ID              string `json:"id"`
 		ExpectedVersion int64  `json:"expected_version"`
 	}{ID: id, ExpectedVersion: expectedVersion}
-	return mutate(service, ctx, principal, authorization.PermissionCatalogArchive, "category.archive", idempotencyKey, request, marshalCategory, unmarshalCategory,
+	return mutate(service, ctx, actorRef, authorization.PermissionCatalogArchive, "category.archive", idempotencyKey, request, marshalCategory, unmarshalCategory,
 		func(ctx context.Context, tx *sql.Tx, actorID catalog.ID, occurredAt string) (catalog.Category, error) {
 			categoryID, err := parseCommandID(id)
 			if err != nil {
@@ -186,7 +190,7 @@ func (service *Service) ArchiveCategory(ctx context.Context, principal *authoriz
 		})
 }
 
-func (service *Service) CreateProduct(ctx context.Context, principal *authorization.Principal, name, categoryID string, price money.Money, idempotencyKey string) (catalog.Product, error) {
+func (service *Service) CreateProduct(ctx context.Context, actorRef identity.ActorID, name, categoryID string, price money.Money, idempotencyKey string) (catalog.Product, error) {
 	canonicalName := strings.TrimSpace(name)
 	request := struct {
 		Name          string `json:"name"`
@@ -195,7 +199,7 @@ func (service *Service) CreateProduct(ctx context.Context, principal *authorizat
 		CurrencyCode  string `json:"currency_code"`
 		CurrencyScale uint8  `json:"currency_scale"`
 	}{Name: canonicalName, CategoryID: categoryID, PriceMinor: price.MinorUnits(), CurrencyCode: price.Currency().Code(), CurrencyScale: price.Currency().Scale()}
-	return mutate(service, ctx, principal, authorization.PermissionCatalogCreate, "product.create", idempotencyKey, request, marshalProduct, unmarshalProduct,
+	return mutate(service, ctx, actorRef, authorization.PermissionCatalogCreate, "product.create", idempotencyKey, request, marshalProduct, unmarshalProduct,
 		func(ctx context.Context, tx *sql.Tx, actorID catalog.ID, occurredAt string) (catalog.Product, error) {
 			name, err := catalog.NormalizeName(name)
 			if err != nil {
@@ -237,8 +241,8 @@ func (service *Service) CreateProduct(ctx context.Context, principal *authorizat
 		})
 }
 
-func (service *Service) GetProduct(ctx context.Context, principal *authorization.Principal, id string, options ReadOptions) (catalog.Product, error) {
-	return read(service, ctx, principal, authorization.PermissionCatalogRead, func(ctx context.Context, tx *sql.Tx) (catalog.Product, error) {
+func (service *Service) GetProduct(ctx context.Context, actorRef identity.ActorID, id string, options ReadOptions) (catalog.Product, error) {
+	return read(service, ctx, actorRef, authorization.PermissionCatalogRead, func(ctx context.Context, tx *sql.Tx) (catalog.Product, error) {
 		productID, err := parseCommandID(id)
 		if err != nil {
 			return catalog.Product{}, err
@@ -263,13 +267,13 @@ func (service *Service) GetProduct(ctx context.Context, principal *authorization
 	})
 }
 
-func (service *Service) ListProducts(ctx context.Context, principal *authorization.Principal, options ReadOptions) ([]catalog.Product, error) {
-	return read(service, ctx, principal, authorization.PermissionCatalogRead, func(ctx context.Context, tx *sql.Tx) ([]catalog.Product, error) {
+func (service *Service) ListProducts(ctx context.Context, actorRef identity.ActorID, options ReadOptions) ([]catalog.Product, error) {
+	return read(service, ctx, actorRef, authorization.PermissionCatalogRead, func(ctx context.Context, tx *sql.Tx) ([]catalog.Product, error) {
 		return catalog.ListProducts(ctx, tx, options.IncludeArchived)
 	})
 }
 
-func (service *Service) UpdateProduct(ctx context.Context, principal *authorization.Principal, id string, expectedVersion int64, name, categoryID, idempotencyKey string) (catalog.Product, error) {
+func (service *Service) UpdateProduct(ctx context.Context, actorRef identity.ActorID, id string, expectedVersion int64, name, categoryID, idempotencyKey string) (catalog.Product, error) {
 	canonicalName := strings.TrimSpace(name)
 	request := struct {
 		ID              string `json:"id"`
@@ -277,7 +281,7 @@ func (service *Service) UpdateProduct(ctx context.Context, principal *authorizat
 		Name            string `json:"name"`
 		CategoryID      string `json:"category_id"`
 	}{ID: id, ExpectedVersion: expectedVersion, Name: canonicalName, CategoryID: categoryID}
-	return mutate(service, ctx, principal, authorization.PermissionCatalogEdit, "product.update", idempotencyKey, request, marshalProduct, unmarshalProduct,
+	return mutate(service, ctx, actorRef, authorization.PermissionCatalogEdit, "product.update", idempotencyKey, request, marshalProduct, unmarshalProduct,
 		func(ctx context.Context, tx *sql.Tx, actorID catalog.ID, occurredAt string) (catalog.Product, error) {
 			productID, err := parseCommandID(id)
 			if err != nil {
@@ -323,7 +327,7 @@ func (service *Service) UpdateProduct(ctx context.Context, principal *authorizat
 		})
 }
 
-func (service *Service) ModifyProductPrice(ctx context.Context, principal *authorization.Principal, id string, expectedVersion int64, price money.Money, idempotencyKey string) (catalog.Product, error) {
+func (service *Service) ModifyProductPrice(ctx context.Context, actorRef identity.ActorID, id string, expectedVersion int64, price money.Money, idempotencyKey string) (catalog.Product, error) {
 	request := struct {
 		ID              string `json:"id"`
 		ExpectedVersion int64  `json:"expected_version"`
@@ -331,7 +335,7 @@ func (service *Service) ModifyProductPrice(ctx context.Context, principal *autho
 		CurrencyCode    string `json:"currency_code"`
 		CurrencyScale   uint8  `json:"currency_scale"`
 	}{ID: id, ExpectedVersion: expectedVersion, PriceMinor: price.MinorUnits(), CurrencyCode: price.Currency().Code(), CurrencyScale: price.Currency().Scale()}
-	return mutate(service, ctx, principal, authorization.PermissionCatalogPriceModify, "product.price.modify", idempotencyKey, request, marshalProduct, unmarshalProduct,
+	return mutate(service, ctx, actorRef, authorization.PermissionCatalogPriceModify, "product.price.modify", idempotencyKey, request, marshalProduct, unmarshalProduct,
 		func(ctx context.Context, tx *sql.Tx, actorID catalog.ID, occurredAt string) (catalog.Product, error) {
 			productID, err := parseCommandID(id)
 			if err != nil {
@@ -358,12 +362,12 @@ func (service *Service) ModifyProductPrice(ctx context.Context, principal *autho
 		})
 }
 
-func (service *Service) ArchiveProduct(ctx context.Context, principal *authorization.Principal, id string, expectedVersion int64, idempotencyKey string) (catalog.Product, error) {
+func (service *Service) ArchiveProduct(ctx context.Context, actorRef identity.ActorID, id string, expectedVersion int64, idempotencyKey string) (catalog.Product, error) {
 	request := struct {
 		ID              string `json:"id"`
 		ExpectedVersion int64  `json:"expected_version"`
 	}{ID: id, ExpectedVersion: expectedVersion}
-	return mutate(service, ctx, principal, authorization.PermissionCatalogArchive, "product.archive", idempotencyKey, request, marshalProduct, unmarshalProduct,
+	return mutate(service, ctx, actorRef, authorization.PermissionCatalogArchive, "product.archive", idempotencyKey, request, marshalProduct, unmarshalProduct,
 		func(ctx context.Context, tx *sql.Tx, actorID catalog.ID, occurredAt string) (catalog.Product, error) {
 			productID, err := parseCommandID(id)
 			if err != nil {
@@ -387,14 +391,14 @@ func (service *Service) ArchiveProduct(ctx context.Context, principal *authoriza
 		})
 }
 
-func read[T any](service *Service, ctx context.Context, principal *authorization.Principal, permission authorization.Permission, query func(context.Context, *sql.Tx) (T, error)) (T, error) {
+func read[T any](service *Service, ctx context.Context, actorRef identity.ActorID, permission authorization.Permission, query func(context.Context, *sql.Tx) (T, error)) (T, error) {
 	var zero T
 	if service == nil || service.store == nil || query == nil {
 		return zero, ErrInvalidService
 	}
 	var result T
 	err := service.store.Transaction(ctx, func(tx *sql.Tx) error {
-		if _, err := authorizedActor(service.policy, principal, permission); err != nil {
+		if _, err := authorizedActor(ctx, tx, service.ownerReserved, actorRef, permission); err != nil {
 			return err
 		}
 		var err error
@@ -407,7 +411,7 @@ func read[T any](service *Service, ctx context.Context, principal *authorization
 	return result, nil
 }
 
-func mutate[T any](service *Service, ctx context.Context, principal *authorization.Principal, permission authorization.Permission, operation, idempotencyKey string, request any, marshal func(T) ([]byte, error), unmarshal func([]byte) (T, error), apply func(context.Context, *sql.Tx, catalog.ID, string) (T, error)) (T, error) {
+func mutate[T any](service *Service, ctx context.Context, actorRef identity.ActorID, permission authorization.Permission, operation, idempotencyKey string, request any, marshal func(T) ([]byte, error), unmarshal func([]byte) (T, error), apply func(context.Context, *sql.Tx, catalog.ID, string) (T, error)) (T, error) {
 	var zero T
 	if service == nil || service.store == nil || marshal == nil || unmarshal == nil || apply == nil || operation == "" {
 		return zero, ErrInvalidService
@@ -422,7 +426,7 @@ func mutate[T any](service *Service, ctx context.Context, principal *authorizati
 	requestHash := sha256.Sum256(requestBytes)
 	var result T
 	err = service.store.Transaction(ctx, func(tx *sql.Tx) error {
-		actorID, err := authorizedActor(service.policy, principal, permission)
+		actorID, err := authorizedActor(ctx, tx, service.ownerReserved, actorRef, permission)
 		if err != nil {
 			return err
 		}
@@ -466,8 +470,22 @@ func mutate[T any](service *Service, ctx context.Context, principal *authorizati
 	return result, nil
 }
 
-func authorizedActor(policy authorization.Policy, principal *authorization.Principal, permission authorization.Permission) (catalog.ID, error) {
-	decision := authorization.Evaluate(policy, principal, permission)
+func authorizedActor(ctx context.Context, tx *sql.Tx, ownerReserved []authorization.Permission, actorRef identity.ActorID, permission authorization.Permission) (catalog.ID, error) {
+	principal, policy, err := identity.Resolve(ctx, tx, actorRef, ownerReserved)
+	if err != nil {
+		if errors.Is(err, identity.ErrInvalidActorID) {
+			return "", ErrInvalidActor
+		}
+		if errors.Is(err, identity.ErrActorNotFound) || errors.Is(err, identity.ErrRoleNotFound) || errors.Is(err, identity.ErrRoleDisabled) ||
+			errors.Is(err, identity.ErrInvalidActorState) || errors.Is(err, identity.ErrInvalidRoleState) || errors.Is(err, identity.ErrInvalidPermissionSet) {
+			return "", ErrForbidden
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return "", err
+		}
+		return "", storageError(ctx)
+	}
+	decision := authorization.Evaluate(policy, &principal, permission)
 	if !decision.Allowed {
 		return "", ErrForbidden
 	}
