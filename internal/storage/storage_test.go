@@ -35,8 +35,8 @@ func TestCreateTransactionPersistenceAndEncryptedArtifact(t *testing.T) {
 		t.Fatalf("create encrypted store: %v", err)
 	}
 	closeStoreOnCleanup(t, store)
-	if version, err := store.SchemaVersion(ctx); err != nil || version != 1 {
-		t.Fatalf("initial schema version = %d, %v; want 1", version, err)
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 2 {
+		t.Fatalf("initial schema version = %d, %v; want 2", version, err)
 	}
 	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `CREATE TABLE synthetic_records (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)`); err != nil {
@@ -200,8 +200,8 @@ func TestMigrationIsAtomicAndRepeatedOpenIsIdempotent(t *testing.T) {
 	}
 	closeStoreOnCleanup(t, store)
 	defer store.Close()
-	if version, err := store.SchemaVersion(ctx); err != nil || version != 1 {
-		t.Fatalf("schema version after repeated open = %d, %v; want 1", version, err)
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 2 {
+		t.Fatalf("schema version after repeated open = %d, %v; want 2", version, err)
 	}
 	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
 		var count int
@@ -318,6 +318,209 @@ func TestSchemaV2MigrationFailureRollsBackAllChanges(t *testing.T) {
 	var conflictingRecord string
 	if err := fixture.QueryRowContext(ctx, `SELECT payload FROM products`).Scan(&conflictingRecord); err != nil || conflictingRecord != "preserve-v1-conflict" {
 		t.Fatalf("preserved conflicting v1 record = %q, %v", conflictingRecord, err)
+	}
+}
+
+func TestCatalogSchemaConstraintsAndTransactionalPrimitives(t *testing.T) {
+	ctx := context.Background()
+	store, err := Create(ctx, filepath.Join(t.TempDir(), "catalog.sqlite"), testKey(t))
+	if err != nil {
+		t.Fatalf("create encrypted catalog fixture: %v", err)
+	}
+	closeStoreOnCleanup(t, store)
+
+	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
+		expectRejected := func(statement string, args ...any) error {
+			if _, err := tx.ExecContext(ctx, statement, args...); err == nil {
+				return fmt.Errorf("constraint accepted invalid statement: %s", statement)
+			}
+			return nil
+		}
+		var foreignKeys int
+		if err := tx.QueryRowContext(ctx, `PRAGMA foreign_keys`).Scan(&foreignKeys); err != nil {
+			return err
+		}
+		if foreignKeys != 1 {
+			return fmt.Errorf("foreign-key enforcement = %d, want 1", foreignKeys)
+		}
+
+		categoryInsert := `INSERT INTO categories (id, name, is_active, version) VALUES (?, ?, ?, ?)`
+		categories := []struct {
+			id, name string
+			active   int
+		}{
+			{"00000000000000000000000000000001", "Bebidas", 1},
+			{"00000000000000000000000000000002", "Comida", 1},
+			{"00000000000000000000000000000003", "Bebidas", 0},
+		}
+		for _, category := range categories {
+			if _, err := tx.ExecContext(ctx, categoryInsert, category.id, category.name, category.active, 1); err != nil {
+				return fmt.Errorf("insert valid synthetic category %q: %w", category.name, err)
+			}
+		}
+		for _, invalid := range []struct {
+			id, name string
+			active   int
+			version  int
+		}{
+			{"INVALID", "Otra", 1, 1},
+			{"00000000000000000000000000000004", "  ", 1, 1},
+			{"00000000000000000000000000000004", "Otra", 2, 1},
+			{"00000000000000000000000000000004", "Otra", 1, 0},
+		} {
+			if err := expectRejected(categoryInsert, invalid.id, invalid.name, invalid.active, invalid.version); err != nil {
+				return err
+			}
+		}
+		if err := expectRejected(categoryInsert, "00000000000000000000000000000004", "bebidas", 1, 1); err != nil {
+			return fmt.Errorf("active category name uniqueness: %w", err)
+		}
+
+		productInsert := `INSERT INTO products (id, name, category_id, base_price_minor, currency_code, currency_scale, is_active, version) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+		products := []struct {
+			id, name, category string
+			minor              int64
+			code               string
+			scale, active      int
+		}{
+			{"00000000000000000000000000000011", "Agua", categories[0].id, 22500, "MXN", 2, 1},
+			{"00000000000000000000000000000012", "Muestra", categories[0].id, 0, "MXN", 2, 1},
+			{"00000000000000000000000000000013", "Agua", categories[1].id, 1999, "MXN", 2, 1},
+			{"00000000000000000000000000000014", "Agua", categories[0].id, 1999, "MXN", 2, 0},
+			{"00000000000000000000000000000015", "Límite", categories[1].id, int64(1<<63 - 1), "MXN", 2, 1},
+		}
+		for _, product := range products {
+			if _, err := tx.ExecContext(ctx, productInsert, product.id, product.name, product.category, product.minor, product.code, product.scale, product.active, 1); err != nil {
+				return fmt.Errorf("insert valid synthetic product %q: %w", product.name, err)
+			}
+		}
+		for _, invalid := range []struct {
+			id, name, category string
+			minor              any
+			code               string
+			scale, active      int
+		}{
+			{"INVALID", "Otra", categories[0].id, int64(1), "MXN", 2, 1},
+			{"00000000000000000000000000000016", " ", categories[0].id, int64(1), "MXN", 2, 1},
+			{"00000000000000000000000000000016", "Otra", "00000000000000000000000000000099", int64(1), "MXN", 2, 1},
+			{"00000000000000000000000000000016", "Otra", categories[0].id, int64(-1), "MXN", 2, 1},
+			{"00000000000000000000000000000016", "Otra", categories[0].id, 1.5, "MXN", 2, 1},
+			{"00000000000000000000000000000016", "Otra", categories[0].id, int64(1), "mxn", 2, 1},
+			{"00000000000000000000000000000016", "Otra", categories[0].id, int64(1), "MXN", 19, 1},
+			{"00000000000000000000000000000016", "Otra", categories[0].id, int64(1), "MXN", 2, 2},
+		} {
+			if err := expectRejected(productInsert, invalid.id, invalid.name, invalid.category, invalid.minor, invalid.code, invalid.scale, invalid.active, 1); err != nil {
+				return err
+			}
+		}
+		if err := expectRejected(productInsert, products[0].id, "agua", categories[0].id, int64(1), "MXN", 2, 1, 1); err != nil {
+			return fmt.Errorf("active product name uniqueness within category: %w", err)
+		}
+		if err := expectRejected(`DELETE FROM categories WHERE id = ?`, categories[0].id); err != nil {
+			return fmt.Errorf("referenced category deletion: %w", err)
+		}
+		if err := expectRejected(`DELETE FROM categories WHERE id = ?`, categories[2].id); err != nil {
+			return fmt.Errorf("unreferenced archived category deletion: %w", err)
+		}
+		if err := expectRejected(`DELETE FROM products WHERE id = ?`, products[0].id); err != nil {
+			return fmt.Errorf("product deletion: %w", err)
+		}
+		if err := expectRejected(`UPDATE products SET id = ? WHERE id = ?`, "00000000000000000000000000000021", products[0].id); err != nil {
+			return fmt.Errorf("stable product identifier: %w", err)
+		}
+		var storedType string
+		var storedPrice int64
+		if err := tx.QueryRowContext(ctx, `SELECT typeof(base_price_minor), base_price_minor FROM products WHERE id = ?`, products[0].id).Scan(&storedType, &storedPrice); err != nil {
+			return err
+		}
+		if storedType != "integer" || storedPrice != 22500 {
+			return fmt.Errorf("stored price = %s/%d; want integer/22500", storedType, storedPrice)
+		}
+		result, err := tx.ExecContext(ctx, `UPDATE products SET version = version + 1 WHERE id = ? AND version = 1`, products[0].id)
+		if err != nil {
+			return err
+		}
+		if affected, err := result.RowsAffected(); err != nil || affected != 1 {
+			return fmt.Errorf("optimistic version update affected %d rows, %v; want 1", affected, err)
+		}
+		result, err = tx.ExecContext(ctx, `UPDATE products SET version = version + 1 WHERE id = ? AND version = 1`, products[0].id)
+		if err != nil {
+			return err
+		}
+		if affected, err := result.RowsAffected(); err != nil || affected != 0 {
+			return fmt.Errorf("stale optimistic version update affected %d rows, %v; want 0", affected, err)
+		}
+
+		actorID := "00000000000000000000000000000031"
+		auditID := "00000000000000000000000000000032"
+		if _, err := tx.ExecContext(ctx, `INSERT INTO audit_records (id, actor_id, action, entity_type, entity_id, occurred_at, details_json) VALUES (?, ?, 'catalog.created', 'category', ?, 'synthetic-time', '{}')`, auditID, actorID, categories[0].id); err != nil {
+			return fmt.Errorf("insert synthetic audit record: %w", err)
+		}
+		if err := expectRejected(`UPDATE audit_records SET action = 'changed' WHERE id = ?`, auditID); err != nil {
+			return fmt.Errorf("audit immutability: %w", err)
+		}
+		if err := expectRejected(`DELETE FROM audit_records WHERE id = ?`, auditID); err != nil {
+			return fmt.Errorf("audit retention: %w", err)
+		}
+		outboxID := "00000000000000000000000000000033"
+		if _, err := tx.ExecContext(ctx, `INSERT INTO outbox_events (id, event_type, aggregate_type, aggregate_id, aggregate_version, occurred_at, payload_json) VALUES (?, 'catalog.created', 'category', ?, 1, 'synthetic-time', '{}')`, outboxID, categories[0].id); err != nil {
+			return fmt.Errorf("insert synthetic outbox event: %w", err)
+		}
+		if err := expectRejected(`UPDATE outbox_events SET event_type = 'changed' WHERE id = ?`, outboxID); err != nil {
+			return fmt.Errorf("outbox event immutability: %w", err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO idempotency_records (scope, idempotency_key, request_hash, response_json, created_at) VALUES ('catalog.create', 'synthetic-key', ?, '{}', 'synthetic-time')`, make([]byte, 32)); err != nil {
+			return fmt.Errorf("insert synthetic idempotency record: %w", err)
+		}
+		return expectRejected(`INSERT INTO idempotency_records (scope, idempotency_key, request_hash, response_json, created_at) VALUES ('catalog.create', 'synthetic-key', ?, '{}', 'synthetic-time')`, make([]byte, 32))
+	}); err != nil {
+		t.Fatalf("verify schema constraints and transactional primitives: %v", err)
+	}
+}
+
+func TestDomainFoundationRowsShareRollbackBoundary(t *testing.T) {
+	ctx := context.Background()
+	store, err := Create(ctx, filepath.Join(t.TempDir(), "domain-rollback.sqlite"), testKey(t))
+	if err != nil {
+		t.Fatalf("create encrypted transaction fixture: %v", err)
+	}
+	closeStoreOnCleanup(t, store)
+	rollback := errors.New("synthetic transaction abort")
+	err = store.Transaction(ctx, func(tx *sql.Tx) error {
+		categoryID := "00000000000000000000000000000041"
+		if _, err := tx.ExecContext(ctx, `INSERT INTO categories (id, name) VALUES (?, 'Atomic category')`, categoryID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO products (id, name, category_id, base_price_minor, currency_code, currency_scale) VALUES (?, 'Atomic product', ?, 0, 'MXN', 2)`, "00000000000000000000000000000042", categoryID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO audit_records (id, actor_id, action, entity_type, entity_id, occurred_at, details_json) VALUES (?, ?, 'synthetic', 'category', ?, 'synthetic-time', '{}')`, "00000000000000000000000000000043", "00000000000000000000000000000044", categoryID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO outbox_events (id, event_type, aggregate_type, aggregate_id, aggregate_version, occurred_at, payload_json) VALUES (?, 'synthetic', 'category', ?, 1, 'synthetic-time', '{}')`, "00000000000000000000000000000045", categoryID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO idempotency_records (scope, idempotency_key, request_hash, response_json, created_at) VALUES ('synthetic', 'atomic', ?, '{}', 'synthetic-time')`, make([]byte, 32)); err != nil {
+			return err
+		}
+		return rollback
+	})
+	if !errors.Is(err, rollback) {
+		t.Fatalf("atomic fixture transaction error = %v; want abort error", err)
+	}
+	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
+		for _, table := range []string{"categories", "products", "audit_records", "outbox_events", "idempotency_records"} {
+			var count int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+table).Scan(&count); err != nil {
+				return err
+			}
+			if count != 0 {
+				return fmt.Errorf("rows in %s after rollback = %d, want 0", table, count)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify rollback across domain foundation tables: %v", err)
 	}
 }
 

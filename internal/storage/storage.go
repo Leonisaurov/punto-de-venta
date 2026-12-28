@@ -9,12 +9,13 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"sync"
 )
 
 const (
 	databaseKeySize      = 32
-	currentSchemaVersion = 1
+	currentSchemaVersion = 2
 )
 
 var (
@@ -139,7 +140,15 @@ func (store *Store) Transaction(ctx context.Context, fn func(*sql.Tx) error) err
 	if err := store.checkOpen(); err != nil {
 		return err
 	}
-	tx, err := store.db.BeginTx(ctx, nil)
+	connection, err := store.db.Conn(ctx)
+	if err != nil {
+		return ErrTransaction
+	}
+	defer connection.Close()
+	if err := enableForeignKeys(ctx, connection); err != nil {
+		return ErrTransaction
+	}
+	tx, err := connection.BeginTx(ctx, nil)
 	if err != nil {
 		return ErrTransaction
 	}
@@ -220,6 +229,17 @@ func openDatabase(ctx context.Context, path string, key []byte) (*Store, error) 
 		_ = db.Close()
 		return nil, ErrInvalidDatabase
 	}
+	connection, err := db.Conn(ctx)
+	if err != nil {
+		_ = db.Close()
+		return nil, ErrInvalidDatabase
+	}
+	foreignKeyErr := enableForeignKeys(ctx, connection)
+	connectionErr := connection.Close()
+	if foreignKeyErr != nil || connectionErr != nil {
+		_ = db.Close()
+		return nil, ErrInvalidDatabase
+	}
 	if err := migrate(ctx, db); err != nil {
 		_ = db.Close()
 		return nil, err
@@ -240,30 +260,125 @@ func migrate(ctx context.Context, db *sql.DB) error {
 	if version < 0 || version > currentSchemaVersion {
 		return ErrUnsupportedSchema
 	}
-	if version == currentSchemaVersion {
-		return nil
+	for version < currentSchemaVersion {
+		var statements []string
+		var nextVersion int
+		switch version {
+		case 0:
+			statements = schemaV1Migration
+			nextVersion = 1
+		case 1:
+			statements = schemaV2Migration
+			nextVersion = 2
+		default:
+			return ErrUnsupportedSchema
+		}
+		if err := applyMigration(ctx, db, statements, nextVersion); err != nil {
+			return err
+		}
+		version = nextVersion
 	}
-	if version != 0 {
-		return ErrUnsupportedSchema
-	}
+	return nil
+}
+
+var schemaV1Migration = []string{
+	`CREATE TABLE storage_metadata (id INTEGER PRIMARY KEY CHECK (id = 1))`,
+	`INSERT INTO storage_metadata (id) VALUES (1)`,
+}
+
+var schemaV2Migration = []string{
+	`CREATE TABLE categories (
+		id TEXT NOT NULL PRIMARY KEY CHECK (typeof(id) = 'text' AND length(id) = 32 AND id NOT GLOB '*[^0-9a-f]*'),
+		name TEXT NOT NULL CHECK (typeof(name) = 'text' AND length(trim(name)) > 0 AND name = trim(name)),
+		is_active INTEGER NOT NULL DEFAULT 1 CHECK (typeof(is_active) = 'integer' AND is_active IN (0, 1)),
+		version INTEGER NOT NULL DEFAULT 1 CHECK (typeof(version) = 'integer' AND version > 0)
+	)`,
+	`CREATE UNIQUE INDEX categories_active_name_unique ON categories(name COLLATE NOCASE) WHERE is_active = 1`,
+	`CREATE TRIGGER categories_id_immutable BEFORE UPDATE OF id ON categories
+		WHEN NEW.id <> OLD.id BEGIN SELECT RAISE(ABORT, 'category id is immutable'); END`,
+	`CREATE TRIGGER categories_no_delete BEFORE DELETE ON categories
+		BEGIN SELECT RAISE(ABORT, 'categories are archived, not deleted'); END`,
+	`CREATE TABLE products (
+		id TEXT NOT NULL PRIMARY KEY CHECK (typeof(id) = 'text' AND length(id) = 32 AND id NOT GLOB '*[^0-9a-f]*'),
+		name TEXT NOT NULL CHECK (typeof(name) = 'text' AND length(trim(name)) > 0 AND name = trim(name)),
+		category_id TEXT NOT NULL REFERENCES categories(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		base_price_minor INTEGER NOT NULL CHECK (typeof(base_price_minor) = 'integer' AND base_price_minor >= 0),
+		currency_code TEXT NOT NULL CHECK (typeof(currency_code) = 'text' AND length(currency_code) = 3 AND currency_code GLOB '[A-Z][A-Z][A-Z]'),
+		currency_scale INTEGER NOT NULL CHECK (typeof(currency_scale) = 'integer' AND currency_scale BETWEEN 0 AND 18),
+		is_active INTEGER NOT NULL DEFAULT 1 CHECK (typeof(is_active) = 'integer' AND is_active IN (0, 1)),
+		version INTEGER NOT NULL DEFAULT 1 CHECK (typeof(version) = 'integer' AND version > 0)
+	)`,
+	`CREATE INDEX products_category_id ON products(category_id)`,
+	`CREATE UNIQUE INDEX products_active_category_name_unique ON products(category_id, name COLLATE NOCASE) WHERE is_active = 1`,
+	`CREATE TRIGGER products_id_immutable BEFORE UPDATE OF id ON products
+		WHEN NEW.id <> OLD.id BEGIN SELECT RAISE(ABORT, 'product id is immutable'); END`,
+	`CREATE TRIGGER products_no_delete BEFORE DELETE ON products
+		BEGIN SELECT RAISE(ABORT, 'products are archived, not deleted'); END`,
+	`CREATE TABLE audit_records (
+		id TEXT NOT NULL PRIMARY KEY CHECK (typeof(id) = 'text' AND length(id) = 32 AND id NOT GLOB '*[^0-9a-f]*'),
+		actor_id TEXT NOT NULL CHECK (typeof(actor_id) = 'text' AND length(actor_id) = 32 AND actor_id NOT GLOB '*[^0-9a-f]*'),
+		action TEXT NOT NULL CHECK (length(trim(action)) > 0),
+		entity_type TEXT NOT NULL CHECK (length(trim(entity_type)) > 0),
+		entity_id TEXT NOT NULL CHECK (typeof(entity_id) = 'text' AND length(entity_id) = 32 AND entity_id NOT GLOB '*[^0-9a-f]*'),
+		occurred_at TEXT NOT NULL CHECK (length(trim(occurred_at)) > 0),
+		details_json TEXT NOT NULL CHECK (length(details_json) > 0)
+	)`,
+	`CREATE TRIGGER audit_records_no_update BEFORE UPDATE ON audit_records
+		BEGIN SELECT RAISE(ABORT, 'audit records are immutable'); END`,
+	`CREATE TRIGGER audit_records_no_delete BEFORE DELETE ON audit_records
+		BEGIN SELECT RAISE(ABORT, 'audit records are immutable'); END`,
+	`CREATE TABLE outbox_events (
+		id TEXT NOT NULL PRIMARY KEY CHECK (typeof(id) = 'text' AND length(id) = 32 AND id NOT GLOB '*[^0-9a-f]*'),
+		event_type TEXT NOT NULL CHECK (length(trim(event_type)) > 0),
+		aggregate_type TEXT NOT NULL CHECK (length(trim(aggregate_type)) > 0),
+		aggregate_id TEXT NOT NULL CHECK (typeof(aggregate_id) = 'text' AND length(aggregate_id) = 32 AND aggregate_id NOT GLOB '*[^0-9a-f]*'),
+		aggregate_version INTEGER NOT NULL CHECK (typeof(aggregate_version) = 'integer' AND aggregate_version > 0),
+		occurred_at TEXT NOT NULL CHECK (length(trim(occurred_at)) > 0),
+		payload_json TEXT NOT NULL CHECK (length(payload_json) > 0),
+		published_at TEXT CHECK (published_at IS NULL OR length(trim(published_at)) > 0)
+	)`,
+	`CREATE INDEX outbox_events_unpublished ON outbox_events(occurred_at, id) WHERE published_at IS NULL`,
+	`CREATE TRIGGER outbox_event_payload_immutable BEFORE UPDATE OF id, event_type, aggregate_type, aggregate_id, aggregate_version, occurred_at, payload_json ON outbox_events
+		BEGIN SELECT RAISE(ABORT, 'outbox event payload is immutable'); END`,
+	`CREATE TRIGGER outbox_events_no_delete BEFORE DELETE ON outbox_events
+		BEGIN SELECT RAISE(ABORT, 'outbox events are durable'); END`,
+	`CREATE TABLE idempotency_records (
+		scope TEXT NOT NULL CHECK (length(trim(scope)) > 0),
+		idempotency_key TEXT NOT NULL CHECK (length(trim(idempotency_key)) > 0),
+		request_hash BLOB NOT NULL CHECK (typeof(request_hash) = 'blob' AND length(request_hash) = 32),
+		response_json TEXT NOT NULL CHECK (length(response_json) > 0),
+		created_at TEXT NOT NULL CHECK (length(trim(created_at)) > 0),
+		PRIMARY KEY (scope, idempotency_key)
+	)`,
+}
+
+func applyMigration(ctx context.Context, db *sql.DB, statements []string, nextVersion int) error {
 	tx, err := db.BeginTx(ctx, nil)
 	if err != nil {
 		return ErrMigration
 	}
-	if _, err := tx.ExecContext(ctx, `CREATE TABLE storage_metadata (id INTEGER PRIMARY KEY CHECK (id = 1))`); err != nil {
-		_ = tx.Rollback()
-		return ErrMigration
+	defer tx.Rollback()
+	for _, statement := range statements {
+		if _, err := tx.ExecContext(ctx, statement); err != nil {
+			return ErrMigration
+		}
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO storage_metadata (id) VALUES (1)`); err != nil {
-		_ = tx.Rollback()
-		return ErrMigration
-	}
-	if _, err := tx.ExecContext(ctx, `PRAGMA user_version = 1`); err != nil {
-		_ = tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `PRAGMA user_version = `+strconv.Itoa(nextVersion)); err != nil {
 		return ErrMigration
 	}
 	if err := tx.Commit(); err != nil {
 		return ErrMigration
+	}
+	return nil
+}
+
+func enableForeignKeys(ctx context.Context, connection *sql.Conn) error {
+	if _, err := connection.ExecContext(ctx, `PRAGMA foreign_keys = ON`); err != nil {
+		return err
+	}
+	var enabled int
+	if err := connection.QueryRowContext(ctx, `PRAGMA foreign_keys`).Scan(&enabled); err != nil || enabled != 1 {
+		return errors.New("SQLite foreign-key enforcement is unavailable")
 	}
 	return nil
 }
