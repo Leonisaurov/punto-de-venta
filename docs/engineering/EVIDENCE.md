@@ -1,6 +1,6 @@
 # Engineering evidence log
 
-Phase 0B demo source exists but has not yet been compiled or tested. Append only executed results; distinguish implementation from qualification. This public log omits personal paths, machine-specific measurements, account-administrative information, and previous private Git history.
+The Phase 0B Go demo candidate passed remote tests and Windows amd64/386 cross-builds on its initial public SHA; the frontend and production/platform gates remain unqualified. Append only executed results; distinguish implementation from qualification. This public log omits personal paths, machine-specific measurements, account-administrative information, and previous private Git history.
 
 Entry template:
 - Phase/slice:
@@ -69,3 +69,12 @@ Entry template:
 - Classification: the prior scan findings were false positives for confidentiality. Public manufacturer/vendor names and public documentation identifiers are not sensitive absent installation-specific or personal data.
 - Verification: `python3 tools/split-spec.py --check` in the candidate exited 0; all 20 exact sections and front matter match (master SHA-256 `8d1fa82ae975708314ff6425b386768a0a3dfe78104a1a34453b81de14de07a7`). A tracked-tree scan of 57 candidate files found no private-key, token, credential, email, personal-path, private IPv4, or MAC patterns and no binary files. The scoped `git diff --check HEAD -- . ':(exclude)docs/spec/sections/**'` exited 0; generated sections were not altered.
 - Publication state at this review: the candidate remains a local single-root-commit `develop` history with no remote. The public repository is not yet created and no push or visibility change has occurred.
+
+## 2026-12-27 — public publication and exact-SHA Phase 0B CI
+
+- Repository: <https://github.com/Leonisaurov/punto-de-venta> is independently verified public; `develop` is the default branch. The two previous repositories remain private. No prior private Git history was transferred.
+- Published candidate SHA: `82956cfd01d23e6838b7b233f2d09619f1a77c90`, the clean single-root initial commit on `develop`.
+- CI: workflow `Go foundation`, run [52217475685](https://github.com/Leonisaurov/punto-de-venta/actions/runs/52217475685), ran on standard `ubuntu-24.04` hosted infrastructure against that exact SHA and completed successfully in 1m02s. The `go test ./...` step passed; both `GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./...` and `GOOS=windows GOARCH=386 CGO_ENABLED=0 go build ./...` passed. No account billing restriction blocked this public run; no paid runner or service was enabled.
+- Result scope: this verifies the Go tests and cross-compilation only. It is not native Windows execution, Windows 386 runtime compatibility, Linux 386 qualification, frontend build, encryption/storage, trusted TLS, performance, graphical, or production-readiness evidence.
+- Local constraints: no local Go build/test or dependency installation was performed; RAM admission remains below policy. The workspace layout checker timed out earlier and was not repeated. TCR runtime and isolated graphical qualification remain pending.
+- Next smallest Phase 0B task: build a minimal Svelte/TypeScript/Vite shell, embed its static output in the Go executable, and add bounded CI coverage without adding a production Node runtime. Continue to keep all production security gates explicit.

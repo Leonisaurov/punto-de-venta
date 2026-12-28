@@ -18,7 +18,9 @@ For each later decision append one compact entry:
 - Evidence: the owner confirmed `Leonisaurov` as the canonical account. A read-only check returned 404 for `Leonisaurov/punto-de-venta`; the two previously identified repositories remain private.
 - Limits: current GitHub documentation states standard hosted runners are free and unlimited for public repositories, hosted jobs are capped at 6 hours, standard concurrency is plan-dependent (20 jobs on Free), and storage limits vary: <https://docs.github.com/actions/using-jobs/choosing-the-runner-for-a-job> and <https://docs.github.com/actions/reference/limits>. This workflow uses a 10-minute timeout, one concurrency group, and no cache/artifacts; no account-specific allowance is asserted.
 - Decision: use one `ubuntu-24.04` standard job per run, 10-minute timeout, one concurrency group that cancels superseded runs, read-only `GITHUB_TOKEN`, pinned actions, and Go `1.27.5`. Run focused tests plus Windows amd64/386 cross-builds; no larger/self-hosted runners, artifact uploads or dependency cache. Local builds/installs remain blocked by resource admission.
-- Limitations and next action: configuration is not CI qualification. Record actual test/build results for the published candidate SHA; do not claim platform or production readiness from workflow configuration alone.
+- Limitations: Windows results are cross-builds, not native runtime qualification; this job does not qualify encryption, TLS, UI, performance, or production readiness.
+- Qualification evidence: public candidate `82956cfd01d23e6838b7b233f2d09619f1a77c90` passed `go test ./...` and Windows amd64/386 cross-builds in Actions run `52217475685` on a standard `ubuntu-24.04` hosted runner. See `docs/engineering/EVIDENCE.md`.
+- Next action: continue Phase 0B with the minimal Svelte/TypeScript/Vite shell embedded in the Go executable and a bounded CI build; do not perform local dependency installation while resource admission is denied.
 
 ## Previous remote CI attempt — no tests executed (2026-12-27)
 
@@ -37,14 +39,15 @@ For each later decision append one compact entry:
 ## DEC-CANONICAL-REPO — clean public repository (2026-12-27)
 
 - Status: ACCEPTED; affected scope: module/URL identity and clean-history publication.
-- Evidence: the owner confirmed `Leonisaurov`; the candidate path `Leonisaurov/punto-de-venta` returned HTTP 404 when checked, and the two prior repositories remain private. No repository was created yet.
+- Evidence: the owner confirmed `Leonisaurov`; the candidate path returned HTTP 404 before creation. After publication, GitHub reports `Leonisaurov/punto-de-venta` public with default branch `develop`; the two earlier repositories remain private.
 - Decision: use `Leonisaurov/punto-de-venta` as the canonical public project. The local module, imports, and official links match this target. Do not import any prior `.git` metadata or history.
-- Next action: publish only the amended clean `develop` root commit, record its exact SHA, and qualify that commit in Actions.
+- Result: the single-root clean history was published at `82956cfd01d23e6838b7b233f2d09619f1a77c90`; exact-SHA Actions run `52217475685` passed. No private history was transferred.
+- Next action: proceed with the remaining Phase 0B web shell slice; retain the unresolved platform/security gates.
 
 ## DEC-PUBLIC-SAFETY — public-reference classification (2026-12-27)
 
 - Status: RESOLVED; affected scope: public-history safety review of the master specification and generated references.
 - Evidence: direct inspection found public SAT legal documentation and a public WhatsApp FAQ URL in master specification §19 and generated section 19. The numeric URL path is a public document identifier. Router/modem references in the qualification requirements are generic and do not identify an actual installation or expose a private address, device identifier, or secret.
 - Decision: public manufacturer names, product references, official documentation URLs, and public document identifiers are not confidential by themselves. No master or generated-section change is warranted; retain these functional references and verify the generated files byte-exactly.
-- Limits: actual customer/employee data, credentials, private keys, account billing identifiers, private installation network details, and personal identifying information remain sensitive and must not be published. No repository visibility change or push has occurred yet.
+- Limits: actual customer/employee data, credentials, private keys, account billing identifiers, private installation network details, and personal identifying information remain sensitive and must not be published. At the time this review concluded, no visibility change or push had occurred.
 - Next action: finish the tracked-tree audit, amend the unpublished local root commit, then create and publish the authorized public repository and run exact-SHA CI.
