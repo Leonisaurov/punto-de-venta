@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"testing"
 
 	"github.com/Leonisaurov/punto-de-venta/internal/keycustody"
@@ -75,6 +76,13 @@ func TestResolvePathsRejectsUnsafeInputs(t *testing.T) {
 			}
 		})
 	}
+	if runtime.GOOS == "windows" {
+		for _, name := range []string{"CON", "directory."} {
+			if _, err := ResolvePaths(executable, filepath.Join(root, name)); !errors.Is(err, ErrInvalidPath) {
+				t.Errorf("Windows reserved path %q error = %v, want ErrInvalidPath", name, err)
+			}
+		}
+	}
 }
 
 func TestSyntheticAndPersistentPathsMustNotOverlap(t *testing.T) {
@@ -101,6 +109,11 @@ func TestSyntheticAndPersistentPathsMustNotOverlap(t *testing.T) {
 			}
 		})
 	}
+	if runtime.GOOS == "windows" {
+		if err := ValidateSyntheticSeparation(persistent, filepath.Join(root, "DATA", "demo")); !errors.Is(err, ErrPathOverlap) {
+			t.Fatalf("Windows case-insensitive overlap error = %v, want ErrPathOverlap", err)
+		}
+	}
 }
 
 func TestComposeRejectsInvalidAndUnavailableModes(t *testing.T) {
@@ -117,7 +130,9 @@ func TestComposeRejectsInvalidAndUnavailableModes(t *testing.T) {
 	}{
 		{name: "unspecified", mode: Mode(""), want: ErrInvalidMode},
 		{name: "unknown", mode: Mode("staging"), want: ErrInvalidMode},
-		{name: "production remains unavailable", mode: ModePersistent, want: ErrModeUnavailable},
+		{name: "production remains unavailable", mode: ModeProduction, want: ErrModeUnavailable},
+		{name: "real data remains unavailable", mode: ModeRealData, want: ErrModeUnavailable},
+		{name: "persistent mode remains unavailable", mode: ModePersistent, want: ErrModeUnavailable},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -166,7 +181,7 @@ func TestDemoCompositionDoesNotCreateUnlockOrChangePersistentInstallation(t *tes
 	if err != nil {
 		t.Fatalf("compose demo application: %v", err)
 	}
-	if _, attached := application.VaultState(); attached {
+	if _, attached := application.vaultState(); attached {
 		t.Fatal("demo startup implicitly constructed or unlocked a Vault")
 	}
 	if after := snapshotFiles(t, persistentDirectory); !reflect.DeepEqual(after, before) {
@@ -174,6 +189,43 @@ func TestDemoCompositionDoesNotCreateUnlockOrChangePersistentInstallation(t *tes
 	}
 	if err := application.Close(); err != nil {
 		t.Fatalf("close demo application: %v", err)
+	}
+}
+
+func TestDemoCompositionDoesNotCreatePersistentDataDirectory(t *testing.T) {
+	root := t.TempDir()
+	executableDirectory := filepath.Join(root, "application")
+	if err := os.Mkdir(executableDirectory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	application, err := Compose(demoConfig(filepath.Join(executableDirectory, "punto")))
+	if err != nil {
+		t.Fatalf("compose demo application: %v", err)
+	}
+	defer application.Close()
+
+	if _, err := os.Lstat(filepath.Join(executableDirectory, "data")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("demo startup created the persistent data directory: %v", err)
+	}
+}
+
+func TestRunHonorsCancellationAndCloseIsTerminal(t *testing.T) {
+	config := demoConfig(filepath.Join(t.TempDir(), "punto"))
+	config.ListenAddress = "127.0.0.1:0"
+	application, err := Compose(config)
+	if err != nil {
+		t.Fatalf("compose demo application: %v", err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := application.Run(ctx); err != nil {
+		t.Fatalf("run with cancelled context: %v", err)
+	}
+	if err := application.Close(); err != nil {
+		t.Fatalf("close application: %v", err)
+	}
+	if err := application.Run(context.Background()); !errors.Is(err, ErrApplicationClosed) {
+		t.Fatalf("run after close error = %v, want ErrApplicationClosed", err)
 	}
 }
 
@@ -194,10 +246,10 @@ func TestApplicationExplicitlyAttachesLockedSyntheticVaultAndCloses(t *testing.T
 	if err != nil {
 		t.Fatalf("compose demo application: %v", err)
 	}
-	if err := application.OpenSyntheticVault(fixtureDirectory); err != nil {
+	if err := application.openSyntheticVault(fixtureDirectory); err != nil {
 		t.Fatalf("explicitly construct locked synthetic Vault: %v", err)
 	}
-	if state, attached := application.VaultState(); !attached || state != keycustody.StateLocked {
+	if state, attached := application.vaultState(); !attached || state != keycustody.StateLocked {
 		t.Fatalf("attached Vault state = %v, attached = %t; want locked and attached", state, attached)
 	}
 	if after := snapshotFiles(t, fixtureDirectory); !reflect.DeepEqual(after, before) {
@@ -206,13 +258,13 @@ func TestApplicationExplicitlyAttachesLockedSyntheticVaultAndCloses(t *testing.T
 	if err := application.Close(); err != nil {
 		t.Fatalf("close application and owned Vault: %v", err)
 	}
-	if _, attached := application.VaultState(); attached {
+	if _, attached := application.vaultState(); attached {
 		t.Fatal("application retained its Vault after Close")
 	}
 	if err := application.Close(); err != nil {
 		t.Fatalf("repeated application close: %v", err)
 	}
-	if err := application.OpenSyntheticVault(fixtureDirectory); !errors.Is(err, ErrApplicationClosed) {
+	if err := application.openSyntheticVault(fixtureDirectory); !errors.Is(err, ErrApplicationClosed) {
 		t.Fatalf("attach after close error = %v, want ErrApplicationClosed", err)
 	}
 }
@@ -237,7 +289,7 @@ func TestDemoCannotAdoptArbitraryPersistentInstallationAsSynthetic(t *testing.T)
 	if err := vault.Close(); err != nil {
 		t.Fatalf("close test installation: %v", err)
 	}
-	if err := application.OpenSyntheticVault(persistentDirectory); !errors.Is(err, ErrUnsafeSyntheticPath) {
+	if err := application.openSyntheticVault(persistentDirectory); !errors.Is(err, ErrUnsafeSyntheticPath) {
 		t.Fatalf("adopt existing persistent installation error = %v, want ErrUnsafeSyntheticPath", err)
 	}
 }
