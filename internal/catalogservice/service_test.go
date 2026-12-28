@@ -240,6 +240,38 @@ func TestMissingDisabledInvalidAndNoncanonicalActorsFailClosed(t *testing.T) {
 	}
 }
 
+func TestReadPermissionAndMissingEntityFailuresAreClosed(t *testing.T) {
+	ctx := context.Background()
+	fixture := newServiceFixture(t, fullCatalogGrants()...)
+	missingID := "00000000000000000000000000000099"
+	before := counts(t, fixture.store)
+	if _, err := fixture.service.GetCategory(ctx, fixture.actor, missingID, ReadOptions{}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetCategory for missing ID error = %v; want ErrNotFound", err)
+	}
+	if _, err := fixture.service.UpdateCategory(ctx, fixture.actor, missingID, 1, "Missing", "update-missing-category"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("UpdateCategory for missing ID error = %v; want ErrNotFound", err)
+	}
+	if _, err := fixture.service.ArchiveProduct(ctx, fixture.actor, missingID, 1, "archive-missing-product"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ArchiveProduct for missing ID error = %v; want ErrNotFound", err)
+	}
+	if after := counts(t, fixture.store); after != before {
+		t.Fatalf("missing-entity commands wrote records: before=%+v after=%+v", before, after)
+	}
+
+	readDenied := newServiceFixture(t, authorization.PermissionCatalogCreate)
+	createCategory(t, readDenied, "Solo creación", "read-denied-setup")
+	readCounts := counts(t, readDenied.store)
+	if _, err := readDenied.service.ListCategories(ctx, readDenied.actor, ReadOptions{}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("ListCategories without catalog.read error = %v; want ErrForbidden", err)
+	}
+	if _, err := readDenied.service.ListProducts(ctx, readDenied.actor, ReadOptions{}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("ListProducts without catalog.read error = %v; want ErrForbidden", err)
+	}
+	if after := counts(t, readDenied.store); after != readCounts {
+		t.Fatalf("denied reads changed persisted records: before=%+v after=%+v", readCounts, after)
+	}
+}
+
 func TestUpdatePriceAndArchiveMutationsPersistExactAuditAndOutboxSnapshots(t *testing.T) {
 	fixture := newServiceFixture(t, fullCatalogGrants()...)
 	ctx := context.Background()
@@ -261,6 +293,17 @@ func TestUpdatePriceAndArchiveMutationsPersistExactAuditAndOutboxSnapshots(t *te
 	archived, err := fixture.service.ArchiveProduct(ctx, fixture.actor, product.ID.String(), pricedProduct.Version, "product-archive")
 	if err != nil || archived.IsActive || archived.Version != 4 {
 		t.Fatalf("ArchiveProduct() = %+v, %v", archived, err)
+	}
+	if _, err := fixture.service.GetProduct(ctx, fixture.actor, product.ID.String(), ReadOptions{}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("default GetProduct on archived product error = %v; want ErrNotFound", err)
+	}
+	archivedView, err := fixture.service.GetProduct(ctx, fixture.actor, product.ID.String(), ReadOptions{IncludeArchived: true})
+	if err != nil || archivedView.IsActive || archivedView.Version != 4 {
+		t.Fatalf("explicit archived product inspection = %+v, %v", archivedView, err)
+	}
+	visibleProducts, err := fixture.service.ListProducts(ctx, fixture.actor, ReadOptions{})
+	if err != nil || len(visibleProducts) != 0 {
+		t.Fatalf("default list after product archive = %+v, %v; archived product must be hidden", visibleProducts, err)
 	}
 
 	type productSnapshot struct {
