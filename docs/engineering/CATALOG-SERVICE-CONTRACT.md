@@ -1,6 +1,6 @@
-# Phase 1B.2 — synthetic catalog service contract
+# Phase 1B.2/1B.3 — synthetic catalog service contract
 
-Status: candidate `43c3bbd684e543a8368c526d3a2c5863fc5c711f` passed storage run `52356413357` and application/build/smoke run `52356413502`. This contract covers synthetic data only. It does not authorize real data, production readiness, HTTP business endpoints, or binary distribution.
+Status: Phase 1B.2 candidate `43c3bbd684e543a8368c526d3a2c5863fc5c711f` and Phase 1B.3 candidate `a14037271e975e4b8a51b397263cdbcda2ee18bb` passed their exact-SHA hosted qualification. This contract covers synthetic data only. It does not authorize real data, production readiness, HTTP business endpoints, or binary distribution.
 
 ## Responsibilities and public operations
 
@@ -47,7 +47,7 @@ The scope is `catalog/v1/actor/<user-id>` within the current encrypted installat
 
 Each successful command uses stable names such as `catalog.category.created`, `catalog.product.updated`, `catalog.product.price_modified`, and `catalog.product.archived`. Audit and outbox entries receive distinct random stable IDs and the same UTC operation timestamp. Both preserve actor, action/event, entity identity, resulting version, and previous/result snapshots where applicable. Product snapshots persist exact previous and resulting amount, currency, and scale. Outbox events are durable only; no broker or external publication runs before or after commit in this slice.
 
-Callers can distinguish authorization denial (`ErrForbidden`), invalid audit actor (`ErrInvalidActor`), missing entity (`ErrNotFound`), invalid archived/category state (`ErrInvalidState`), stale version (`ErrVersionConflict`), version exhaustion (`ErrVersionExhausted`), duplicate active name (`ErrDuplicateName`), invalid price/currency (`ErrInvalidPrice`, `ErrCurrencyMismatch`), and conflicting key reuse (`ErrIdempotencyConflict`). Storage failures are sanitized as `ErrPersistence`; credentials, keys, or raw SQL connection material are not included.
+Callers can distinguish authorization denial (`ErrForbidden`), invalid audit actor (`ErrInvalidActor`), missing entity (`ErrNotFound`), invalid archived/category state (`ErrInvalidState`), stale version (`ErrVersionConflict`), version exhaustion (`ErrVersionExhausted`), duplicate active name (`ErrDuplicateName`), invalid price/currency (`ErrInvalidPrice`, `ErrCurrencyMismatch`), and conflicting key reuse (`ErrIdempotencyConflict`). Non-context storage failures are sanitized as `ErrPersistence`; context cancellation and deadline sentinels propagate unchanged from `Store.Transaction`. Credentials, keys, and raw SQL connection material are not included.
 
 ## Isolation and remaining gates
 
@@ -55,4 +55,12 @@ The service is not referenced by `internal/app`, the HTTP server, demo endpoints
 
 This work does not change schema version 2 or the existing storage/key-custody/backup lifecycle. Adiantum still lacks authenticated active-page integrity and cryptographic anti-rollback. Production authentication and persistent actor resolution, TLS, physical Windows 10, physical power-loss durability, representative low-resource hardware, source-provenance/notices, and binary-distribution gates remain open. Hosted Windows is not physical Windows 10 qualification.
 
-Next checkpoint: Phase 1B.3 — catalog failure, restart, and persistence qualification, limited to concrete remaining integration gaps rather than duplicating passing tests.
+## Phase 1B.3 coverage gaps and qualification
+
+The Phase 1B.2 suite already covered sequential idempotent retries and actor scopes, authorization before replay, expected-version conflicts, audit/outbox snapshots, outbox-insertion rollback, and encrypted-store close/reopen. Phase 1B.3 added only missing guarantees: deterministic concurrent same-key and same-version outcomes; a retry after reopening storage and reconstructing the service; rollback on audit, idempotency, and selected-entity update failures; and a full catalog/audit/outbox/idempotency snapshot through authenticated backup and portable restore. Existing outbox rollback and storage/key-custody backup suites remain intact.
+
+The cancellation test exposed that `Store.Transaction` wrapped canceled/deadline connection acquisition as `ErrTransaction`. It now propagates `context.Canceled` and `context.DeadlineExceeded` at transaction infrastructure boundaries while continuing to sanitize other storage failures. Exact hosted results and the red baseline are recorded in `EVIDENCE.md`.
+
+Phase 1B.3 candidate `a14037271e975e4b8a51b397263cdbcda2ee18bb` passed storage run `52362822085` and application/build/smoke run `52362822210`. The encrypted-store restart test closes and reopens the store and constructs a new service in the same process; it does not claim subprocess, process-termination, or power-loss qualification.
+
+Next checkpoint: Phase 1C.2 — persistent actor identity and permission resolution, proposed in [`ACTOR-IDENTITY-PLAN.md`](ACTOR-IDENTITY-PLAN.md). No credentials, sessions, role-administration commands, live caller, or real-data path is implemented by this proposal.

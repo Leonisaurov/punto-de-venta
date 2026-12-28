@@ -43,3 +43,7 @@ The eventual authenticated principal/policy resolution must be made consistent w
 Focused policy tests cover invalid/missing/disabled principals, unknown permissions, explicit role grants and default denial, inherited/allow/deny precedence, owner-versus-administrator distinction, reserved-permission escalation, role-label non-authority, explanation data, input-map isolation, and device identity independence. Phase 1B.2 additionally checks permission enforcement at service commands, including authorization on idempotent replay. Its exact hosted candidate and run IDs are recorded in `EVIDENCE.md`. Hosted Windows is not physical Windows 10 qualification.
 
 This policy package and the synthetic catalog service do not qualify authentication, sessions, TLS, production permission administration, persisted actor resolution, authorization of real data, or production readiness. The service writes synthetic audit/outbox records transactionally, but no live application operation or business endpoint is wired to it. Physical Windows 10 remains unqualified.
+
+## Proposed next slice
+
+Phase 1C.2 will add a central schema migration for persistent actor/role/grant state and a transaction-scoped resolver, using only synthetic fixtures. It must not interpret a role label as authentication or owner authority, and it will not add credentials, sessions, role-administration endpoints, or a live caller. The finite scope and acceptance checks are in [`ACTOR-IDENTITY-PLAN.md`](ACTOR-IDENTITY-PLAN.md); the proposal is not an implementation approval or a real-data authorization.

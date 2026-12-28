@@ -59,6 +59,15 @@ For each later decision append one compact entry:
 - Limits: supplied principal/policy are trusted snapshots for isolated callers only; no persistent actor resolver, authentication, sessions, live app caller, or HTTP route exists. Hosted Windows is not physical Windows 10. Adiantum active-page integrity/anti-rollback, power-loss durability, production identity, TLS, provenance/notices, low-resource hardware, real data, production readiness, and binary distribution remain open.
 - Next action: Phase 1B.3 — catalog failure, restart, and persistence qualification focused on concrete remaining service integration gaps; do not repeat already-passing tests or begin unrelated domain functionality.
 
+## DEC-1B.3 — catalog failure, concurrency, restart, and restore qualification (2026-12-28)
+
+- Status: QUALIFIED for synthetic-only catalog service behavior on candidate `a14037271e975e4b8a51b397263cdbcda2ee18bb`. Scope: master specification §§02 and 05; no domain schema or business/API scope was added.
+- Coverage-gap result: prior coverage already handled sequential idempotency, actor isolation, authorization-before-replay, stale versions, outbox-insertion rollback, audit snapshots, and encrypted-store reopen. The added matrix covers concurrent identical/conflicting idempotency requests, concurrent same-version updates, service reconstruction after encrypted-store reopen, audit/idempotency/update failure rollback, cancellation/deadline errors, and a complete synthetic catalog/history backup-restore round trip.
+- Correction: `Store.Transaction` previously mapped context cancellation/deadline during connection setup or commit to generic `ErrTransaction`. It now propagates standard context sentinels while preserving sanitized `ErrTransaction` for other infrastructure failures and returning callback errors unchanged.
+- Evidence: baseline candidate `625252ddd892937d1dba89b9c341a5c5a40853cb` failed as expected in storage run `52362055447` on cancellation propagation; the same failure prevented the app workflow `52362055529` from completing. Corrected candidate `a14037271e975e4b8a51b397263cdbcda2ee18bb` passed storage run `52362822085` and app/build/smoke run `52362822210`, including actual test processes on Linux amd64, hosted Windows amd64 and hosted Windows 386 with `CGO_ENABLED=0`.
+- Limits: storage reopen/service reconstruction is same-process evidence, not process-kill or power-loss evidence. Hosted Windows is not physical Windows 10 qualification. Production authentication/identity resolution, TLS, active-page authentication, rollback protection, provenance/notices, real data, production readiness, and binary distribution remain open.
+- Next action: review the finite Phase 1C.2 proposal in `docs/engineering/ACTOR-IDENTITY-PLAN.md`; do not implement it until beginning that next slice, and do not add credentials/sessions or live application wiring to 1C.2.
+
 ## DEC-0B-CI — bounded GitHub Actions for the new project (2026-12-27)
 
 - Status: ACCEPTED; affected scope: Phase 0B Go foundation and `RESOURCE_POLICY.md` §§1–2, 5.

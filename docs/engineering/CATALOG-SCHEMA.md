@@ -1,6 +1,6 @@
 # Phase 1B.1 — catalog schema and value contracts
 
-Status: schema/value primitives were qualified for synthetic use on candidate `10c856b0acd7b9678271057bfeb4a54b6b772884` (storage run `52266374442`; application/build/smoke run `52266374336`). Phase 1B.2's service candidate `43c3bbd684e543a8368c526d3a2c5863fc5c711f` passed hosted storage run `52356413357` and application/build/smoke run `52356413502`; schema version remains 2. No authentication, business HTTP endpoint, UI, or real-data path is added.
+Status: schema/value primitives were qualified for synthetic use on candidate `10c856b0acd7b9678271057bfeb4a54b6b772884` (storage run `52266374442`; application/build/smoke run `52266374336`). Phase 1B.2's service candidate `43c3bbd684e543a8368c526d3a2c5863fc5c711f` and Phase 1B.3 candidate `a14037271e975e4b8a51b397263cdbcda2ee18bb` passed hosted qualification; schema version remains 2. No authentication, business HTTP endpoint, UI, or real-data path is added.
 
 ## Migration ownership
 
@@ -31,8 +31,8 @@ The schema remains central and migration-owned by `internal/storage`. Phase 1B.2
 
 ## Qualification and limitations
 
-Tests use actual encrypted SQLite files, temporary installations, and synthetic principals/data. In addition to the Phase 1B.1 migration/constraint/money tests, the Phase 1B.2 suite covers authorized CRUD/archive behavior, filtered/historical selectors, version conflicts/bounds, separate price permission, actor-bound idempotency and replay, exact audit/outbox snapshots, rollback, and close/reopen persistence. Exact candidate and CI outcomes are recorded in `EVIDENCE.md`.
+Tests use actual encrypted SQLite files, temporary installations, and synthetic principals/data. In addition to the Phase 1B.1 migration/constraint/money and Phase 1B.2 service tests, Phase 1B.3 covers concurrent idempotent requests and optimistic updates, restart/retry without a service cache, audit/idempotency/update rollback, context cancellation/deadlines, and catalog plus durable-history backup/restore preservation. Exact candidate and CI outcomes are recorded in `EVIDENCE.md` and `CATALOG-SERVICE-CONTRACT.md`.
 
 Phase 1B.2 adds only a synthetic service-level authorization boundary; it does not add authentication, persisted identity/policy resolution, or a live caller. The conditional Adiantum threat model is unchanged: active pages still lack authenticated integrity and cryptographic anti-rollback. Production readiness, real-data authorization, binary distribution, physical Windows 10, physical power-loss durability, trusted TLS, and representative low-resource hardware remain unqualified or blocked.
 
-No additional storage-only phase is intended. The next slice is Phase 1B.3 — catalog failure, restart, and persistence qualification, focused on concrete gaps in the new service without duplicating already-passing coverage.
+No additional storage-only phase is intended. Phase 1B.3 completed its finite catalog qualification. The proposed next slice is Phase 1C.2 — persistent actor identity and permission resolution; see [`ACTOR-IDENTITY-PLAN.md`](ACTOR-IDENTITY-PLAN.md). Schema v2 remains unchanged until that work is authorized and implemented.
