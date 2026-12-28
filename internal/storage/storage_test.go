@@ -35,8 +35,8 @@ func TestCreateTransactionPersistenceAndEncryptedArtifact(t *testing.T) {
 		t.Fatalf("create encrypted store: %v", err)
 	}
 	closeStoreOnCleanup(t, store)
-	if version, err := store.SchemaVersion(ctx); err != nil || version != 3 {
-		t.Fatalf("initial schema version = %d, %v; want 3", version, err)
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 4 {
+		t.Fatalf("initial schema version = %d, %v; want 4", version, err)
 	}
 	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `CREATE TABLE synthetic_records (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)`); err != nil {
@@ -200,8 +200,8 @@ func TestMigrationIsAtomicAndRepeatedOpenIsIdempotent(t *testing.T) {
 	}
 	closeStoreOnCleanup(t, store)
 	defer store.Close()
-	if version, err := store.SchemaVersion(ctx); err != nil || version != 3 {
-		t.Fatalf("schema version after repeated open = %d, %v; want 3", version, err)
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 4 {
+		t.Fatalf("schema version after repeated open = %d, %v; want 4", version, err)
 	}
 	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
 		var count int
@@ -217,7 +217,7 @@ func TestMigrationIsAtomicAndRepeatedOpenIsIdempotent(t *testing.T) {
 	}
 }
 
-func TestOpenMigratesSchemaV1ToV3PreservingExistingRecords(t *testing.T) {
+func TestOpenMigratesSchemaV1ToV4PreservingExistingRecords(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "schema-v1.sqlite")
 	key := testKey(t)
@@ -246,8 +246,8 @@ func TestOpenMigratesSchemaV1ToV3PreservingExistingRecords(t *testing.T) {
 		t.Fatalf("migrate existing schema-v1 database: %v", err)
 	}
 	closeStoreOnCleanup(t, store)
-	if version, err := store.SchemaVersion(ctx); err != nil || version != 3 {
-		t.Fatalf("schema version after migration = %d, %v; want 3", version, err)
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 4 {
+		t.Fatalf("schema version after migration = %d, %v; want 4", version, err)
 	}
 	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
 		var payload string
@@ -284,7 +284,7 @@ func TestOpenMigratesSchemaV1ToV3PreservingExistingRecords(t *testing.T) {
 	}
 }
 
-func TestOpenMigratesEncryptedSchemaV2ToV3PreservingCatalogAndHistory(t *testing.T) {
+func TestOpenMigratesEncryptedSchemaV2ToV4PreservingCatalogAndHistory(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "schema-v2.sqlite")
 	key := testKey(t)
@@ -298,8 +298,8 @@ func TestOpenMigratesEncryptedSchemaV2ToV3PreservingCatalogAndHistory(t *testing
 		t.Fatalf("migrate encrypted schema v2 to v3: %v", err)
 	}
 	closeStoreOnCleanup(t, store)
-	if version, err := store.SchemaVersion(ctx); err != nil || version != 3 {
-		t.Fatalf("schema version after v2-to-v3 migration = %d, %v; want 3", version, err)
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 4 {
+		t.Fatalf("schema version after v2-to-v4 migration = %d, %v; want 4", version, err)
 	}
 	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
 		var categoryName, productName, historicalActor string
@@ -347,8 +347,8 @@ func TestOpenMigratesEncryptedSchemaV2ToV3PreservingCatalogAndHistory(t *testing
 		t.Fatalf("reopen schema-v3 store: %v", err)
 	}
 	closeStoreOnCleanup(t, store)
-	if version, err := store.SchemaVersion(ctx); err != nil || version != 3 {
-		t.Fatalf("schema version after repeated v3 open = %d, %v; want 3", version, err)
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 4 {
+		t.Fatalf("schema version after repeated v4 open = %d, %v; want 4", version, err)
 	}
 }
 
@@ -385,6 +385,110 @@ func TestSchemaV2ToV3MigrationFailureRollsBackAtomically(t *testing.T) {
 	var partialTables int
 	if err := fixture.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name IN ('roles', 'role_permission_grants', 'actor_permission_overrides')`).Scan(&partialTables); err != nil || partialTables != 0 {
 		t.Fatalf("partial identity tables after failed migration = %d, %v; want 0", partialTables, err)
+	}
+}
+
+func TestOpenMigratesEncryptedSchemaV3ToV4PreservingIdentityAndHistory(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "schema-v3.sqlite")
+	key := testKey(t)
+	fixture := createSchemaV3Fixture(t, path, key, false)
+	if err := fixture.Close(); err != nil {
+		t.Fatalf("close schema-v3 fixture: %v", err)
+	}
+
+	store, err := Open(ctx, path, key)
+	if err != nil {
+		t.Fatalf("migrate encrypted schema v3 to v4: %v", err)
+	}
+	closeStoreOnCleanup(t, store)
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 4 {
+		t.Fatalf("schema version after v3-to-v4 migration = %d, %v; want 4", version, err)
+	}
+	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
+		var actorID, roleID, categoryName, productName, historicalActor string
+		if err := tx.QueryRowContext(ctx, `SELECT actor_id, role_id FROM actors WHERE actor_id = ?`, "00000000000000000000000000000005").Scan(&actorID, &roleID); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT name FROM categories WHERE id = ?`, "00000000000000000000000000000001").Scan(&categoryName); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT name FROM products WHERE id = ?`, "00000000000000000000000000000002").Scan(&productName); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT actor_id FROM audit_records WHERE id = ?`, "00000000000000000000000000000003").Scan(&historicalActor); err != nil {
+			return err
+		}
+		if actorID != "00000000000000000000000000000005" || roleID != "0000000000000000000000000000000a" || categoryName != "Preserved category" || productName != "Preserved product" || historicalActor != "00000000000000000000000000000099" {
+			return fmt.Errorf("preserved v3 identity/catalog/history = %q, %q, %q, %q, %q", actorID, roleID, categoryName, productName, historicalActor)
+		}
+		for _, table := range []string{"categories", "products", "audit_records", "outbox_events", "idempotency_records", "roles", "actors", "role_permission_grants", "actor_permission_overrides"} {
+			var count int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM `+table).Scan(&count); err != nil {
+				return err
+			}
+			if table == "role_permission_grants" || table == "actor_permission_overrides" {
+				if count != 0 {
+					return fmt.Errorf("migration fabricated %s rows = %d", table, count)
+				}
+			} else if count != 1 {
+				return fmt.Errorf("preserved %s rows = %d, want 1", table, count)
+			}
+		}
+		var credentials int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM actor_password_credentials`).Scan(&credentials); err != nil {
+			return err
+		}
+		if credentials != 0 {
+			return fmt.Errorf("migration fabricated credential rows = %d", credentials)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify v3 identity and business history survived: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close migrated schema-v4 store: %v", err)
+	}
+	store, err = Open(ctx, path, key)
+	if err != nil {
+		t.Fatalf("reopen schema-v4 store: %v", err)
+	}
+	closeStoreOnCleanup(t, store)
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 4 {
+		t.Fatalf("schema version after repeated v4 open = %d, %v; want 4", version, err)
+	}
+}
+
+func TestSchemaV3ToV4MigrationFailureRollsBackAtomically(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "schema-v3-conflict.sqlite")
+	key := testKey(t)
+	fixture := createSchemaV3Fixture(t, path, key, true)
+	if err := fixture.Close(); err != nil {
+		t.Fatalf("close conflicting schema-v3 fixture: %v", err)
+	}
+	before := snapshotArtifacts(t, path)
+	store, err := Open(ctx, path, key)
+	if store != nil {
+		closeStoreOnCleanup(t, store)
+	}
+	if !errors.Is(err, ErrMigration) {
+		t.Fatalf("conflicting schema-v4 migration error = %v; want ErrMigration", err)
+	}
+	if after := snapshotArtifacts(t, path); !equalSnapshots(before, after) {
+		t.Fatal("failed schema-v3-to-v4 migration changed encrypted database artifacts")
+	}
+	fixture = openFixture(t, path, key, "rw")
+	defer fixture.Close()
+	var version, credentialTables, conflictingIndexes int
+	if err := fixture.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil || version != 3 {
+		t.Fatalf("schema version after failed migration = %d, %v; want 3", version, err)
+	}
+	if err := fixture.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'actor_password_credentials'`).Scan(&credentialTables); err != nil || credentialTables != 0 {
+		t.Fatalf("partial credential table after failed migration = %d, %v; want 0", credentialTables, err)
+	}
+	if err := fixture.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_schema WHERE type = 'index' AND name = 'actor_password_credentials_actor_method_unique'`).Scan(&conflictingIndexes); err != nil || conflictingIndexes != 1 {
+		t.Fatalf("preexisting migration conflict index after rollback = %d, %v; want 1", conflictingIndexes, err)
 	}
 }
 
@@ -824,6 +928,32 @@ func createSchemaV2Fixture(t *testing.T, path string, key []byte, conflictingAct
 	}
 	if _, err := fixture.ExecContext(ctx, `PRAGMA user_version = 2`); err != nil {
 		t.Fatalf("mark encrypted schema-v2 fixture: %v", err)
+	}
+	return fixture
+}
+
+func createSchemaV3Fixture(t *testing.T, path string, key []byte, conflictingCredentialIndex bool) *sql.DB {
+	t.Helper()
+	ctx := context.Background()
+	fixture := createSchemaV2Fixture(t, path, key, false)
+	for _, statement := range schemaV3Migration {
+		if _, err := fixture.ExecContext(ctx, statement); err != nil {
+			t.Fatalf("create encrypted schema-v3 fixture with %q: %v", statement, err)
+		}
+	}
+	if _, err := fixture.ExecContext(ctx, `INSERT INTO roles (role_id, name, is_enabled) VALUES (?, ?, 1)`, "0000000000000000000000000000000a", "synthetic-v3-role"); err != nil {
+		t.Fatalf("seed schema-v3 role: %v", err)
+	}
+	if _, err := fixture.ExecContext(ctx, `INSERT INTO actors (actor_id, role_id, is_enabled) VALUES (?, ?, 1)`, "00000000000000000000000000000005", "0000000000000000000000000000000a"); err != nil {
+		t.Fatalf("seed schema-v3 actor: %v", err)
+	}
+	if conflictingCredentialIndex {
+		if _, err := fixture.ExecContext(ctx, `CREATE INDEX actor_password_credentials_actor_method_unique ON actors(actor_id)`); err != nil {
+			t.Fatalf("create intentional schema-v4 migration conflict: %v", err)
+		}
+	}
+	if _, err := fixture.ExecContext(ctx, `PRAGMA user_version = 3`); err != nil {
+		t.Fatalf("mark encrypted schema-v3 fixture: %v", err)
 	}
 	return fixture
 }
