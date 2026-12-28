@@ -3,8 +3,13 @@ package authorization
 import (
 	"errors"
 	"reflect"
+	"runtime"
 	"testing"
 )
+
+func TestReportsActualProcessArchitecture(t *testing.T) {
+	t.Logf("TEST_PROCESS GOOS=%s GOARCH=%s", runtime.GOOS, runtime.GOARCH)
+}
 
 func TestEvaluateFailsClosedForMissingInvalidAndDisabledPrincipals(t *testing.T) {
 	policy := mustPolicy(t, PolicyInput{})
