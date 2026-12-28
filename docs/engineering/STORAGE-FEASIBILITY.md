@@ -1,6 +1,6 @@
 # Phase 0C.1 — SQLite and encrypted persistence feasibility
 
-Review date: 2026-12-27; Phase 0C.6 source update: 2026-12-28. This is source-backed feasibility research, not a security audit or production/platform qualification. The owner has accepted Adiantum as a conditional direction; synthetic-only encrypted storage and key-custody boundaries are present in the main module, but neither is connected to live operations or approved for real-data use. Phase 0C.6 hosted qualification is pending.
+Review date: 2026-12-27; Phase 0C.6 qualification update: 2026-12-28. This is source-backed feasibility research, not a security audit or production/platform qualification. The owner has accepted Adiantum as a conditional direction; synthetic-only encrypted storage and key-custody boundaries are present in the main module, but neither is connected to live operations or approved for real-data use. Phase 0C.6 hosted synthetic qualification passed; production adoption remains gated.
 
 ## Decision criteria
 
@@ -97,8 +97,8 @@ Source provides exclusive encrypted creation, no-create `mode=rw` opening, injec
 
 The initial driver defaults are left unchanged. Earlier experiment evidence for Linux/hosted-Windows functionality does not qualify this main-package integration, physical Windows 10, or physical power-loss durability. Binary distribution remains blocked pending exact linked dependency provenance/notices and legal review; real-data use and production readiness remain false. See [`STORAGE-INTEGRATION.md`](STORAGE-INTEGRATION.md), [`CHECKPOINT.md`](CHECKPOINT.md), and [`EVIDENCE.md`](EVIDENCE.md) for current status and exact next action.
 
-## Phase 0C.6 — main-module key-custody integration (hosted qualification pending)
+## Phase 0C.6 — main-module key-custody integration (synthetic hosted qualification passed)
 
 The main module now contains the source-only `internal/keyenvelope` and `internal/keycustody` boundaries, reusing the qualified `age` v1.4.0 envelope direction without importing the nested experiment. `Vault` supports synthetic initialization, locked owner unlock, passphrase rewrap, independent recovery, and explicit close; failures do not silently create replacement databases or regenerate keys. Linux and Windows replacement paths are implemented, but no process-interruption, physical power-loss, target-filesystem durability, or native Windows 10 guarantee is claimed.
 
-Bootstrap run `52248392330` generated the main-module lock and expanded package-scoped `go-licenses` inventory for `age`; it passed `go mod verify` and found the optional parser absent from the Linux package graph. The generated files are reviewed and versioned in the lock follow-up. The Linux amd64 / hosted Windows amd64 and 386 synthetic runtime matrix has not yet run. Preserve the mixed-source wasm `Unknown` finding. Real-data use, production readiness, and binary distribution remain blocked. See [`STORAGE-INTEGRATION.md`](STORAGE-INTEGRATION.md) for the exact API and pending qualification.
+Bootstrap run `52248392330` generated the main-module lock and expanded package-scoped `go-licenses` inventory for `age`; it passed `go mod verify` and found the optional parser absent from the Linux package graph. Run `52249161317` passed synthetic runtime tests on Linux amd64, hosted Windows amd64 and Windows 386 with `CGO_ENABLED=0`; test logs confirmed the process architectures. Preserve the mixed-source wasm `Unknown` finding. Real-data use, production readiness, physical-platform/power-loss qualification, and binary distribution remain blocked. See [`STORAGE-INTEGRATION.md`](STORAGE-INTEGRATION.md) for the exact API and qualification limits.
