@@ -1,12 +1,12 @@
 # Phase 1C.3 — credential and authentication roadmap
 
-Status: Phase 1C.3A is synthetically implemented and hosted-qualified on source candidate `8afeafe359d5342e978f8777b342620e82d23fb6` in storage run `52381078433` and application/build/smoke run `52381078561`. This narrow approval does not authorize the broader authentication/session design, real-data authentication, or production login. Requirements remain Phase 1 card `01-core.md`, master specification §11 SEC-02, and the 2-GiB-class target-hardware constraint.
+Status: Phase 1C.3A password verification and the explicitly bounded synthetic Phase 1C.3B admission/session lifecycle are hosted-qualified on source candidate `e44f04163175b9aa4c05c4639b7e9eb3c81ad765` in storage run `52389045147` and application/build/smoke run `52388998334`. This does not authorize production authentication, real-data use, public login, or trusted transport. Requirements remain Phase 1 card `01-core.md`, master specification §11 SEC-02, and the 2-GiB-class target-hardware constraint.
 
 ## Objective and trust boundaries
 
-The longer roadmap is a local-first authentication boundary for identifying a person as an existing persistent actor. The only implemented portion is the isolated password verifier contract in [`CREDENTIAL-CONTRACT.md`](CREDENTIAL-CONTRACT.md); it returns an actor reference, not a session or authorization. Keep credentials, invitations, and sessions separate from role grants and `OwnerAuthority`. An actor ID is only an internal reference, never a password, token, or login name. No role label, device name, IP/MAC address, preference, or client-supplied permission is proof of identity or authority.
+The longer roadmap is a local-first authentication boundary for identifying a person as an existing persistent actor. The synthetic password verifier and isolated in-memory session manager are documented in [`CREDENTIAL-CONTRACT.md`](CREDENTIAL-CONTRACT.md) and [`AUTH-ADMISSION-SESSION-PLAN.md`](AUTH-ADMISSION-SESSION-PLAN.md); they return authenticated identity only, not business permission or owner authority. Keep credentials, invitations, and sessions separate from role grants and `OwnerAuthority`. An actor ID is only an internal reference, never a password, token, or login name. No role label, device name, IP/MAC address, preference, or client-supplied permission is proof of identity or authority.
 
-Before any real-data caller exists, trusted local TLS, installation-bound owner enrollment, session security, and the outstanding storage integrity/anti-rollback limits need explicit qualification. No password, PIN, QR invitation, reusable credential verifier, session secret, or real user data may travel over plaintext HTTP. There is no cloud/account dependency for restaurant operation.
+Before any real-data caller exists, trusted local TLS and installation-bound owner enrollment need separate qualification; current session mechanics are synthetic, memory-only, and have no browser or business caller. No password, PIN, QR invitation, reusable credential verifier, session secret, or real user data may travel over plaintext HTTP. There is no cloud/account dependency for restaurant operation.
 
 ## Bounded proposal
 
@@ -22,8 +22,8 @@ Before any real-data caller exists, trusted local TLS, installation-bound owner 
 - Whether/when optional methods such as PIN, pattern, shared/restricted access, or passkeys may be permitted under administrator policy; preserve them as future product requirements, not default access modes. Password remains the first method.
 - How an installation-bound owner is initially enrolled and recovered without a default owner, implicit login, or reusable invitation.
 - Trusted local TLS establishment/rotation and the exact boundary before any authentication request is accepted.
-- Session persistence/revocation semantics, device association, simultaneous sessions, and operator-visible recovery/audit behavior.
-- Final Argon2id time/memory/parallelism parameters from whole-process peak resource evidence on representative 2-GiB-class hardware; failed-attempt admission that does not create an unbounded tracker or premature persistent account-lockout policy.
+- Production session persistence/revocation, device association, simultaneous-session policy, and operator-visible recovery/audit behavior. The C3B in-memory lifecycle is a synthetic-only contract, not the final browser/session policy.
+- Final Argon2id time/memory/parallelism parameters from whole-process peak resource evidence on representative 2-GiB-class hardware; restart-resistant production attempt admission. The bounded C3B process-local cooldown is not durable or distributed and must not be treated as a production rate-control policy.
 
 ## Acceptance evidence for a later authorized slice
 
@@ -34,4 +34,4 @@ Before any real-data caller exists, trusted local TLS, installation-bound owner 
 
 ## Exclusions and status
 
-Phase 1C.3A does not add PIN, pattern, passkey/WebAuthn, shared access, QR invitations, device enrollment, session issuance, owner bootstrap, role/user administration, public login, production credential recovery, or real-data access. It does not configure a production password policy or assert that hosted KDF results qualify 2-GiB hardware. The next proposal is [`AUTH-ADMISSION-SESSION-PLAN.md`](AUTH-ADMISSION-SESSION-PLAN.md); do not implement it automatically. Trusted TLS, physical Windows 10, physical power-loss durability, active-page authentication and cryptographic anti-rollback limits, full source provenance/notices, and public binary distribution remain separate gates.
+Phase 1C.3A/1C.3B do not add PIN, pattern, passkey/WebAuthn, shared access, QR invitations, device enrollment, owner bootstrap, role/user administration, public login, production credential recovery, or real-data access. The synthetic C3B session manager is not production session security. No production password/KDF policy is selected and hosted results do not qualify 2-GiB hardware. The next proposal is [`AUTH-HTTPS-OWNER-PLAN.md`](AUTH-HTTPS-OWNER-PLAN.md); do not implement it automatically. Trusted TLS, physical Windows 10, physical power-loss durability, active-page authentication and cryptographic anti-rollback limits, full source provenance/notices, and public binary distribution remain separate gates.
