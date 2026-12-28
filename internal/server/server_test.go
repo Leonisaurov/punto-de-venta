@@ -1,0 +1,97 @@
+package server
+
+import (
+	"context"
+	"io"
+	"net"
+	"net/http"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestServeGracefulShutdownWaitsForActiveRequest(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer listener.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	requestStarted := make(chan struct{})
+	releaseRequest := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() {
+		releaseOnce.Do(func() { close(releaseRequest) })
+	}
+	defer release()
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		close(requestStarted)
+		<-releaseRequest
+		_, _ = io.WriteString(w, "finished")
+	})
+	serveResult := make(chan error, 1)
+	go func() {
+		serveResult <- Serve(ctx, listener, handler)
+	}()
+
+	type responseResult struct {
+		status int
+		body   string
+		err    error
+	}
+	responseDone := make(chan responseResult, 1)
+	client := &http.Client{Timeout: 4 * time.Second}
+	go func() {
+		response, err := client.Get("http://" + listener.Addr().String())
+		if err != nil {
+			responseDone <- responseResult{err: err}
+			return
+		}
+		defer response.Body.Close()
+		body, err := io.ReadAll(response.Body)
+		responseDone <- responseResult{status: response.StatusCode, body: string(body), err: err}
+	}()
+
+	select {
+	case <-requestStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("request handler did not start")
+	}
+
+	// Keep an active request in flight while shutdown begins.
+	cancel()
+	select {
+	case err := <-serveResult:
+		t.Fatalf("server returned before active request finished: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	release()
+	select {
+	case result := <-responseDone:
+		if result.err != nil {
+			t.Fatalf("request: %v", result.err)
+		}
+		if result.status != http.StatusOK {
+			t.Fatalf("status = %d, want %d", result.status, http.StatusOK)
+		}
+		if result.body != "finished" {
+			t.Fatalf("body = %q, want finished", result.body)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("active request did not finish")
+	}
+
+	select {
+	case err := <-serveResult:
+		if err != nil {
+			t.Fatalf("serve: %v", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not stop after the request finished")
+	}
+}

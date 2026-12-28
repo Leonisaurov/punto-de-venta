@@ -1,0 +1,21 @@
+# Phase 0 — foundation and feasibility
+
+Goal: make a real, evidence-backed start, resolving high-risk constraints before committing to production dependencies. No business-feature avalanche. Complete one slice at a time. Always read spec sections 00 (interpretation) and 02 (invariants); keep §16–18 as the release roadmap, test and decision index. Do not read unrelated sections.
+
+## 0A — project and resource admission (first session)
+Read: §01, §13, §16–18; RESOURCE_POLICY.md. Verify intended project root, current git/remote/branch, locally available Go/Node/browser tools, CI and TCR. Record hardware/resource constraints, TCR revision or exact blocker, and safe local vs CI strategy. Do only tiny admitted checks. Establish the existing or new repository layout, minimal README/engineering records and an explicit next task; do not overwrite any existing instructions. If CI is already configured/authorized, plan its bounded first workflow. If still within budget and no blocker, start 0B; do not require a new user turn for every substep. Gate: no fabricated environment evidence and no heavy process started without admission.
+
+## 0B — smallest Go + web vertical slice
+Read: §13 TECH-01/02, §14 OPS-01, §11 relevant network constraints. Create minimal Go module/server, bounded graceful lifecycle, explicit demo/loopback mode, minimal Svelte/TS/Vite shell served as embedded static output. Verify only the necessary dependency versions, lockfiles and target toolchains; avoid production Node runtime. Build one tiny fixture, typed API health/version, startup and shutdown test, no real data or fake login. Cross-build via CI where available. Document frontend artifact/build boundaries; no arbitrary production HTTP fallback. Gate: actual smoke evidence or precisely pending CI, no heavy new dependency installation without approval.
+
+## 0C — storage/encryption/architecture proof (critical)
+Read: §12, §13 TECH-02/04, §14 OPS-05, §18. Compare maintained drivers and crypto/storage providers first by support/licensing, then small reproducer and CI matrix for Linux amd64, Windows amd64/386. Cover open/transaction/rollback, journal/WAL/temp persistence, backup/restore, key rejection, absence of fixture plaintext and recovery semantics. Prefer CGO=0 but never conflate preference with proof. Do not implement custom crypto. If no acceptable solution, record the tradeoff and obtain explicit decision. Do not build a real-data system on an incompatible plaintext placeholder. Synthetic isolated prototype may continue independently.
+
+## 0D — transport and trusted local network
+Read: §11 NET-01/02 + auth/device interfaces, §13 TECH-03, §15. Test minimal HTTPS/mDNS discovery and stable URL/private CA behavior, fixture QR/IP fallback; Windows and relevant client support requires actual qualification. Compare one SSE and one WebSocket minimal workload under identical synthetic conditions (heavy measurement CI). Record chosen transport, reconnect/cursor/outbox/filter contracts and limits; only one production stack. Use no real router modification.
+
+## 0E — graphics, printing and browser feasibility
+Read: §03 UX-01, §10, §13 browser support, §17. Qualify an isolated local UI backend per RESOURCE_POLICY with a tiny page and single browser; compare available Xvfb and Weston if safe, never both concurrently or force install. Check printing and PDF library/license/platform approach using virtual fixture/spool test where possible; actual printer, iPad/Safari and Windows hardware remain pending until tested. Assess shipping asset sizes and dependencies. No physical printer access without approval.
+
+## 0F — contracts and phase gate
+Read: §02, §04, §07–09 only for cross-domain invariants; §13, §16–18. Record domain boundaries/state transitions, transaction/command/event envelope, authorization, migrations/versioning, exact-money and idempotency contracts, resource budget methodology and actual prototype/CI results. Keep domain specs detailed only as each phase approaches. Explicitly list unresolved gates and authorizations. Exit when feasibility decisions are evidenced or clearly blocked, no pretending a plan is implementation. Move to Phase 1 only with a defensible critical path; do not claim real-data readiness if encryption/trusted TLS unresolved.

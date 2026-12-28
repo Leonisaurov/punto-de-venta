@@ -1,0 +1,41 @@
+name: Go foundation
+
+on:
+  push:
+    branches:
+      - develop
+    paths:
+      - go.mod
+      - '**/*.go'
+      - .github/workflows/go.yml
+  pull_request:
+    branches:
+      - develop
+    paths:
+      - go.mod
+      - '**/*.go'
+      - .github/workflows/go.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: punto-venta-go-foundation
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Test
+        run: go test ./...
+      - name: Cross-build Windows targets
+        run: |
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build ./...
+          GOOS=windows GOARCH=386 CGO_ENABLED=0 go build ./...
