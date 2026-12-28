@@ -1,6 +1,6 @@
 # Phase 1B.1 — catalog schema and value contracts
 
-Status: implementation in progress; hosted qualification pending. This is a synthetic-data schema foundation only. It adds no catalog mutation commands, authentication, business HTTP endpoints, UI, or real-data path.
+Status: qualified for synthetic-only schema/value primitives on candidate `10c856b0acd7b9678271057bfeb4a54b6b772884` (storage run `52266374442`; application/build/smoke run `52266374336`). This adds no catalog mutation commands, authentication, business HTTP endpoints, UI, or real-data path.
 
 ## Migration ownership
 
@@ -31,7 +31,7 @@ These are schema primitives, not mutation APIs. The future application service o
 
 ## Qualification and limitations
 
-Tests use actual encrypted SQLite files and deterministic synthetic records. They cover v1 preservation, atomic v2 migration/rollback, repeated open, unsupported versions, constraints, foreign-key enforcement, optimistic version predicates, exact money boundaries, and shared rollback of catalog/audit/outbox/idempotency rows. Existing key-custody, authenticated backup/restore, application, and frontend tests remain regression gates. Exact hosted candidate SHA and Actions run IDs are recorded in `EVIDENCE.md` after qualification.
+Tests use actual encrypted SQLite files and deterministic synthetic records. They cover v1 preservation, atomic v2 migration/rollback, repeated open, unsupported versions, constraints, foreign-key enforcement, optimistic version predicates, exact money boundaries, and shared rollback of catalog/audit/outbox/idempotency rows. Existing key-custody, authenticated backup/restore, application, and frontend tests passed as regression gates. Exact run outcomes and the test-only red baseline are recorded in `EVIDENCE.md`.
 
 This phase does not change the conditional Adiantum threat model: active pages still lack authenticated integrity and cryptographic anti-rollback. Production readiness, real-data authorization, binary distribution, physical Windows 10, physical power-loss durability, trusted TLS, authorization/actor implementation, and representative low-resource hardware remain unqualified or blocked.
 
