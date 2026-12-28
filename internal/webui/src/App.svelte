@@ -103,7 +103,6 @@
 				<p
 					class={`status-line ${estado}`}
 					role="status"
-					aria-live="polite"
 					aria-atomic="true"
 				>
 					<span class="status-dot" aria-hidden="true"></span>
