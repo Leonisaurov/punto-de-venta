@@ -432,7 +432,7 @@ func mutate[T any](service *Service, ctx context.Context, principal *authorizati
 		scope := actorScope(actorID)
 		var savedHash []byte
 		var savedResponse string
-		err := tx.QueryRowContext(ctx, `SELECT request_hash, response_json FROM idempotency_records WHERE scope = ? AND idempotency_key = ?`, scope, idempotencyKey).Scan(&savedHash, &savedResponse)
+		err = tx.QueryRowContext(ctx, `SELECT request_hash, response_json FROM idempotency_records WHERE scope = ? AND idempotency_key = ?`, scope, idempotencyKey).Scan(&savedHash, &savedResponse)
 		if err == nil {
 			if !bytes.Equal(savedHash, requestHash[:]) {
 				return ErrIdempotencyConflict
