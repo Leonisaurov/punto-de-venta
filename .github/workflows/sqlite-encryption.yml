@@ -14,6 +14,12 @@ on:
       - experiments/sqlite-encryption/**
       - .github/workflows/sqlite-encryption.yml
   workflow_dispatch:
+    inputs:
+      refresh_dependencies:
+        description: Regenerate the experimental Go lock and license inventory for review.
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -37,13 +43,17 @@ jobs:
       - id: detect
         name: Detect reviewed module lock
         shell: bash
+        env:
+          FORCE_REFRESH: ${{ inputs.refresh_dependencies }}
         run: |
-          if [[ -f experiments/sqlite-encryption/go.sum && -f experiments/sqlite-encryption/module-versions.txt && -f experiments/sqlite-encryption/THIRD_PARTY_LICENSES.csv ]]; then
+          if [[ "$FORCE_REFRESH" == "true" || ! -f experiments/sqlite-encryption/go.sum || ! -f experiments/sqlite-encryption/module-versions.txt || ! -f experiments/sqlite-encryption/THIRD_PARTY_LICENSES.csv ]]; then
+            echo 'locked=false' >> "$GITHUB_OUTPUT"
+          elif go -C experiments/sqlite-encryption mod tidy -diff > "$RUNNER_TEMP/go-mod-tidy.diff" 2>&1; then
             echo 'locked=true' >> "$GITHUB_OUTPUT"
           else
             echo 'locked=false' >> "$GITHUB_OUTPUT"
           fi
-      - name: Generate the initial module lock and dependency license inventory
+      - name: Generate module lock and dependency license inventory
         if: steps.detect.outputs.locked == 'false'
         working-directory: experiments/sqlite-encryption
         shell: bash
@@ -51,6 +61,12 @@ jobs:
           go mod tidy
           go mod verify
           go list -m all > module-versions.txt
+          go list -deps -test -f '{{.ImportPath}}' ./... > "$RUNNER_TEMP/linked-packages.txt"
+          if grep -Fxq 'github.com/ncruces/go-sqlite3-wasm/v6/parser' "$RUNNER_TEMP/linked-packages.txt"; then
+            echo 'Optional create-table parser unexpectedly appears in the linked Go package graph.' >&2
+            exit 1
+          fi
+          echo 'Optional create-table parser is absent from the exact go list -deps -test package graph.'
           go run github.com/google/go-licenses@v1.6.0 report ./... > THIRD_PARTY_LICENSES.csv
           test -s THIRD_PARTY_LICENSES.csv || { echo 'Dependency license inventory is empty.' >&2; exit 1; }
           awk -F, '$NF == "Unknown" && $1 != "github.com/Leonisaurov/punto-de-venta/experiments/sqlite-encryption" && $1 != "github.com/ncruces/go-sqlite3-wasm/v6" { print "Unreviewed unknown license: " $1 > "/dev/stderr"; unknown = 1 } END { exit unknown }' THIRD_PARTY_LICENSES.csv
@@ -70,10 +86,15 @@ jobs:
         working-directory: experiments/sqlite-encryption
         shell: bash
         run: |
-          go mod tidy -diff
           go mod verify
           go list -m all > "$RUNNER_TEMP/module-versions.txt"
           diff -u module-versions.txt "$RUNNER_TEMP/module-versions.txt"
+          go list -deps -test -f '{{.ImportPath}}' ./... > "$RUNNER_TEMP/linked-packages.txt"
+          if grep -Fxq 'github.com/ncruces/go-sqlite3-wasm/v6/parser' "$RUNNER_TEMP/linked-packages.txt"; then
+            echo 'Optional create-table parser unexpectedly appears in the linked Go package graph.' >&2
+            exit 1
+          fi
+          echo 'Optional create-table parser is absent from the exact go list -deps -test package graph.'
           go run github.com/google/go-licenses@v1.6.0 report ./... > "$RUNNER_TEMP/THIRD_PARTY_LICENSES.csv"
           test -s "$RUNNER_TEMP/THIRD_PARTY_LICENSES.csv" || { echo 'Dependency license inventory is empty.' >&2; exit 1; }
           awk -F, '$NF == "Unknown" && $1 != "github.com/Leonisaurov/punto-de-venta/experiments/sqlite-encryption" && $1 != "github.com/ncruces/go-sqlite3-wasm/v6" { print "Unreviewed unknown license: " $1 > "/dev/stderr"; unknown = 1 } END { exit unknown }' "$RUNNER_TEMP/THIRD_PARTY_LICENSES.csv"
@@ -104,6 +125,21 @@ jobs:
         working-directory: experiments/sqlite-encryption
       - name: Run encrypted SQLite qualification suite
         run: go test -mod=readonly -v ./...
+        working-directory: experiments/sqlite-encryption
+      - name: Build bounded performance test executable
+        run: go test -mod=readonly -c -o "$RUNNER_TEMP/sqlite-encryption-performance.test" ./backup
+        working-directory: experiments/sqlite-encryption
+      - name: Record experimental test executable size
+        run: stat -c 'PERF_EXECUTABLE bytes=%s file=%n' "$RUNNER_TEMP/sqlite-encryption-performance.test"
+      - name: Compare bounded plain and encrypted profiles
+        shell: bash
+        run: |
+          testBinary="$RUNNER_TEMP/sqlite-encryption-performance.test"
+          for profile in plain adiantum; do
+            echo "Running bounded synthetic profile: $profile"
+            PVD_RUN_PERFORMANCE=1 PVD_STORAGE_PROFILE="$profile" /usr/bin/time -v "$testBinary" -test.run '^TestBoundedStoragePerformance$' -test.v
+          done
+          PVD_RUN_PERFORMANCE=1 /usr/bin/time -v "$testBinary" -test.run '^TestBoundedKeyEnvelopePerformance$' -test.v
         working-directory: experiments/sqlite-encryption
 
   windows-amd64:
@@ -157,18 +193,27 @@ jobs:
         run: go mod verify
         working-directory: experiments/sqlite-encryption
       - name: Compile the Windows 386 test executable
-        run: go test -mod=readonly -c -o "$env:RUNNER_TEMP\sqlite-encryption-386.test.exe" ./...
+        run: |
+          go test -mod=readonly -c -o "$env:RUNNER_TEMP\sqlite-encryption-386.test.exe" .
+          go test -mod=readonly -c -o "$env:RUNNER_TEMP\sqlite-encryption-backup-386.test.exe" ./backup
+          go test -mod=readonly -c -o "$env:RUNNER_TEMP\sqlite-encryption-keyenvelope-386.test.exe" ./keyenvelope
         working-directory: experiments/sqlite-encryption
       - name: Run Windows 386 suite when hosted compatibility is available
         shell: pwsh
         run: |
-          $testBinary = Join-Path $env:RUNNER_TEMP 'sqlite-encryption-386.test.exe'
           $wow64Kernel = Join-Path $env:WINDIR 'SysWOW64\kernel32.dll'
           if (Test-Path $wow64Kernel) {
             Write-Output '32-bit Windows compatibility files are present; executing the 386 test binary.'
-            & $testBinary '-test.v'
-            if ($LASTEXITCODE -ne 0) {
-              exit $LASTEXITCODE
+            $testBinaries = @(
+              'sqlite-encryption-386.test.exe',
+              'sqlite-encryption-backup-386.test.exe',
+              'sqlite-encryption-keyenvelope-386.test.exe'
+            )
+            foreach ($testBinary in $testBinaries) {
+              & (Join-Path $env:RUNNER_TEMP $testBinary) '-test.v'
+              if ($LASTEXITCODE -ne 0) {
+                exit $LASTEXITCODE
+              }
             }
           } else {
             Write-Output '32-bit Windows compatibility is unavailable; compilation passed, runtime execution not qualified.'

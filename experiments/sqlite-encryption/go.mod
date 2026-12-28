@@ -2,7 +2,10 @@ module github.com/Leonisaurov/punto-de-venta/experiments/sqlite-encryption
 
 go 1.26.0
 
-require github.com/ncruces/go-sqlite3 v0.39.1
+require (
+	filippo.io/age v1.4.0
+	github.com/ncruces/go-sqlite3 v0.39.1
+)
 
 require (
 	github.com/ncruces/go-sqlite3-wasm/v6 v6.9.35500 // indirect
