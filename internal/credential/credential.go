@@ -35,16 +35,17 @@ const (
 )
 
 var (
-	ErrInvalidVerifier      = errors.New("password verifier is invalid")
-	ErrInvalidContext       = errors.New("password verifier context is required")
-	ErrInvalidProfile       = errors.New("Argon2id candidate profile is unsupported")
-	ErrPasswordPolicy       = errors.New("password does not meet the initial password policy")
-	ErrCredentialExists     = errors.New("an enabled password credential already exists for the actor")
-	ErrCredentialProvision  = errors.New("password credential could not be created")
-	ErrAuthenticationFailed = errors.New("authentication failed")
-	ErrVerificationBusy     = errors.New("password verification capacity is full")
-	processActiveKDFs       = make(chan struct{}, maxConcurrentKDFs)
-	processKDFAdmissions    = make(chan struct{}, maxConcurrentKDFs+maxQueuedVerifications)
+	ErrInvalidVerifier            = errors.New("password verifier is invalid")
+	ErrInvalidContext             = errors.New("password verifier context is required")
+	ErrInvalidProfile             = errors.New("Argon2id candidate profile is unsupported")
+	ErrPasswordPolicy             = errors.New("password does not meet the initial password policy")
+	ErrCredentialExists           = errors.New("an enabled password credential already exists for the actor")
+	ErrCredentialProvision        = errors.New("password credential could not be created")
+	ErrAuthenticationFailed       = errors.New("authentication failed")
+	ErrCredentialStateUnavailable = errors.New("credential state is unavailable")
+	ErrVerificationBusy           = errors.New("password verification capacity is full")
+	processActiveKDFs             = make(chan struct{}, maxConcurrentKDFs)
+	processKDFAdmissions          = make(chan struct{}, maxConcurrentKDFs+maxQueuedVerifications)
 )
 
 // CredentialID selects a persisted credential; it is not proof of identity.
@@ -52,6 +53,26 @@ type CredentialID string
 
 func (credentialID CredentialID) String() string {
 	return string(credentialID)
+}
+
+// VerifiedCredential is an opaque proof returned only after password
+// verification and fresh state validation. Its zero value is invalid.
+type VerifiedCredential struct {
+	actorID      identity.ActorID
+	credentialID CredentialID
+	generation   int64
+}
+
+func (verified VerifiedCredential) ActorID() identity.ActorID {
+	return verified.actorID
+}
+
+func (verified VerifiedCredential) CredentialID() CredentialID {
+	return verified.credentialID
+}
+
+func (verified VerifiedCredential) Generation() int64 {
+	return verified.generation
 }
 
 type argonProfile struct {
@@ -197,60 +218,175 @@ func (verifier *Verifier) CreatePasswordCredential(ctx context.Context, actorID 
 // Argon2id cannot be interrupted after it starts; cancellation is checked before
 // and after the KDF, and canceled results are never accepted.
 func (verifier *Verifier) VerifyPassword(ctx context.Context, credentialID CredentialID, password string) (identity.ActorID, error) {
-	if verifier == nil || verifier.store == nil || verifier.derive == nil {
-		return "", ErrInvalidVerifier
-	}
-	if ctx == nil {
-		return "", ErrInvalidContext
-	}
-	if err := ctx.Err(); err != nil {
+	verified, err := verifier.VerifyPasswordProof(ctx, credentialID, password)
+	if err != nil {
 		return "", err
 	}
+	return verified.actorID, nil
+}
+
+// VerifyPasswordProof returns the exact actor, credential, and generation that
+// were verified. The proof carries no permissions or owner authority.
+func (verifier *Verifier) VerifyPasswordProof(ctx context.Context, credentialID CredentialID, password string) (VerifiedCredential, error) {
+	if verifier == nil || verifier.store == nil || verifier.derive == nil {
+		return VerifiedCredential{}, ErrInvalidVerifier
+	}
+	if ctx == nil {
+		return VerifiedCredential{}, ErrInvalidContext
+	}
+	if err := ctx.Err(); err != nil {
+		return VerifiedCredential{}, err
+	}
 	if !validCredentialID(credentialID) {
-		return "", ErrAuthenticationFailed
+		return VerifiedCredential{}, ErrAuthenticationFailed
 	}
 	normalizedPassword, err := normalizePassword(password)
 	if err != nil {
-		return "", ErrAuthenticationFailed
+		return VerifiedCredential{}, ErrAuthenticationFailed
 	}
 	defer clear(normalizedPassword)
 	release, err := verifier.acquire(ctx)
 	if err != nil {
-		return "", err
+		return VerifiedCredential{}, err
 	}
 	defer release()
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return VerifiedCredential{}, err
 	}
 	initial, err := verifier.readCredential(ctx, credentialID)
 	if err != nil {
 		if contextError(ctx, err) != nil {
-			return "", contextError(ctx, err)
+			return VerifiedCredential{}, contextError(ctx, err)
 		}
-		return "", ErrAuthenticationFailed
+		return VerifiedCredential{}, ErrAuthenticationFailed
 	}
 	encodedVerifier := verifier.derive(normalizedPassword, initial.salt, uint32(initial.timeCost), uint32(initial.memoryKiB), uint8(initial.parallelism), verifierSize)
 	defer clear(encodedVerifier)
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return VerifiedCredential{}, err
 	}
 	if len(encodedVerifier) != verifierSize || subtle.ConstantTimeCompare(encodedVerifier, initial.verifier) != 1 {
-		return "", ErrAuthenticationFailed
+		return VerifiedCredential{}, ErrAuthenticationFailed
 	}
 	current, err := verifier.readCredential(ctx, credentialID)
 	if err != nil {
 		if contextError(ctx, err) != nil {
-			return "", contextError(ctx, err)
+			return VerifiedCredential{}, contextError(ctx, err)
 		}
-		return "", ErrAuthenticationFailed
+		return VerifiedCredential{}, ErrAuthenticationFailed
 	}
 	if !sameCredentialSnapshot(initial, current) {
-		return "", ErrAuthenticationFailed
+		return VerifiedCredential{}, ErrAuthenticationFailed
 	}
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return VerifiedCredential{}, err
 	}
-	return initial.actorID, nil
+	return VerifiedCredential{actorID: initial.actorID, credentialID: initial.credentialID, generation: initial.generation}, nil
+}
+
+// ValidateVerifiedCredential rechecks the exact verified binding in a fresh
+// store transaction before an internal caller establishes a session.
+func (verifier *Verifier) ValidateVerifiedCredential(ctx context.Context, verified VerifiedCredential) error {
+	if verifier == nil || verifier.store == nil {
+		return ErrInvalidVerifier
+	}
+	if ctx == nil {
+		return ErrInvalidContext
+	}
+	if !validVerifiedCredential(verified) {
+		return ErrAuthenticationFailed
+	}
+	err := verifier.store.Transaction(ctx, func(tx *sql.Tx) error {
+		return verifier.ValidateVerifiedCredentialTx(ctx, tx, verified)
+	})
+	if contextErr := contextError(ctx, err); contextErr != nil {
+		return contextErr
+	}
+	if err != nil {
+		if errors.Is(err, ErrAuthenticationFailed) {
+			return ErrAuthenticationFailed
+		}
+		return ErrCredentialStateUnavailable
+	}
+	return nil
+}
+
+// ValidateVerifiedCredentialTx checks a proof using the caller-owned
+// transaction, allowing session and future authorization checks to share one
+// persistent-state snapshot.
+func (verifier *Verifier) ValidateVerifiedCredentialTx(ctx context.Context, tx *sql.Tx, verified VerifiedCredential) error {
+	if !validVerifiedCredential(verified) {
+		return ErrAuthenticationFailed
+	}
+	return verifier.ValidateSessionBindingTx(ctx, tx, verified.actorID, verified.credentialID, verified.generation)
+}
+
+// ValidateSessionBindingTx fails closed unless the actor and exact credential
+// generation are currently enabled in the caller's transaction.
+func (verifier *Verifier) ValidateSessionBindingTx(ctx context.Context, tx *sql.Tx, actorID identity.ActorID, credentialID CredentialID, generation int64) error {
+	if verifier == nil || verifier.store == nil {
+		return ErrInvalidVerifier
+	}
+	if ctx == nil {
+		return ErrInvalidContext
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if tx == nil || generation < 1 || !validCredentialID(credentialID) {
+		return ErrAuthenticationFailed
+	}
+	if _, err := identity.ParseActorID(actorID.String()); err != nil {
+		return ErrAuthenticationFailed
+	}
+	record, err := readCredentialTx(ctx, tx, credentialID)
+	if err != nil {
+		if contextErr := contextError(ctx, err); contextErr != nil {
+			return contextErr
+		}
+		if errors.Is(err, ErrAuthenticationFailed) || errors.Is(err, sql.ErrNoRows) {
+			return ErrAuthenticationFailed
+		}
+		return ErrCredentialStateUnavailable
+	}
+	if record.actorID != actorID || record.generation != generation {
+		return ErrAuthenticationFailed
+	}
+	return nil
+}
+
+// CredentialExists identifies known selectors for bounded failure tracking;
+// it does not authenticate or reveal credential state to callers.
+func (verifier *Verifier) CredentialExists(ctx context.Context, credentialID CredentialID) (bool, error) {
+	if verifier == nil || verifier.store == nil {
+		return false, ErrInvalidVerifier
+	}
+	if ctx == nil {
+		return false, ErrInvalidContext
+	}
+	if !validCredentialID(credentialID) {
+		return false, nil
+	}
+	var exists bool
+	err := verifier.store.Transaction(ctx, func(tx *sql.Tx) error {
+		var marker int
+		err := tx.QueryRowContext(ctx, `SELECT 1 FROM actor_password_credentials AS c JOIN actors AS a ON a.actor_id = c.actor_id WHERE c.credential_id = ? AND c.state = 'enabled' AND a.is_enabled = 1`, credentialID.String()).Scan(&marker)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		exists = true
+		return nil
+	})
+	if contextErr := contextError(ctx, err); contextErr != nil {
+		return false, contextErr
+	}
+	if err != nil {
+		return false, ErrCredentialStateUnavailable
+	}
+	return exists, nil
 }
 
 func (verifier *Verifier) validateEnrollmentActor(ctx context.Context, actorID identity.ActorID) error {
@@ -290,28 +426,39 @@ func ensureEnabledActor(ctx context.Context, tx *sql.Tx, actorID identity.ActorI
 func (verifier *Verifier) readCredential(ctx context.Context, credentialID CredentialID) (credentialRecord, error) {
 	var record credentialRecord
 	err := verifier.store.Transaction(ctx, func(tx *sql.Tx) error {
-		return tx.QueryRowContext(ctx, `SELECT c.credential_id, c.actor_id, a.is_enabled, c.method, c.method_version, c.verifier_format_version, c.algorithm, c.algorithm_version, c.profile_id, c.salt, c.verifier, c.time_cost, c.memory_kib, c.parallelism, c.state, c.generation, c.created_at, c.disabled_at, c.revoked_at FROM actor_password_credentials AS c JOIN actors AS a ON a.actor_id = c.actor_id WHERE c.credential_id = ?`, credentialID.String()).Scan(
-			&record.credentialID,
-			&record.actorID,
-			&record.actorEnabled,
-			&record.method,
-			&record.methodVersion,
-			&record.formatVersion,
-			&record.algorithm,
-			&record.algorithmVersion,
-			&record.profileID,
-			&record.salt,
-			&record.verifier,
-			&record.timeCost,
-			&record.memoryKiB,
-			&record.parallelism,
-			&record.state,
-			&record.generation,
-			&record.createdAt,
-			&record.disabledAt,
-			&record.revokedAt,
-		)
+		var err error
+		record, err = readCredentialTx(ctx, tx, credentialID)
+		return err
 	})
+	if err != nil {
+		return credentialRecord{}, err
+	}
+	return record, nil
+}
+
+func readCredentialTx(ctx context.Context, tx *sql.Tx, credentialID CredentialID) (credentialRecord, error) {
+	var record credentialRecord
+	err := tx.QueryRowContext(ctx, `SELECT c.credential_id, c.actor_id, a.is_enabled, c.method, c.method_version, c.verifier_format_version, c.algorithm, c.algorithm_version, c.profile_id, c.salt, c.verifier, c.time_cost, c.memory_kib, c.parallelism, c.state, c.generation, c.created_at, c.disabled_at, c.revoked_at FROM actor_password_credentials AS c JOIN actors AS a ON a.actor_id = c.actor_id WHERE c.credential_id = ?`, credentialID.String()).Scan(
+		&record.credentialID,
+		&record.actorID,
+		&record.actorEnabled,
+		&record.method,
+		&record.methodVersion,
+		&record.formatVersion,
+		&record.algorithm,
+		&record.algorithmVersion,
+		&record.profileID,
+		&record.salt,
+		&record.verifier,
+		&record.timeCost,
+		&record.memoryKiB,
+		&record.parallelism,
+		&record.state,
+		&record.generation,
+		&record.createdAt,
+		&record.disabledAt,
+		&record.revokedAt,
+	)
 	if err != nil {
 		return credentialRecord{}, err
 	}
@@ -319,6 +466,14 @@ func (verifier *Verifier) readCredential(ctx context.Context, credentialID Crede
 		return credentialRecord{}, err
 	}
 	return record, nil
+}
+
+func validVerifiedCredential(verified VerifiedCredential) bool {
+	if verified.generation < 1 || !validCredentialID(verified.credentialID) {
+		return false
+	}
+	_, err := identity.ParseActorID(verified.actorID.String())
+	return err == nil
 }
 
 func validateCredentialRecord(record credentialRecord, requestedID CredentialID) error {
