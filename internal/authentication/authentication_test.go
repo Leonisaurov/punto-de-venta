@@ -160,7 +160,7 @@ func TestLoginIssuesOpaqueSessionAndValidatesCurrentIdentity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("validate newly issued session: %v", err)
 	}
-	if identity.ActorID != authTestActorID || identity.CredentialID != fixture.credentialID || identity.CredentialGeneration != 1 || identity.InstallationScope != "synthetic-installation" || identity.ShiftScope != "shift-00000001" {
+	if identity.ActorID != authTestActorID || identity.CredentialID != fixture.credentialID || identity.CredentialGeneration != 1 || identity.InstallationScope != fixture.service.config.InstallationScope || identity.ShiftScope != "shift-00000001" {
 		t.Fatalf("authenticated identity = %+v; unexpected actor or session binding", identity)
 	}
 	if _, err := fixture.validate("malformed"); !errors.Is(err, ErrSessionInvalid) {
