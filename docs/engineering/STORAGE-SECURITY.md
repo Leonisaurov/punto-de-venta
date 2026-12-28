@@ -106,6 +106,14 @@ Run [52239280200](https://github.com/Leonisaurov/punto-de-venta/actions/runs/522
 
 The small sample count, large cache-sensitive backup outlier, and hosted runner make these comparative evidence only. They do not qualify low-end restaurant hardware, physical Windows 10, power-loss durability, or user-perceived startup. Do not weaken durability for performance; any future target-device measurement requires fresh local resource admission and separate authorization. No broad benchmark campaign was run.
 
+## Phase 1C.3C-A — local TLS key placement
+
+The synthetic Phase 1C.3C-A foundation stores the installation CA and server leaf private keys as PKCS#8 DER only inside the existing encrypted SQLite database. The central v5 migration adds an empty table; neither migration nor normal startup creates a CA. Encrypted database backups therefore include TLS key material under the existing backup encryption/authentication workflow; copied backup artifacts do not contain the tested raw private-key bytes. No PEM private key or other plaintext TLS-key file is created.
+
+The portable restore flow creates a new installation ID and keys while copying logical database rows. A restored TLS row remains bound to its source installation ID and the root certificate subject, so it cannot be selected or served by the new installation. Explicit new-authority initialization inserts a distinct row and leaves the old authority encrypted but inactive. Client devices must manually trust the new root; the source CA key can remain in successive encrypted backups until a separately reviewed retention/recovery policy exists.
+
+TLS key custody inherits the current Adiantum confidentiality-only model. Active-page tampering/replay, a compromised unlocked host, malicious administrator access, and memory inspection are not prevented. CA signing material is parsed only for identity operations and cleared best-effort before the HTTPS listener starts. The listener retains its current server leaf key in memory until shutdown; callers must stop it before Vault lock or certificate rotation, and this ordering is not enforced by an application integration. Neither this slice nor a successful hosted handshake qualifies production TLS, physical platform trust, or guaranteed memory erasure.
+
 ## Adoption-readiness matrix
 
 | Requirement | Evidence now | Limitation / block | Proposed resolution and owner input |
