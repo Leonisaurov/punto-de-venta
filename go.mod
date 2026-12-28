@@ -4,6 +4,8 @@ go 1.27.0
 
 require github.com/ncruces/go-sqlite3 v0.39.1
 
+require filippo.io/age v1.4.0
+
 require (
 	github.com/ncruces/go-sqlite3-wasm/v6 v6.9.35500 // indirect
 	github.com/ncruces/julianday v1.0.0 // indirect

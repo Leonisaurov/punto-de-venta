@@ -44,6 +44,12 @@ Recovery consequences:
 
 Windows DPAPI may be offered as an optional convenience wrapper for the local owner account. Microsoft's `CryptProtectData` documentation says data is ordinarily tied to the same user and computer; machine scope permits any user on that computer to decrypt. It also supplies a MAC, but that does not make the database pages authenticated or protect a compromised host. DPAPI must never replace the portable passphrase/recovery envelopes; machine migration and profile-loss recovery must work without it. Any DPAPI implementation still needs Windows amd64/386 qualification.
 
+### Phase 0C.6 main-module key-custody source integration
+
+`internal/keyenvelope` and `internal/keycustody` now implement the owner-approved portable envelope direction in the main module for synthetic data only. The new boundary reuses `age` v1.4.0 with the previously qualified bounded scrypt settings, random installation/database/backup-authentication keys, and an independent offline recovery credential; it is not imported by the HTTP server and does not provide production credential UX. It supports explicit locked/unlocked state, existing-database open, owner passphrase change without database re-encryption, and recovery that re-establishes owner access only after the existing database opens successfully.
+
+The implementation stages envelope contents in same-directory temporary files and uses Linux `rename` or Windows `ReplaceFileW`; it does not remove the destination first. The replacement and directory-entry durability behavior across process interruption, physical power loss, and all target filesystems is not qualified. The independent recovery envelope remains the alternate access path, but no secure memory-erasure guarantee is made. The source tests and hosted Linux/Windows amd64/386 matrix are pending; until they pass, this is implementation evidence only, not key-management qualification or production readiness.
+
 ## Backup authenticity and recovery
 
 The Phase 0C.4 module preserves SQLite's online `Backup` API and exercises a new synthetic authenticated-backup wrapper. It is not production backup code:

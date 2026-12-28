@@ -1,6 +1,6 @@
 # Phase 0C.1 — SQLite and encrypted persistence feasibility
 
-Review date: 2026-12-27; Phase 0C.5 update: 2026-12-28. This is source-backed feasibility research, not a security audit or production/platform qualification. The owner has accepted Adiantum as a conditional direction; a synthetic-only storage boundary is now present in the main module, but it is not connected to live operations and is not approved for real-data use.
+Review date: 2026-12-27; Phase 0C.6 source update: 2026-12-28. This is source-backed feasibility research, not a security audit or production/platform qualification. The owner has accepted Adiantum as a conditional direction; synthetic-only encrypted storage and key-custody boundaries are present in the main module, but neither is connected to live operations or approved for real-data use. Phase 0C.6 hosted qualification is pending.
 
 ## Decision criteria
 
@@ -96,3 +96,9 @@ The owner subsequently authorized a source-only, synthetic-data integration of t
 Source provides exclusive encrypted creation, no-create `mode=rw` opening, injected test-key validation, lifecycle/transaction boundaries and a single atomic schema-version-1 metadata migration. Synthetic tests for fail-closed wrong-key/plaintext/invalid-file behavior, transactions, data preservation, unsupported versions, migration rollback/idempotence and encrypted-artifact sentinel absence passed on Linux amd64, hosted Windows amd64 and hosted Windows 386 in run `52245255400`, with `CGO_ENABLED=0`. This is hosted synthetic qualification only; it is not production adoption or permission to process real data.
 
 The initial driver defaults are left unchanged. Earlier experiment evidence for Linux/hosted-Windows functionality does not qualify this main-package integration, physical Windows 10, or physical power-loss durability. Binary distribution remains blocked pending exact linked dependency provenance/notices and legal review; real-data use and production readiness remain false. See [`STORAGE-INTEGRATION.md`](STORAGE-INTEGRATION.md), [`CHECKPOINT.md`](CHECKPOINT.md), and [`EVIDENCE.md`](EVIDENCE.md) for current status and exact next action.
+
+## Phase 0C.6 — main-module key-custody integration (hosted qualification pending)
+
+The main module now contains the source-only `internal/keyenvelope` and `internal/keycustody` boundaries, reusing the qualified `age` v1.4.0 envelope direction without importing the nested experiment. `Vault` supports synthetic initialization, locked owner unlock, passphrase rewrap, independent recovery, and explicit close; failures do not silently create replacement databases or regenerate keys. Linux and Windows replacement paths are implemented, but no process-interruption, physical power-loss, target-filesystem durability, or native Windows 10 guarantee is claimed.
+
+The hosted dependency closure and `go-licenses` inventory have not yet been regenerated for the main-module `age` dependency, and the Linux amd64 / hosted Windows amd64 and 386 synthetic runtime matrix has not yet run. Preserve the parser exclusion and the mixed-source wasm `Unknown` finding. Real-data use, production readiness, and binary distribution remain blocked. See [`STORAGE-INTEGRATION.md`](STORAGE-INTEGRATION.md) for the exact API and pending qualification.

@@ -30,4 +30,24 @@ The lock/license bootstrap passed in Actions run `52243254302` on source candida
 
 ## Next gate
 
-The next smallest proposal is a separate synthetic-only integration of the already-qualified portable key-envelope and owner recovery lifecycle. Keep it outside live operations and real-data paths until the remaining production, platform, security and distribution gates are closed and separately authorized.
+The next step is Phase 0C.6's bounded hosted qualification of the portable key-custody integration below. If it passes, the next smallest slice is synthetic-only integration of the already-qualified authenticated backup/restore code; do not connect either boundary to live operations or real-data paths.
+
+## Phase 0C.6 — portable key custody source integration
+
+Status: implementation and tests are present locally; hosted dependency bootstrap and Linux/Windows qualification are pending. This does not authorize real data, production readiness, HTTP key operations, business persistence, or binary distribution.
+
+`internal/keyenvelope` reuses the already-qualified Phase 0C.4 `age` v1.4.0 design and version-1 fixed-size key bundle; production code does not import the nested experimental module. The main module adds only the direct `filippo.io/age` dependency. The bundle contains random installation identity, database key, and the independent backup-authentication key, but no employee password, PIN, session, or TLS secret. The envelope retains the fixed scrypt work factor 16 (approximately 64 MiB), maximum accepted factor 16, 64 KiB input bound, and version rejection. No custom cryptographic primitive or encryption container was introduced.
+
+`internal/keycustody.Vault` provides explicit locked/unlocked states and these synthetic-only lifecycle operations:
+
+- `Initialize` exclusively creates a new installation directory, encrypted database through `storage.Create`, owner envelope, and independent recovery envelope; it returns the recovery credential once. Existing directories are never adopted or regenerated.
+- `Open` returns a locked manager without creating files. `UnlockOwner` authenticates the existing owner envelope and opens the existing database through `storage.Open`; a missing, wrong-key, or mismatched database leaves the manager locked and does not recreate storage.
+- `ChangePassphrase` verifies the current envelope and wraps the same key bundle under the new passphrase, without rewriting the database or independent recovery envelope.
+- `Recover` uses the independent recovery credential to open the existing database before establishing a replacement owner envelope. It can explicitly recreate a missing or malformed owner envelope, but never creates/replaces the database or repairs recovery material.
+- `Lock`/`Close` close the owned store and clear the package's key arrays; Go/runtime/OS memory erasure is not guaranteed. `WithStore` serializes access and callers must not retain its handle.
+
+The installation directory is created with mode `0700` where supported and envelope files with `0600`; envelope creation uses exclusive file creation, complete writes, file sync, and close. A process-interrupted initialization may leave partial files: another `Initialize` refuses the existing directory rather than rotating keys, and no completeness or recovery is inferred from filenames alone. Owner-envelope changes write and sync a same-directory temporary file, then use Linux `rename` or Windows `ReplaceFileW`; on operation failure the existing recovery path remains available. Parent-directory metadata durability and physical power-loss behavior are not qualified, and this code makes no atomicity or power-loss durability claim. Unsupported platforms fail envelope replacement rather than removing the previous file first.
+
+Synthetic tests cover initialization, actual encrypted database creation/reopen, passphrase change with byte-identical database and recovery envelope, fresh-directory portable recovery of the same record, explicit lifecycle, incorrect credentials, missing/corrupt/unsupported envelopes, missing or mismatched databases, repeated/partial initialization, failed update preservation, and absence of raw keys/recovery secrets/plaintext sentinels in covered files. The hosted run must additionally execute the existing storage and application suites, verify the expanded package/license closure (with parser absent and wasm provenance still `Unknown`), confirm process architecture, and run with `CGO_ENABLED=0` on Linux amd64, hosted Windows amd64 and hosted Windows 386. These checks have not yet run for this source candidate.
+
+Remaining gates are production credential/recovery UX and recovery-kit verification, complete source notices/provenance and binary distribution, physical Windows 10, physical power-loss durability, low-resource hardware, TLS, authorization/audit integration, authenticated active-page integrity, anti-rollback, and real-data readiness. Adiantum remains limited to the owner-approved confidentiality-focused at-rest threat model.
