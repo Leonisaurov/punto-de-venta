@@ -42,6 +42,8 @@ type Store struct {
 	closed bool
 }
 
+var migrationLock = make(chan struct{}, 1)
+
 // Create exclusively creates and initializes a new encrypted database. It
 // never replaces an existing path and accepts only a caller-injected key.
 func Create(ctx context.Context, path string, key []byte) (*Store, error) {
@@ -145,7 +147,7 @@ func (store *Store) Transaction(ctx context.Context, fn func(*sql.Tx) error) err
 		return transactionError(ctx, err)
 	}
 	defer connection.Close()
-	if err := enableForeignKeys(ctx, connection); err != nil {
+	if err := configureSQLiteConnection(ctx, connection); err != nil {
 		return transactionError(ctx, err)
 	}
 	tx, err := connection.BeginTx(ctx, nil)
@@ -244,9 +246,9 @@ func openDatabase(ctx context.Context, path string, key []byte) (*Store, error) 
 		_ = db.Close()
 		return nil, ErrInvalidDatabase
 	}
-	foreignKeyErr := enableForeignKeys(ctx, connection)
+	connectionConfigurationErr := configureSQLiteConnection(ctx, connection)
 	connectionErr := connection.Close()
-	if foreignKeyErr != nil || connectionErr != nil {
+	if connectionConfigurationErr != nil || connectionErr != nil {
 		_ = db.Close()
 		return nil, ErrInvalidDatabase
 	}
@@ -263,6 +265,12 @@ func openDatabase(ctx context.Context, path string, key []byte) (*Store, error) 
 }
 
 func migrate(ctx context.Context, db *sql.DB) error {
+	select {
+	case migrationLock <- struct{}{}:
+		defer func() { <-migrationLock }()
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	var version int
 	if err := db.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil {
 		return ErrInvalidDatabase
@@ -444,6 +452,24 @@ func applyMigration(ctx context.Context, db *sql.DB, statements []string, nextVe
 		return ErrMigration
 	}
 	defer tx.Rollback()
+	if nextVersion > 1 {
+		if _, err := tx.ExecContext(ctx, `UPDATE storage_metadata SET id = 1 WHERE id = 1`); err != nil {
+			return ErrMigration
+		}
+	}
+	var currentVersion int
+	if err := tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&currentVersion); err != nil {
+		return ErrMigration
+	}
+	if currentVersion == nextVersion {
+		if err := tx.Commit(); err != nil {
+			return ErrMigration
+		}
+		return nil
+	}
+	if currentVersion != nextVersion-1 {
+		return ErrMigration
+	}
 	for _, statement := range statements {
 		if _, err := tx.ExecContext(ctx, statement); err != nil {
 			return ErrMigration
@@ -458,13 +484,19 @@ func applyMigration(ctx context.Context, db *sql.DB, statements []string, nextVe
 	return nil
 }
 
-func enableForeignKeys(ctx context.Context, connection *sql.Conn) error {
+func configureSQLiteConnection(ctx context.Context, connection *sql.Conn) error {
 	if _, err := connection.ExecContext(ctx, `PRAGMA foreign_keys = ON`); err != nil {
 		return err
 	}
 	var enabled int
 	if err := connection.QueryRowContext(ctx, `PRAGMA foreign_keys`).Scan(&enabled); err != nil || enabled != 1 {
 		return errors.New("SQLite foreign-key enforcement is unavailable")
+	}
+	if _, err := connection.ExecContext(ctx, `PRAGMA recursive_triggers = ON`); err != nil {
+		return err
+	}
+	if err := connection.QueryRowContext(ctx, `PRAGMA recursive_triggers`).Scan(&enabled); err != nil || enabled != 1 {
+		return errors.New("SQLite recursive-trigger enforcement is unavailable")
 	}
 	return nil
 }

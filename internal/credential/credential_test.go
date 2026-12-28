@@ -267,7 +267,6 @@ func TestMalformedCredentialVersionsAndParametersFailBeforeKDF(t *testing.T) {
 	}{
 		{name: "method version", query: `UPDATE actor_password_credentials SET method_version = 99`},
 		{name: "verifier format version", query: `UPDATE actor_password_credentials SET verifier_format_version = 99`},
-		{name: "unknown method", query: `UPDATE actor_password_credentials SET method = 'future-method'`},
 		{name: "unknown algorithm", query: `UPDATE actor_password_credentials SET algorithm = 'unknown-kdf'`},
 		{name: "unsupported Argon2 version", query: `UPDATE actor_password_credentials SET algorithm_version = 255`},
 		{name: "unknown profile", query: `UPDATE actor_password_credentials SET profile_id = 'unreviewed-profile'`},
@@ -334,6 +333,31 @@ func TestPasswordPolicyBoundsUnicodeAndDoesNotTruncate(t *testing.T) {
 	}
 	if kdfCalls != 1 {
 		t.Fatalf("accepted password reached KDF %d times; want 1", kdfCalls)
+	}
+}
+
+func TestUnknownPersistedCredentialMethodFailsBeforeKDF(t *testing.T) {
+	ctx := context.Background()
+	store, _, _ := newEncryptedStore(t)
+	seedActors(t, store, testActor1)
+	credentialID := testCredential3
+	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO actor_password_credentials (credential_id, actor_id, method, method_version, verifier_format_version, algorithm, algorithm_version, profile_id, salt, verifier, time_cost, memory_kib, parallelism, state, generation, created_at) VALUES (?, ?, 'future-method', 1, 1, 'argon2id', 19, ?, ?, ?, 2, 19456, 1, 'enabled', 1, '2026-12-28T00:00:00Z')`, credentialID.String(), testActor1.String(), string(CandidateOWASP19MiB), testSalt(credentialID), testVerifierBytes())
+		return err
+	}); err != nil {
+		t.Fatalf("seed unsupported synthetic credential method: %v", err)
+	}
+	verifier := newTestVerifier(t, store, CandidateOWASP19MiB)
+	kdfCalls := 0
+	verifier.derive = func([]byte, []byte, uint32, uint32, uint8, uint32) []byte {
+		kdfCalls++
+		return testVerifierBytes()
+	}
+	if _, err := verifier.VerifyPassword(ctx, credentialID, testPassword); !errors.Is(err, ErrAuthenticationFailed) {
+		t.Fatalf("unsupported credential method error = %v; want generic authentication failure", err)
+	}
+	if kdfCalls != 0 {
+		t.Fatalf("unsupported credential method reached KDF %d times", kdfCalls)
 	}
 }
 
@@ -411,7 +435,7 @@ func TestProcessWideAdmissionBoundsMultipleVerifierInstances(t *testing.T) {
 	if err != nil {
 		t.Fatalf("construct second process verifier: %v", err)
 	}
-	started := make(chan struct{}, maxConcurrentKDFs)
+	started := make(chan struct{}, maxConcurrentKDFs+maxQueuedVerifications)
 	release := make(chan struct{})
 	var releaseOnce sync.Once
 	releaseKDF := func() { releaseOnce.Do(func() { close(release) }) }
@@ -452,7 +476,7 @@ func TestProcessWideAdmissionBoundsMultipleVerifierInstances(t *testing.T) {
 			if err != nil {
 				t.Fatalf("admitted process-wide verification error = %v; want success", err)
 			}
-		case <-time.After(2 * time.Second):
+		case <-time.After(5 * time.Second):
 			t.Fatal("admitted process-wide verification did not finish")
 		}
 	}

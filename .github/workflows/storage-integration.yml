@@ -103,6 +103,11 @@ jobs:
             docs/engineering/storage-third-party-licenses.csv
           if-no-files-found: error
           retention-days: 1
+      - name: Require reviewed dependency and license locks before qualification
+        if: steps.detect.outputs.locked == 'false'
+        run: |
+          echo 'The generated lock artifact requires review and commit; no qualification ran.' >&2
+          exit 1
       - name: Verify the reviewed module lock and package license inventory
         if: steps.detect.outputs.locked == 'true'
         shell: bash

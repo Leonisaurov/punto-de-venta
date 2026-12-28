@@ -619,6 +619,13 @@ func TestCatalogSchemaConstraintsAndTransactionalPrimitives(t *testing.T) {
 		if foreignKeys != 1 {
 			return fmt.Errorf("foreign-key enforcement = %d, want 1", foreignKeys)
 		}
+		var recursiveTriggers int
+		if err := tx.QueryRowContext(ctx, `PRAGMA recursive_triggers`).Scan(&recursiveTriggers); err != nil {
+			return err
+		}
+		if recursiveTriggers != 1 {
+			return fmt.Errorf("recursive-trigger enforcement = %d, want 1", recursiveTriggers)
+		}
 
 		categoryInsert := `INSERT INTO categories (id, name, is_active, version) VALUES (?, ?, ?, ?)`
 		categories := []struct {
