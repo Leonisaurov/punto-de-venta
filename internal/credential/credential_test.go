@@ -87,6 +87,38 @@ func TestPasswordCredentialPersistsAndVerifiesAfterReopen(t *testing.T) {
 	assertSecretAbsentFromArtifacts(t, path, password)
 }
 
+func TestVerifiedCredentialBindsExactCredentialGeneration(t *testing.T) {
+	ctx := context.Background()
+	store, _, _ := newEncryptedStore(t)
+	seedActors(t, store, testActor1)
+	verifier := newTestVerifier(t, store, CandidateOWASP19MiB)
+	credentialID, err := verifier.CreatePasswordCredential(ctx, testActor1, testPassword)
+	if err != nil {
+		t.Fatalf("create synthetic password credential: %v", err)
+	}
+
+	verified, err := verifier.VerifyPasswordProof(ctx, credentialID, testPassword)
+	if err != nil {
+		t.Fatalf("verify synthetic password credential: %v", err)
+	}
+	if verified.ActorID() != testActor1 || verified.CredentialID() != credentialID || verified.Generation() != 1 {
+		t.Fatalf("verified binding = (%q, %q, %d); want (%q, %q, 1)", verified.ActorID(), verified.CredentialID(), verified.Generation(), testActor1, credentialID)
+	}
+	if err := verifier.ValidateVerifiedCredential(ctx, verified); err != nil {
+		t.Fatalf("validate unchanged verified credential binding: %v", err)
+	}
+
+	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `UPDATE actor_password_credentials SET generation = generation + 1 WHERE credential_id = ?`, credentialID.String())
+		return err
+	}); err != nil {
+		t.Fatalf("advance synthetic credential generation: %v", err)
+	}
+	if err := verifier.ValidateVerifiedCredential(ctx, verified); !errors.Is(err, ErrAuthenticationFailed) {
+		t.Fatalf("validate stale credential binding = %v; want generic authentication failure", err)
+	}
+}
+
 func TestIdenticalPasswordsReceiveUniqueSalts(t *testing.T) {
 	ctx := context.Background()
 	store, _, _ := newEncryptedStore(t)
