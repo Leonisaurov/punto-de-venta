@@ -101,9 +101,7 @@
 				<p class="panel-kicker">Estado del servicio</p>
 				<h2 id="status-title">Servidor local</h2>
 				<p
-					class="status-line"
-					class:available={estado === "disponible"}
-					class:unavailable={estado === "sin-conexion"}
+					class={`status-line ${estado}`}
 					role="status"
 					aria-live="polite"
 					aria-atomic="true"

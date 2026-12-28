@@ -166,11 +166,11 @@ h2 {
 	font-weight: 600;
 }
 
-.status-line.available {
+.status-line.disponible {
 	color: #205a3a;
 }
 
-.status-line.unavailable {
+.status-line.sin-conexion {
 	color: #8a3c20;
 }
 
@@ -182,11 +182,11 @@ h2 {
 	background: #82938b;
 }
 
-.status-line.available .status-dot {
+.status-line.disponible .status-dot {
 	background: #31844f;
 }
 
-.status-line.unavailable .status-dot {
+.status-line.sin-conexion .status-dot {
 	background: #b94e27;
 }
 

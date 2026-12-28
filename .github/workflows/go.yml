@@ -108,6 +108,10 @@ jobs:
           linux_bytes="$(stat -c '%s' "$RUNNER_TEMP/punto-linux-amd64")"
           windows_amd64_bytes="$(stat -c '%s' "$RUNNER_TEMP/punto-windows-amd64.exe")"
           windows_386_bytes="$(stat -c '%s' "$RUNNER_TEMP/punto-windows-386.exe")"
+          printf 'Frontend assets (uncompressed total): %s bytes\n' "$asset_bytes"
+          printf 'Linux amd64 executable: %s bytes\n' "$linux_bytes"
+          printf 'Windows amd64 executable (cross-build): %s bytes\n' "$windows_amd64_bytes"
+          printf 'Windows 386 executable (cross-build): %s bytes\n' "$windows_386_bytes"
           {
             echo '### Phase 0B build sizes'
             echo
