@@ -842,14 +842,39 @@ func TestSelectedEntityUpdateFailurePreservesContentsAndVersion(t *testing.T) {
 
 func TestCanceledCatalogMutationPropagatesCancellationWithoutWrites(t *testing.T) {
 	fixture := newServiceFixture(t, fullCatalogGrants()...)
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	before := counts(t, fixture.store)
-	if _, err := fixture.service.CreateCategory(ctx, fixture.actor, "Cancelada", "canceled-command"); !errors.Is(err, context.Canceled) {
-		t.Fatalf("canceled catalog command error = %v; want context.Canceled", err)
-	}
-	if after := counts(t, fixture.store); after != before {
-		t.Fatalf("canceled catalog command wrote records: before=%+v after=%+v", before, after)
+	for _, test := range []struct {
+		name    string
+		context func() (context.Context, context.CancelFunc)
+		want    error
+	}{
+		{
+			name: "canceled",
+			context: func() (context.Context, context.CancelFunc) {
+				ctx, cancel := context.WithCancel(context.Background())
+				cancel()
+				return ctx, cancel
+			},
+			want: context.Canceled,
+		},
+		{
+			name: "deadline exceeded",
+			context: func() (context.Context, context.CancelFunc) {
+				return context.WithDeadline(context.Background(), time.Time{})
+			},
+			want: context.DeadlineExceeded,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := test.context()
+			defer cancel()
+			before := counts(t, fixture.store)
+			if _, err := fixture.service.CreateCategory(ctx, fixture.actor, "Cancelada", "canceled-command"); !errors.Is(err, test.want) {
+				t.Fatalf("canceled catalog command error = %v; want %v", err, test.want)
+			}
+			if after := counts(t, fixture.store); after != before {
+				t.Fatalf("canceled catalog command wrote records: before=%+v after=%+v", before, after)
+			}
+		})
 	}
 }
 

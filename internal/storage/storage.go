@@ -142,24 +142,34 @@ func (store *Store) Transaction(ctx context.Context, fn func(*sql.Tx) error) err
 	}
 	connection, err := store.db.Conn(ctx)
 	if err != nil {
-		return ErrTransaction
+		return transactionError(ctx, err)
 	}
 	defer connection.Close()
 	if err := enableForeignKeys(ctx, connection); err != nil {
-		return ErrTransaction
+		return transactionError(ctx, err)
 	}
 	tx, err := connection.BeginTx(ctx, nil)
 	if err != nil {
-		return ErrTransaction
+		return transactionError(ctx, err)
 	}
 	defer tx.Rollback()
 	if err := fn(tx); err != nil {
 		return err
 	}
 	if err := tx.Commit(); err != nil {
-		return ErrTransaction
+		return transactionError(ctx, err)
 	}
 	return nil
+}
+
+func transactionError(ctx context.Context, err error) error {
+	if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+		return context.Canceled
+	}
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return context.DeadlineExceeded
+	}
+	return ErrTransaction
 }
 
 // Close closes the owned connection pool. Repeated calls are safe.
