@@ -132,11 +132,17 @@ jobs:
         shell: bash
         run: |
           go env GOOS GOARCH CGO_ENABLED
-          go list -deps -test -f '{{.ImportPath}}' ./internal/storage > "$RUNNER_TEMP/storage-test-packages.txt"
-          if grep -Fxq 'github.com/ncruces/go-sqlite3-wasm/v6/parser' "$RUNNER_TEMP/storage-test-packages.txt"; then
+          go list -deps -test -f '{{if .Module}}{{.ImportPath}} {{.Module.Path}}@{{.Module.Version}}{{end}}' ./internal/storage | sed '/^$/d' | sort -u > "$RUNNER_TEMP/storage-package-graph.txt"
+          if grep -Eq '^github.com/ncruces/go-sqlite3-wasm/v6/parser([[:space:]]|$)' "$RUNNER_TEMP/storage-package-graph.txt"; then
             echo 'Optional create-table parser unexpectedly appears in the storage test graph.' >&2
             exit 1
           fi
+          printf 'Storage test-package graph (%s):\n' '${{ matrix.target }}'
+          cat "$RUNNER_TEMP/storage-package-graph.txt"
+          {
+            echo '### ${{ matrix.target }} storage test-package graph'
+            cat "$RUNNER_TEMP/storage-package-graph.txt"
+          } >> "$GITHUB_STEP_SUMMARY"
       - name: Verify lock and dependency checksums
         run: go mod tidy -diff && go mod verify
       - name: Run application regression and encrypted storage tests
