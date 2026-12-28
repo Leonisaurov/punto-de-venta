@@ -217,6 +217,110 @@ func TestMigrationIsAtomicAndRepeatedOpenIsIdempotent(t *testing.T) {
 	}
 }
 
+func TestOpenMigratesSchemaV1ToV2PreservingExistingRecords(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "schema-v1.sqlite")
+	key := testKey(t)
+	fixture := openFixture(t, path, key, "rwc")
+	if _, err := fixture.ExecContext(ctx, `CREATE TABLE storage_metadata (id INTEGER PRIMARY KEY CHECK (id = 1))`); err != nil {
+		t.Fatalf("create schema-v1 metadata: %v", err)
+	}
+	if _, err := fixture.ExecContext(ctx, `INSERT INTO storage_metadata (id) VALUES (1)`); err != nil {
+		t.Fatalf("insert schema-v1 metadata row: %v", err)
+	}
+	if _, err := fixture.ExecContext(ctx, `CREATE TABLE legacy_records (id TEXT PRIMARY KEY, payload TEXT NOT NULL)`); err != nil {
+		t.Fatalf("create schema-v1 synthetic records: %v", err)
+	}
+	if _, err := fixture.ExecContext(ctx, `INSERT INTO legacy_records (id, payload) VALUES (?, ?)`, "legacy-1", testSentinel); err != nil {
+		t.Fatalf("insert schema-v1 synthetic record: %v", err)
+	}
+	if _, err := fixture.ExecContext(ctx, `PRAGMA user_version = 1`); err != nil {
+		t.Fatalf("mark schema-v1 fixture: %v", err)
+	}
+	if err := fixture.Close(); err != nil {
+		t.Fatalf("close schema-v1 fixture: %v", err)
+	}
+
+	store, err := Open(ctx, path, key)
+	if err != nil {
+		t.Fatalf("migrate existing schema-v1 database: %v", err)
+	}
+	closeStoreOnCleanup(t, store)
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 2 {
+		t.Fatalf("schema version after migration = %d, %v; want 2", version, err)
+	}
+	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
+		var payload string
+		if err := tx.QueryRowContext(ctx, `SELECT payload FROM legacy_records WHERE id = ?`, "legacy-1").Scan(&payload); err != nil {
+			return err
+		}
+		if payload != testSentinel {
+			return fmt.Errorf("preserved schema-v1 record = %q, want synthetic sentinel", payload)
+		}
+		var metadataRows int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM storage_metadata WHERE id = 1`).Scan(&metadataRows); err != nil {
+			return err
+		}
+		if metadataRows != 1 {
+			return fmt.Errorf("preserved metadata rows = %d, want 1", metadataRows)
+		}
+		var catalogTables int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name IN ('categories', 'products', 'audit_records', 'outbox_events', 'idempotency_records')`).Scan(&catalogTables); err != nil {
+			return err
+		}
+		if catalogTables != 5 {
+			return fmt.Errorf("schema-v2 foundation tables = %d, want 5", catalogTables)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify migrated schema and preserved records: %v", err)
+	}
+}
+
+func TestSchemaV2MigrationFailureRollsBackAllChanges(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "schema-v1-conflict.sqlite")
+	key := testKey(t)
+	fixture := openFixture(t, path, key, "rwc")
+	for _, statement := range []string{
+		`CREATE TABLE storage_metadata (id INTEGER PRIMARY KEY CHECK (id = 1))`,
+		`INSERT INTO storage_metadata (id) VALUES (1)`,
+		`CREATE TABLE products (payload TEXT NOT NULL)`,
+		`INSERT INTO products (payload) VALUES ('preserve-v1-conflict')`,
+		`PRAGMA user_version = 1`,
+	} {
+		if _, err := fixture.ExecContext(ctx, statement); err != nil {
+			t.Fatalf("prepare conflicting schema-v1 fixture with %q: %v", statement, err)
+		}
+	}
+	if err := fixture.Close(); err != nil {
+		t.Fatalf("close conflicting schema-v1 fixture: %v", err)
+	}
+
+	before := snapshotArtifacts(t, path)
+	if _, err := Open(ctx, path, key); !errors.Is(err, ErrMigration) {
+		t.Fatalf("conflicting schema-v2 migration error = %v; want ErrMigration", err)
+	}
+	if after := snapshotArtifacts(t, path); !equalSnapshots(before, after) {
+		t.Fatal("failed schema-v2 migration changed encrypted database artifacts")
+	}
+
+	fixture = openFixture(t, path, key, "rw")
+	defer fixture.Close()
+	var version int
+	if err := fixture.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version); err != nil || version != 1 {
+		t.Fatalf("schema version after failed schema-v2 migration = %d, %v; want 1", version, err)
+	}
+	var categoryTableCount int
+	if err := fixture.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_schema WHERE type = 'table' AND name = 'categories'`).Scan(&categoryTableCount); err != nil || categoryTableCount != 0 {
+		t.Fatalf("partial categories table count after failed migration = %d, %v; want 0", categoryTableCount, err)
+	}
+	var conflictingRecord string
+	if err := fixture.QueryRowContext(ctx, `SELECT payload FROM products`).Scan(&conflictingRecord); err != nil || conflictingRecord != "preserve-v1-conflict" {
+		t.Fatalf("preserved conflicting v1 record = %q, %v", conflictingRecord, err)
+	}
+}
+
 func TestUnsupportedSchemaAndUnopenableDatabaseArePreserved(t *testing.T) {
 	ctx := context.Background()
 	key := testKey(t)
