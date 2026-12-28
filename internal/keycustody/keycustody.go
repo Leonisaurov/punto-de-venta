@@ -17,21 +17,23 @@ const (
 	databaseFilename         = "database.sqlite"
 	ownerEnvelopeFilename    = "owner.age"
 	recoveryEnvelopeFilename = "recovery.age"
+	restorePendingFilename   = ".pvd-restore-pending"
 )
 
 var (
-	ErrInvalidInstallation = errors.New("key-custody installation is invalid")
-	ErrInstallationMissing = errors.New("key-custody installation does not exist")
-	ErrInstallationExists  = errors.New("key-custody installation already exists")
-	ErrInitialization      = errors.New("key-custody initialization failed; partial files may remain")
-	ErrLocked              = errors.New("key-custody installation is locked")
-	ErrAlreadyUnlocked     = errors.New("key-custody installation is already unlocked")
-	ErrOwnerUnlock         = errors.New("owner unlock failed")
-	ErrRecoveryFailed      = errors.New("offline recovery failed")
-	ErrInvalidPassphrase   = errors.New("owner passphrase is invalid")
-	ErrEnvelopeUpdate      = errors.New("owner envelope update failed; use the existing recovery path")
-	ErrInvalidCallback     = errors.New("storage callback is required")
-	ErrClose               = errors.New("key-custody storage close failed")
+	ErrInvalidInstallation    = errors.New("key-custody installation is invalid")
+	ErrInstallationMissing    = errors.New("key-custody installation does not exist")
+	ErrInstallationExists     = errors.New("key-custody installation already exists")
+	ErrInstallationIncomplete = errors.New("key-custody installation restore is incomplete")
+	ErrInitialization         = errors.New("key-custody initialization failed; partial files may remain")
+	ErrLocked                 = errors.New("key-custody installation is locked")
+	ErrAlreadyUnlocked        = errors.New("key-custody installation is already unlocked")
+	ErrOwnerUnlock            = errors.New("owner unlock failed")
+	ErrRecoveryFailed         = errors.New("offline recovery failed")
+	ErrInvalidPassphrase      = errors.New("owner passphrase is invalid")
+	ErrEnvelopeUpdate         = errors.New("owner envelope update failed; use the existing recovery path")
+	ErrInvalidCallback        = errors.New("storage callback is required")
+	ErrClose                  = errors.New("key-custody storage close failed")
 )
 
 // State identifies whether the database key is currently available to this
@@ -151,6 +153,11 @@ func Open(directory string) (*Vault, error) {
 		return nil, ErrInstallationMissing
 	}
 	if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return nil, ErrInvalidInstallation
+	}
+	if _, err := os.Lstat(filepath.Join(absolute, restorePendingFilename)); err == nil {
+		return nil, ErrInstallationIncomplete
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, ErrInvalidInstallation
 	}
 	return &Vault{directory: absolute, state: StateLocked, replaceFile: replaceFile}, nil
