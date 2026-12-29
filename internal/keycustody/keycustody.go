@@ -4,6 +4,7 @@ package keycustody
 
 import (
 	"context"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"os"
@@ -35,6 +36,8 @@ var (
 	ErrEnvelopeUpdate         = errors.New("owner envelope update failed; use the existing recovery path")
 	ErrInvalidCallback        = errors.New("storage callback is required")
 	ErrClose                  = errors.New("key-custody storage close failed")
+	ErrStoreLeaseBusy         = errors.New("key-custody store lease capacity is full")
+	ErrStoreLeaseExpired      = errors.New("key-custody store lease is no longer active")
 )
 
 // State identifies whether the database key is currently available to this
@@ -56,12 +59,122 @@ func (state State) String() string {
 // Vault owns the storage handle and key bundle for one installation. It is an
 // isolated integration fixture, not production key UX or live application state.
 type Vault struct {
-	mu          sync.Mutex
-	directory   string
-	state       State
-	store       *storage.Store
-	bundle      keyenvelope.Bundle
-	replaceFile func(string, string) error
+	mu           sync.Mutex
+	directory    string
+	state        State
+	store        *storage.Store
+	bundle       keyenvelope.Bundle
+	replaceFile  func(string, string) error
+	activeLeases int
+}
+
+// StoreLease is an unforgeable, callback-scoped capability pairing the
+// transaction boundary with the installation identity from one unlocked Vault.
+type StoreLease struct {
+	state *storeLeaseState
+}
+
+type storeLeaseState struct {
+	mu             sync.Mutex
+	cond           *sync.Cond
+	store          *storage.Store
+	installationID string
+	active         bool
+	inFlight       int
+	transactions   map[*sql.Tx]struct{}
+}
+
+func (lease *StoreLease) Transaction(ctx context.Context, callback func(*sql.Tx) error) error {
+	if callback == nil {
+		return ErrInvalidCallback
+	}
+	store, err := lease.beginOperation()
+	if err != nil {
+		return err
+	}
+	defer lease.endOperation()
+	state := lease.state
+	return store.Transaction(ctx, func(tx *sql.Tx) error {
+		state.mu.Lock()
+		if !state.active {
+			state.mu.Unlock()
+			return ErrStoreLeaseExpired
+		}
+		state.transactions[tx] = struct{}{}
+		state.mu.Unlock()
+		defer func() {
+			state.mu.Lock()
+			delete(state.transactions, tx)
+			state.mu.Unlock()
+		}()
+		return callback(tx)
+	})
+}
+
+func (lease *StoreLease) InstallationID() (string, error) {
+	if lease == nil || lease.state == nil {
+		return "", ErrStoreLeaseExpired
+	}
+	state := lease.state
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if !state.active || state.installationID == "" {
+		return "", ErrStoreLeaseExpired
+	}
+	return state.installationID, nil
+}
+
+func (lease *StoreLease) OwnsTransaction(tx *sql.Tx) bool {
+	store, err := lease.beginOperation()
+	if err != nil {
+		return false
+	}
+	defer lease.endOperation()
+	if !store.OwnsTransaction(tx) {
+		return false
+	}
+	state := lease.state
+	state.mu.Lock()
+	_, exists := state.transactions[tx]
+	state.mu.Unlock()
+	return exists
+}
+
+func (lease *StoreLease) beginOperation() (*storage.Store, error) {
+	if lease == nil || lease.state == nil {
+		return nil, ErrStoreLeaseExpired
+	}
+	state := lease.state
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	if !state.active || state.store == nil {
+		return nil, ErrStoreLeaseExpired
+	}
+	state.inFlight++
+	return state.store, nil
+}
+
+func (lease *StoreLease) endOperation() {
+	state := lease.state
+	state.mu.Lock()
+	state.inFlight--
+	if state.inFlight == 0 {
+		state.cond.Broadcast()
+	}
+	state.mu.Unlock()
+}
+
+func (lease *StoreLease) expire() {
+	state := lease.state
+	state.mu.Lock()
+	state.active = false
+	for state.inFlight > 0 {
+		state.cond.Wait()
+	}
+	state.store = nil
+	state.installationID = ""
+	clear(state.transactions)
+	state.mu.Unlock()
 }
 
 // Initialize exclusively creates a synthetic encrypted installation and
@@ -294,7 +407,55 @@ func (vault *Vault) WithStore(callback func(*storage.Store) error) error {
 	if vault.state != StateUnlocked || vault.store == nil {
 		return ErrLocked
 	}
+	if vault.activeLeases > 0 {
+		return ErrStoreLeaseBusy
+	}
 	return callback(vault.store)
+}
+
+// WithStoreLease grants one bounded lifecycle lease without holding the Vault
+// mutex while callback runs. Other leases and Lock return ErrStoreLeaseBusy
+// until the callback returns. The lease is valid only inside callback and
+// exposes no raw Store handle.
+func (vault *Vault) WithStoreLease(ctx context.Context, callback func(*StoreLease) error) error {
+	if err := validateContext(ctx); err != nil {
+		return err
+	}
+	if callback == nil {
+		return ErrInvalidCallback
+	}
+	if vault == nil {
+		return ErrLocked
+	}
+	vault.mu.Lock()
+	if vault.state != StateUnlocked || vault.store == nil {
+		vault.mu.Unlock()
+		return ErrLocked
+	}
+	if vault.activeLeases != 0 {
+		vault.mu.Unlock()
+		return ErrStoreLeaseBusy
+	}
+	vault.activeLeases++
+	state := &storeLeaseState{
+		store:          vault.store,
+		installationID: hex.EncodeToString(vault.bundle.InstallationID[:]),
+		active:         true,
+		transactions:   make(map[*sql.Tx]struct{}),
+	}
+	state.cond = sync.NewCond(&state.mu)
+	lease := &StoreLease{state: state}
+	vault.mu.Unlock()
+	defer func() {
+		lease.expire()
+		vault.mu.Lock()
+		vault.activeLeases--
+		vault.mu.Unlock()
+	}()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return callback(lease)
 }
 
 // InstallationID returns the stable, non-secret installation binding while
@@ -311,7 +472,8 @@ func (vault *Vault) InstallationID() (string, error) {
 	return hex.EncodeToString(vault.bundle.InstallationID[:]), nil
 }
 
-// Lock closes the owned store and clears the bundle arrays held by Vault.
+// Lock closes the owned store and clears the bundle arrays held by Vault. It
+// returns ErrStoreLeaseBusy without changing state while a store lease is active.
 // This does not guarantee erasure of compiler, runtime, or OS memory copies.
 func (vault *Vault) Lock() error {
 	if vault == nil {
@@ -321,6 +483,9 @@ func (vault *Vault) Lock() error {
 	defer vault.mu.Unlock()
 	if vault.state == StateLocked {
 		return nil
+	}
+	if vault.activeLeases > 0 {
+		return ErrStoreLeaseBusy
 	}
 	store := vault.store
 	vault.store = nil

@@ -1293,6 +1293,33 @@ func TestUnsupportedSchemaAndUnopenableDatabaseArePreserved(t *testing.T) {
 	}
 }
 
+func TestTransactionOwnershipIsScopedToActiveStoreCallback(t *testing.T) {
+	ctx := context.Background()
+	first, err := Create(ctx, filepath.Join(t.TempDir(), "transaction-owner-one.sqlite"), testKey(t))
+	if err != nil {
+		t.Fatalf("create first transaction ownership store: %v", err)
+	}
+	closeStoreOnCleanup(t, first)
+	second, err := Create(ctx, filepath.Join(t.TempDir(), "transaction-owner-two.sqlite"), testKey(t))
+	if err != nil {
+		t.Fatalf("create second transaction ownership store: %v", err)
+	}
+	closeStoreOnCleanup(t, second)
+	var completed *sql.Tx
+	if err := first.Transaction(ctx, func(tx *sql.Tx) error {
+		completed = tx
+		if !first.OwnsTransaction(tx) || second.OwnsTransaction(tx) {
+			return errors.New("active transaction ownership was not scoped to its Store")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("run transaction ownership probe: %v", err)
+	}
+	if first.OwnsTransaction(completed) || second.OwnsTransaction(completed) {
+		t.Fatal("completed transaction remained registered with a Store")
+	}
+}
+
 func TestClosedStoreRejectsTransactions(t *testing.T) {
 	ctx := context.Background()
 	store, err := Create(ctx, filepath.Join(t.TempDir(), "closed.sqlite"), testKey(t))

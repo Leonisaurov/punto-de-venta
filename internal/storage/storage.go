@@ -15,7 +15,7 @@ import (
 
 const (
 	databaseKeySize      = 32
-	currentSchemaVersion = 5
+	currentSchemaVersion = 6
 )
 
 var (
@@ -37,9 +37,10 @@ var (
 // Store owns one SQLite connection pool and its lifecycle. The key is injected
 // by the caller; this package does not provide production key custody.
 type Store struct {
-	db     *sql.DB
-	mu     sync.Mutex
-	closed bool
+	db           *sql.DB
+	mu           sync.Mutex
+	closed       bool
+	transactions map[*sql.Tx]struct{}
 }
 
 var migrationLock = make(chan struct{}, 1)
@@ -154,6 +155,11 @@ func (store *Store) Transaction(ctx context.Context, fn func(*sql.Tx) error) err
 	if err != nil {
 		return transactionError(ctx, err)
 	}
+	if !store.registerTransaction(tx) {
+		_ = tx.Rollback()
+		return ErrStoreClosed
+	}
+	defer store.unregisterTransaction(tx)
 	defer tx.Rollback()
 	if err := fn(tx); err != nil {
 		return err
@@ -162,6 +168,38 @@ func (store *Store) Transaction(ctx context.Context, fn func(*sql.Tx) error) err
 		return transactionError(ctx, err)
 	}
 	return nil
+}
+
+// OwnsTransaction reports whether tx is the active transaction supplied by
+// this Store's Transaction callback. It is intended for trusted internal
+// validators that must bind a proof to its storage context.
+func (store *Store) OwnsTransaction(tx *sql.Tx) bool {
+	if store == nil || tx == nil {
+		return false
+	}
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	_, exists := store.transactions[tx]
+	return exists
+}
+
+func (store *Store) registerTransaction(tx *sql.Tx) bool {
+	store.mu.Lock()
+	defer store.mu.Unlock()
+	if store.closed || store.db == nil {
+		return false
+	}
+	if store.transactions == nil {
+		store.transactions = make(map[*sql.Tx]struct{})
+	}
+	store.transactions[tx] = struct{}{}
+	return true
+}
+
+func (store *Store) unregisterTransaction(tx *sql.Tx) {
+	store.mu.Lock()
+	delete(store.transactions, tx)
+	store.mu.Unlock()
 }
 
 func transactionError(ctx context.Context, err error) error {
@@ -300,6 +338,9 @@ func migrate(ctx context.Context, db *sql.DB, allowUninitialized bool) error {
 		case 4:
 			statements = schemaV5Migration
 			nextVersion = 5
+		case 5:
+			statements = schemaV6Migration
+			nextVersion = 6
 		default:
 			return ErrUnsupportedSchema
 		}
@@ -467,6 +508,25 @@ var schemaV5Migration = []string{
 		WHEN NEW.ca_certificate_der <> OLD.ca_certificate_der OR NEW.ca_private_key_der <> OLD.ca_private_key_der BEGIN SELECT RAISE(ABORT, 'TLS authority material is immutable'); END`,
 	`CREATE TRIGGER installation_tls_authorities_no_delete BEFORE DELETE ON installation_tls_authorities
 		BEGIN SELECT RAISE(ABORT, 'TLS authority history is retained'); END`,
+}
+
+var schemaV6Migration = []string{
+	`CREATE UNIQUE INDEX actor_password_credentials_owner_binding_identity ON actor_password_credentials(credential_id, actor_id)`,
+	`CREATE TABLE installation_owner_bindings (
+		binding_id INTEGER NOT NULL PRIMARY KEY CHECK (typeof(binding_id) = 'integer' AND binding_id = 1),
+		installation_id TEXT NOT NULL CHECK (typeof(installation_id) = 'text' AND length(installation_id) = 32 AND installation_id NOT GLOB '*[^0-9a-f]*'),
+		actor_id TEXT NOT NULL UNIQUE REFERENCES actors(actor_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		enrollment_method TEXT NOT NULL CHECK (typeof(enrollment_method) = 'text' AND enrollment_method = 'password'),
+		enrollment_origin TEXT NOT NULL CHECK (typeof(enrollment_origin) = 'text' AND enrollment_origin = 'attended_local_setup'),
+		enrollment_credential_id TEXT NOT NULL CHECK (typeof(enrollment_credential_id) = 'text' AND length(enrollment_credential_id) = 32 AND enrollment_credential_id NOT GLOB '*[^0-9a-f]*'),
+		enrollment_credential_generation INTEGER NOT NULL CHECK (typeof(enrollment_credential_generation) = 'integer' AND enrollment_credential_generation > 0),
+		enrolled_at TEXT NOT NULL CHECK (typeof(enrolled_at) = 'text' AND length(trim(enrolled_at)) > 0),
+		FOREIGN KEY (enrollment_credential_id, actor_id) REFERENCES actor_password_credentials(credential_id, actor_id) ON UPDATE RESTRICT ON DELETE RESTRICT
+	)`,
+	`CREATE TRIGGER installation_owner_bindings_no_update BEFORE UPDATE ON installation_owner_bindings
+		BEGIN SELECT RAISE(ABORT, 'installation owner binding is immutable'); END`,
+	`CREATE TRIGGER installation_owner_bindings_no_delete BEFORE DELETE ON installation_owner_bindings
+		BEGIN SELECT RAISE(ABORT, 'installation owner binding is retained'); END`,
 }
 
 func applyMigration(ctx context.Context, db *sql.DB, statements []string, nextVersion int) error {

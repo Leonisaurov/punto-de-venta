@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"testing"
+	"time"
 
 	"github.com/Leonisaurov/punto-de-venta/internal/keyenvelope"
 	"github.com/Leonisaurov/punto-de-venta/internal/storage"
@@ -114,6 +115,220 @@ func TestInitializeChangePassphraseAndExplicitLifecycle(t *testing.T) {
 	}
 	if err := reopened.Close(); err != nil {
 		t.Fatalf("close installation: %v", err)
+	}
+}
+
+func TestStoreLeaseDoesNotHoldVaultMutexAndRejectsLockUntilRelease(t *testing.T) {
+	ctx := context.Background()
+	directory := filepath.Join(t.TempDir(), "leased-installation")
+	vault, _, err := Initialize(ctx, directory, "synthetic lease owner passphrase")
+	if err != nil {
+		t.Fatalf("initialize leased synthetic installation: %v", err)
+	}
+	cleanupVault(t, vault)
+	installationID, err := vault.InstallationID()
+	if err != nil {
+		t.Fatalf("read installation identity: %v", err)
+	}
+	var retainedStore *storage.Store
+	if err := vault.WithStore(func(store *storage.Store) error {
+		retainedStore = store
+		return nil
+	}); err != nil {
+		t.Fatalf("obtain synthetic Store for capability regression: %v", err)
+	}
+	leaseStarted := make(chan struct{})
+	releaseLease := make(chan struct{})
+	released := false
+	defer func() {
+		if !released {
+			close(releaseLease)
+		}
+	}()
+	var expiredLease *StoreLease
+	var copiedLease StoreLease
+	var completedTx *sql.Tx
+	leaseResult := make(chan error, 1)
+	go func() {
+		leaseResult <- vault.WithStoreLease(ctx, func(lease *StoreLease) error {
+			expiredLease = lease
+			copiedLease = *lease
+			leasedInstallationID, err := lease.InstallationID()
+			if err != nil {
+				return err
+			}
+			if leasedInstallationID != installationID {
+				return errors.New("lease returned a different installation identity")
+			}
+			if err := retainedStore.Transaction(ctx, func(tx *sql.Tx) error {
+				if lease.OwnsTransaction(tx) {
+					return errors.New("lease accepted a transaction opened outside its capability")
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+			close(leaseStarted)
+			<-releaseLease
+			return lease.Transaction(ctx, func(tx *sql.Tx) error {
+				completedTx = tx
+				if !lease.OwnsTransaction(tx) {
+					return errors.New("lease did not recognize its active transaction")
+				}
+				return nil
+			})
+		})
+	}()
+	select {
+	case <-leaseStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("store lease did not start")
+	}
+	identityCheck := make(chan error, 1)
+	go func() {
+		currentID, err := vault.InstallationID()
+		if err == nil && currentID != installationID {
+			err = errors.New("installation identity changed during store lease")
+		}
+		identityCheck <- err
+	}()
+	select {
+	case err := <-identityCheck:
+		if err != nil {
+			t.Fatalf("read installation identity while lease callback is active: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("store lease held the Vault lifecycle mutex")
+	}
+	if err := vault.WithStoreLease(ctx, func(*StoreLease) error { return nil }); !errors.Is(err, ErrStoreLeaseBusy) {
+		t.Fatalf("concurrent store lease error = %v; want ErrStoreLeaseBusy", err)
+	}
+	if err := vault.WithStore(func(*storage.Store) error { return nil }); !errors.Is(err, ErrStoreLeaseBusy) {
+		t.Fatalf("raw store callback during lease = %v; want ErrStoreLeaseBusy", err)
+	}
+	if err := vault.Lock(); !errors.Is(err, ErrStoreLeaseBusy) {
+		t.Fatalf("Vault.Lock during active lease = %v; want ErrStoreLeaseBusy", err)
+	}
+	if vault.State() != StateUnlocked {
+		t.Fatalf("Vault state after rejected lock = %v; want unlocked", vault.State())
+	}
+	close(releaseLease)
+	released = true
+	select {
+	case err := <-leaseResult:
+		if err != nil {
+			t.Fatalf("leased store transaction failed: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("store lease did not release")
+	}
+	if err := expiredLease.Transaction(ctx, func(*sql.Tx) error { return nil }); !errors.Is(err, ErrStoreLeaseExpired) {
+		t.Fatalf("transaction through an expired lease = %v; want ErrStoreLeaseExpired", err)
+	}
+	if _, err := expiredLease.InstallationID(); !errors.Is(err, ErrStoreLeaseExpired) {
+		t.Fatalf("identity through an expired lease = %v; want ErrStoreLeaseExpired", err)
+	}
+	if err := copiedLease.Transaction(ctx, func(*sql.Tx) error { return nil }); !errors.Is(err, ErrStoreLeaseExpired) {
+		t.Fatalf("transaction through a copied expired lease = %v; want ErrStoreLeaseExpired", err)
+	}
+	if expiredLease.OwnsTransaction(completedTx) || copiedLease.OwnsTransaction(completedTx) {
+		t.Fatal("an expired lease still recognized its completed transaction")
+	}
+	if err := vault.Lock(); err != nil {
+		t.Fatalf("lock after lease release: %v", err)
+	}
+	if _, err := vault.InstallationID(); !errors.Is(err, ErrLocked) {
+		t.Fatalf("installation identity after lease lock = %v; want ErrLocked", err)
+	}
+}
+
+func TestStoreLeaseExpiryDrainsInFlightTransaction(t *testing.T) {
+	ctx := context.Background()
+	vault, _, err := Initialize(ctx, filepath.Join(t.TempDir(), "in-flight-lease"), "synthetic in-flight lease passphrase")
+	if err != nil {
+		t.Fatalf("initialize in-flight lease installation: %v", err)
+	}
+	cleanupVault(t, vault)
+	transactionStarted := make(chan struct{})
+	releaseTransaction := make(chan struct{})
+	released := false
+	defer func() {
+		if !released {
+			close(releaseTransaction)
+		}
+	}()
+	leaseChannel := make(chan *StoreLease, 1)
+	transactionResult := make(chan error, 1)
+	leaseResult := make(chan error, 1)
+	go func() {
+		leaseResult <- vault.WithStoreLease(ctx, func(lease *StoreLease) error {
+			leaseChannel <- lease
+			go func() {
+				transactionResult <- lease.Transaction(ctx, func(tx *sql.Tx) error {
+					if !lease.OwnsTransaction(tx) {
+						return errors.New("lease did not recognize its active transaction")
+					}
+					close(transactionStarted)
+					<-releaseTransaction
+					return nil
+				})
+			}()
+			<-transactionStarted
+			return nil
+		})
+	}()
+	lease := <-leaseChannel
+	select {
+	case <-transactionStarted:
+	case <-time.After(5 * time.Second):
+		t.Fatal("lease transaction did not start")
+	}
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	for {
+		lease.state.mu.Lock()
+		active, inFlight := lease.state.active, lease.state.inFlight
+		lease.state.mu.Unlock()
+		if !active && inFlight > 0 {
+			break
+		}
+		select {
+		case <-deadline.C:
+			t.Fatal("lease expiry did not wait for the in-flight transaction")
+		case <-time.After(time.Millisecond):
+		}
+	}
+	select {
+	case err := <-leaseResult:
+		t.Fatalf("lease callback completed before in-flight transaction: %v", err)
+	default:
+	}
+	if err := vault.Lock(); !errors.Is(err, ErrStoreLeaseBusy) {
+		t.Fatalf("Vault.Lock during in-flight lease transaction = %v; want ErrStoreLeaseBusy", err)
+	}
+	if _, err := lease.InstallationID(); !errors.Is(err, ErrStoreLeaseExpired) {
+		t.Fatalf("identity during lease expiry = %v; want ErrStoreLeaseExpired", err)
+	}
+	close(releaseTransaction)
+	released = true
+	select {
+	case err := <-transactionResult:
+		if err != nil {
+			t.Fatalf("finish in-flight transaction: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("in-flight transaction did not finish")
+	}
+	select {
+	case err := <-leaseResult:
+		if err != nil {
+			t.Fatalf("expire lease after transaction completion: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("lease did not expire after transaction completion")
+	}
+	if err := vault.Lock(); err != nil {
+		t.Fatalf("lock Vault after lease expiry: %v", err)
 	}
 }
 

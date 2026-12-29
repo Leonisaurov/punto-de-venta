@@ -514,6 +514,35 @@ func TestProcessWideAdmissionBoundsMultipleVerifierInstances(t *testing.T) {
 	}
 }
 
+func TestVerifiedCredentialProofCannotCrossVerifierStores(t *testing.T) {
+	ctx := context.Background()
+	firstStore, _, _ := newEncryptedStore(t)
+	secondStore, _, _ := newEncryptedStore(t)
+	seedActors(t, firstStore, testActor1)
+	seedActors(t, secondStore, testActor1)
+	seedCredential(t, firstStore, testActor1, testCredential1, "enabled")
+	seedCredential(t, secondStore, testActor1, testCredential1, "enabled")
+	firstVerifier := newTestVerifier(t, firstStore, CandidateOWASP19MiB)
+	secondVerifier := newTestVerifier(t, secondStore, CandidateOWASP19MiB)
+	for _, verifier := range []*Verifier{firstVerifier, secondVerifier} {
+		verifier.derive = func([]byte, []byte, uint32, uint32, uint8, uint32) []byte {
+			return testVerifierBytes()
+		}
+	}
+	proof, err := firstVerifier.VerifyPasswordProof(ctx, testCredential1, testPassword)
+	if err != nil {
+		t.Fatalf("verify proof in first synthetic store: %v", err)
+	}
+	if err := secondVerifier.ValidateVerifiedCredential(ctx, proof); !errors.Is(err, ErrAuthenticationFailed) {
+		t.Fatalf("cross-store proof validation error = %v; want generic authentication failure", err)
+	}
+	if err := secondStore.Transaction(ctx, func(tx *sql.Tx) error {
+		return firstVerifier.ValidateVerifiedCredentialTx(ctx, tx, proof)
+	}); !errors.Is(err, ErrAuthenticationFailed) {
+		t.Fatalf("same-verifier proof with foreign transaction error = %v; want generic authentication failure", err)
+	}
+}
+
 func TestCredentialAndActorStateAreRevalidatedAfterKDF(t *testing.T) {
 	for _, test := range []struct {
 		name   string

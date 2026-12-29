@@ -101,6 +101,12 @@ func (principal Principal) DeviceID() DeviceID {
 	return principal.deviceID
 }
 
+// OwnerAuthority reports a trusted installation-owner assertion supplied by
+// the server-side identity resolver. It is not derived from role or grants.
+func (principal Principal) OwnerAuthority() bool {
+	return principal.valid && principal.ownerAuthority
+}
+
 type PolicyInput struct {
 	RoleGrants    map[RoleID][]Permission
 	OwnerReserved []Permission

@@ -12,6 +12,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Leonisaurov/punto-de-venta/internal/identity"
+	"github.com/Leonisaurov/punto-de-venta/internal/keycustody"
 	"github.com/Leonisaurov/punto-de-venta/internal/storage"
 	"golang.org/x/crypto/argon2"
 	"golang.org/x/text/unicode/norm"
@@ -61,6 +62,11 @@ type VerifiedCredential struct {
 	actorID      identity.ActorID
 	credentialID CredentialID
 	generation   int64
+	scope        *verificationScope
+}
+
+type verificationScope struct {
+	marker byte
 }
 
 func (verified VerifiedCredential) ActorID() identity.ActorID {
@@ -83,11 +89,17 @@ type argonProfile struct {
 }
 
 type Verifier struct {
-	store      *storage.Store
+	store      verifierStore
+	scope      *verificationScope
 	profile    argonProfile
 	active     chan struct{}
 	admissions chan struct{}
 	derive     func([]byte, []byte, uint32, uint32, uint8, uint32) []byte
+}
+
+type verifierStore interface {
+	Transaction(context.Context, func(*sql.Tx) error) error
+	OwnsTransaction(*sql.Tx) bool
 }
 
 type credentialRecord struct {
@@ -115,6 +127,23 @@ type credentialRecord struct {
 // NewVerifier requires an explicit experimental profile and finite process-local
 // admission limits. It does not choose production Argon2id settings.
 func NewVerifier(store *storage.Store, profileID ProfileID, maxConcurrent, maxQueued int) (*Verifier, error) {
+	if store == nil {
+		return nil, ErrInvalidVerifier
+	}
+	return newVerifier(store, profileID, maxConcurrent, maxQueued)
+}
+
+// NewLeaseVerifier scopes credential operations to the active transaction
+// capability supplied by an unlocked Vault; it never exposes or retains a raw
+// Store handle.
+func NewLeaseVerifier(lease *keycustody.StoreLease, profileID ProfileID, maxConcurrent, maxQueued int) (*Verifier, error) {
+	if lease == nil {
+		return nil, ErrInvalidVerifier
+	}
+	return newVerifier(lease, profileID, maxConcurrent, maxQueued)
+}
+
+func newVerifier(store verifierStore, profileID ProfileID, maxConcurrent, maxQueued int) (*Verifier, error) {
 	if store == nil || maxConcurrent < 1 || maxConcurrent > maxConcurrentKDFs || maxQueued < 0 || maxQueued > maxQueuedVerifications {
 		return nil, ErrInvalidVerifier
 	}
@@ -124,6 +153,7 @@ func NewVerifier(store *storage.Store, profileID ProfileID, maxConcurrent, maxQu
 	}
 	return &Verifier{
 		store:      store,
+		scope:      &verificationScope{marker: 1},
 		profile:    profile,
 		active:     make(chan struct{}, maxConcurrent),
 		admissions: make(chan struct{}, maxConcurrent+maxQueued),
@@ -281,7 +311,7 @@ func (verifier *Verifier) VerifyPasswordProof(ctx context.Context, credentialID 
 	if err := ctx.Err(); err != nil {
 		return VerifiedCredential{}, err
 	}
-	return VerifiedCredential{actorID: initial.actorID, credentialID: initial.credentialID, generation: initial.generation}, nil
+	return VerifiedCredential{actorID: initial.actorID, credentialID: initial.credentialID, generation: initial.generation, scope: verifier.scope}, nil
 }
 
 // ValidateVerifiedCredential rechecks the exact verified binding in a fresh
@@ -315,7 +345,8 @@ func (verifier *Verifier) ValidateVerifiedCredential(ctx context.Context, verifi
 // transaction, allowing session and future authorization checks to share one
 // persistent-state snapshot.
 func (verifier *Verifier) ValidateVerifiedCredentialTx(ctx context.Context, tx *sql.Tx, verified VerifiedCredential) error {
-	if !validVerifiedCredential(verified) {
+	if verifier == nil || verifier.store == nil || verifier.scope == nil || !validVerifiedCredential(verified) ||
+		verified.scope != verifier.scope || !verifier.store.OwnsTransaction(tx) {
 		return ErrAuthenticationFailed
 	}
 	return verifier.ValidateSessionBindingTx(ctx, tx, verified.actorID, verified.credentialID, verified.generation)
@@ -333,7 +364,7 @@ func (verifier *Verifier) ValidateSessionBindingTx(ctx context.Context, tx *sql.
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if tx == nil || generation < 1 || !validCredentialID(credentialID) {
+	if tx == nil || !verifier.store.OwnsTransaction(tx) || generation < 1 || !validCredentialID(credentialID) {
 		return ErrAuthenticationFailed
 	}
 	if _, err := identity.ParseActorID(actorID.String()); err != nil {
@@ -469,7 +500,7 @@ func readCredentialTx(ctx context.Context, tx *sql.Tx, credentialID CredentialID
 }
 
 func validVerifiedCredential(verified VerifiedCredential) bool {
-	if verified.generation < 1 || !validCredentialID(verified.credentialID) {
+	if verified.scope == nil || verified.generation < 1 || !validCredentialID(verified.credentialID) {
 		return false
 	}
 	_, err := identity.ParseActorID(verified.actorID.String())
