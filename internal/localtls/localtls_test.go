@@ -438,6 +438,64 @@ func TestLoopbackHTTPSUsesTrustedTLSAndNeverFallsBackToHTTP(t *testing.T) {
 	}
 }
 
+func TestLoopbackHTTPSLoadsIdentityThroughActiveStoreLease(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	vault, _, _ := newLocalTLSVault(t, "leased-listener")
+	root, err := Initialize(ctx, vault, SubjectAltNames{IPAddresses: []string{"127.0.0.1"}})
+	if err != nil {
+		t.Fatalf("initialize leased loopback TLS identity: %v", err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen on leased synthetic loopback address: %v", err)
+	}
+	defer listener.Close()
+	leaseReady := make(chan struct{})
+	serveResult := make(chan error, 1)
+	go func() {
+		serveResult <- vault.WithStoreLease(ctx, func(lease *keycustody.StoreLease) error {
+			if err := vault.WithStore(func(*storage.Store) error { return nil }); !errors.Is(err, keycustody.ErrStoreLeaseBusy) {
+				return errors.New("ordinary Vault store access competed with the HTTPS serving lease")
+			}
+			close(leaseReady)
+			return ServeWithLease(ctx, lease, listener, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, "leased-synthetic-tls-ok")
+			}))
+		})
+	}()
+	select {
+	case <-leaseReady:
+	case <-time.After(2 * time.Second):
+		t.Fatal("HTTPS serving lease did not start")
+	}
+	rootPool := x509.NewCertPool()
+	if !rootPool.AppendCertsFromPEM(root.PEM) {
+		t.Fatal("trusted client could not load exported root PEM")
+	}
+	transport := &http.Transport{Proxy: nil, TLSClientConfig: &tls.Config{RootCAs: rootPool, ServerName: "127.0.0.1", MinVersion: tls.VersionTLS12}}
+	client := &http.Client{Transport: transport, Timeout: 3 * time.Second}
+	response, err := client.Get("https://" + listener.Addr().String())
+	if err != nil {
+		t.Fatalf("trusted HTTPS request through serving lease: %v", err)
+	}
+	body, readErr := io.ReadAll(response.Body)
+	_ = response.Body.Close()
+	transport.CloseIdleConnections()
+	if readErr != nil || response.StatusCode != http.StatusOK || string(body) != "leased-synthetic-tls-ok" || response.TLS == nil {
+		t.Fatalf("leased HTTPS result: status=%d body=%q TLS=%v readErr=%v", response.StatusCode, body, response.TLS, readErr)
+	}
+	cancel()
+	select {
+	case err := <-serveResult:
+		if err != nil {
+			t.Fatalf("graceful leased HTTPS shutdown: %v", err)
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("leased HTTPS listener did not shut down after context cancellation")
+	}
+}
+
 func TestHTTPSListenerRejectsMissingIdentityAndNonLoopbackBeforeServing(t *testing.T) {
 	ctx := context.Background()
 	vault, _, _ := newLocalTLSVault(t, "listener-guard")

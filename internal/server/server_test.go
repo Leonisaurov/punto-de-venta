@@ -98,6 +98,59 @@ func TestServeGracefulShutdownWaitsForActiveRequest(t *testing.T) {
 	}
 }
 
+func TestServeWaitsForHandlersAfterShutdownDeadline(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer listener.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	requestStarted := make(chan struct{})
+	releaseRequest := make(chan struct{})
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(releaseRequest) }) }
+	defer release()
+	serveResult := make(chan error, 1)
+	go func() {
+		serveResult <- serveWithTimeout(ctx, listener, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			close(requestStarted)
+			<-releaseRequest
+		}), 10*time.Millisecond)
+	}()
+	client := &http.Client{Timeout: 2 * time.Second}
+	defer client.CloseIdleConnections()
+	go func() {
+		response, err := client.Get("http://" + listener.Addr().String())
+		if response != nil {
+			_ = response.Body.Close()
+		}
+		_ = err
+	}()
+	select {
+	case <-requestStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("request handler did not start")
+	}
+
+	cancel()
+	select {
+	case err := <-serveResult:
+		t.Fatalf("server returned while a handler was still running after forced close: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+	release()
+	select {
+	case err := <-serveResult:
+		if err == nil {
+			t.Fatal("server did not report that its graceful shutdown deadline expired")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("server did not return after the active handler drained")
+	}
+}
+
 func TestServeTLSRejectsMissingAndObsoleteConfiguration(t *testing.T) {
 	tests := []struct {
 		name   string
