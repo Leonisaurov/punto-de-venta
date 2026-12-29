@@ -75,9 +75,16 @@ async function main() {
 	});
 	const page = browserContext.pages()[0] ?? (await browserContext.newPage());
 	const pageErrors = [];
+	const apiStatuses = [];
 	const externalRequests = [];
 	const expectedOrigin = new URL(fixture.url).origin;
 	page.on("pageerror", (error) => pageErrors.push(error.message));
+	page.on("response", (response) => {
+		const url = new URL(response.url());
+		if (url.origin === expectedOrigin && url.pathname.startsWith("/api/")) {
+			apiStatuses.push(`${response.request().method()} ${url.pathname} ${response.status()}`);
+		}
+	});
 	page.on("request", (request) => {
 		if (new URL(request.url()).origin !== expectedOrigin) externalRequests.push(new URL(request.url()).origin);
 	});
@@ -92,10 +99,15 @@ async function main() {
 	assert.equal(await page.locator("#credential-id").evaluate((input) => getComputedStyle(input).outlineStyle), "solid");
 	await page.getByLabel("Identificador de acceso").fill(fixture.credential_id);
 	await page.getByLabel("Contraseña").fill("incorrect synthetic password");
+	const loginButton = page.getByRole("button", { name: "Iniciar sesión" });
+	if (!(await loginButton.isEnabled())) {
+		throw new Error(`login form is disabled; API statuses: ${apiStatuses.join(", ")}; page errors: ${pageErrors.join("; ")}`);
+	}
 	const rejectedLoginResponse = page.waitForResponse(
 		(response) => new URL(response.url()).pathname === "/api/login" && response.request().method() === "POST",
+		{ timeout: 5000 },
 	);
-	await page.getByRole("button", { name: "Iniciar sesión" }).click();
+	await loginButton.click();
 	const rejectedStatus = (await rejectedLoginResponse).status();
 	if (rejectedStatus !== 401) throw new Error(`invalid synthetic credentials returned HTTP ${rejectedStatus}`);
 	await page.getByText("No se pudo iniciar sesión. Revisa el identificador y la contraseña.").waitFor({ state: "visible" });
