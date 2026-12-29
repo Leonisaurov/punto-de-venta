@@ -67,7 +67,7 @@ jobs:
 
   qualify:
     needs: frontend-lock
-    if: needs.frontend-lock.outputs.committed == 'true'
+    if: ${{ needs['frontend-lock'].outputs.committed == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -127,7 +127,7 @@ jobs:
 
   browser-e2e:
     needs: [frontend-lock, qualify]
-    if: needs.frontend-lock.outputs.committed == 'true'
+    if: ${{ needs['frontend-lock'].outputs.committed == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     env:

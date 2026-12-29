@@ -227,6 +227,12 @@ func TestSyntheticApplicationSetupHTTPSLoginCatalogAndLogout(t *testing.T) {
 	if response.StatusCode != http.StatusOK {
 		t.Fatalf("valid synthetic login status=%d", response.StatusCode)
 	}
+	var authenticatedSession struct {
+		CSRFToken string `json:"csrf_token"`
+	}
+	if err := json.Unmarshal(body, &authenticatedSession); err != nil || authenticatedSession.CSRFToken == "" {
+		t.Fatal("authenticated login did not return its session-bound CSRF token")
+	}
 	cookies := response.Cookies()
 	if len(cookies) != 1 || cookies[0].Name != "__Host-pvd_session" || !cookies[0].Secure || !cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteStrictMode || cookies[0].Path != "/" || cookies[0].Domain != "" {
 		t.Fatalf("session cookie attributes are invalid: count=%d", len(cookies))
@@ -267,7 +273,7 @@ func TestSyntheticApplicationSetupHTTPSLoginCatalogAndLogout(t *testing.T) {
 	if !foundExactPrice {
 		t.Fatalf("catalog did not return the exact persisted fictitious price: %+v", catalog.Products)
 	}
-	response, _ = syntheticRequest(t, client, http.MethodPost, running.URL+"/api/catalog/products", []byte(`{}`), running.URL, csrf.Token, "")
+	response, _ = syntheticRequest(t, client, http.MethodPost, running.URL+"/api/catalog/products", []byte(`{}`), running.URL, authenticatedSession.CSRFToken, "")
 	if response.StatusCode != http.StatusNotFound && response.StatusCode != http.StatusMethodNotAllowed {
 		t.Fatalf("unauthorized catalog mutation route returned status %d", response.StatusCode)
 	}
@@ -275,7 +281,7 @@ func TestSyntheticApplicationSetupHTTPSLoginCatalogAndLogout(t *testing.T) {
 	if response.StatusCode != http.StatusForbidden || len(jar.Cookies(target)) != 1 {
 		t.Fatalf("logout without CSRF token status/cookies = %d/%d", response.StatusCode, len(jar.Cookies(target)))
 	}
-	response, _ = syntheticRequest(t, client, http.MethodPost, running.URL+"/api/logout", nil, running.URL, csrf.Token, "")
+	response, _ = syntheticRequest(t, client, http.MethodPost, running.URL+"/api/logout", nil, running.URL, authenticatedSession.CSRFToken, "")
 	if response.StatusCode != http.StatusNoContent || len(jar.Cookies(target)) != 0 {
 		t.Fatalf("logout did not revoke and clear the session: status=%d cookies=%d", response.StatusCode, len(jar.Cookies(target)))
 	}
