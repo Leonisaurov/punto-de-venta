@@ -76,6 +76,8 @@ async function main() {
 	const page = browserContext.pages()[0] ?? (await browserContext.newPage());
 	const pageErrors = [];
 	const apiStatuses = [];
+	const failedRequests = [];
+	const browserConsoleErrors = [];
 	const externalRequests = [];
 	const expectedOrigin = new URL(fixture.url).origin;
 	page.on("pageerror", (error) => pageErrors.push(error.message));
@@ -84,6 +86,13 @@ async function main() {
 		if (url.origin === expectedOrigin && url.pathname.startsWith("/api/")) {
 			apiStatuses.push(`${response.request().method()} ${url.pathname} ${response.status()}`);
 		}
+	});
+	page.on("requestfailed", (request) => {
+		const url = new URL(request.url());
+		failedRequests.push(`${request.method()} ${url.pathname}: ${request.failure()?.errorText ?? "request failed"}`);
+	});
+	page.on("console", (message) => {
+		if (message.type() === "error") browserConsoleErrors.push(message.text());
 	});
 	page.on("request", (request) => {
 		if (new URL(request.url()).origin !== expectedOrigin) externalRequests.push(new URL(request.url()).origin);
@@ -103,12 +112,27 @@ async function main() {
 	if (!(await loginButton.isEnabled())) {
 		throw new Error(`login form is disabled; API statuses: ${apiStatuses.join(", ")}; page errors: ${pageErrors.join("; ")}`);
 	}
+	const formState = await page.locator("form").evaluate((form) => ({
+		valid: form.checkValidity(),
+		method: form.method.toUpperCase(),
+		action: new URL(form.action).pathname,
+	}));
+	if (!formState.valid || formState.method !== "POST" || formState.action !== "/api/login") {
+		throw new Error(`login form contract failed: ${JSON.stringify(formState)}`);
+	}
 	const rejectedLoginResponse = page.waitForResponse(
 		(response) => new URL(response.url()).pathname === "/api/login" && response.request().method() === "POST",
 		{ timeout: 5000 },
 	);
 	await loginButton.click();
-	const rejectedStatus = (await rejectedLoginResponse).status();
+	let rejectedStatus;
+	try {
+		rejectedStatus = (await rejectedLoginResponse).status();
+	} catch {
+		throw new Error(
+			`login request produced no response; API statuses: ${apiStatuses.join(", ")}; failed requests: ${failedRequests.join("; ")}; browser errors: ${browserConsoleErrors.join("; ")}; page errors: ${pageErrors.join("; ")}`,
+		);
+	}
 	if (rejectedStatus !== 401) throw new Error(`invalid synthetic credentials returned HTTP ${rejectedStatus}`);
 	await page.getByText("No se pudo iniciar sesión. Revisa el identificador y la contraseña.").waitFor({ state: "visible" });
 	await page.getByLabel("Contraseña").fill(fixture.password);
