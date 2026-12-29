@@ -167,6 +167,7 @@ async function main() {
 	await page.getByRole("button", { name: "Panadería" }).click();
 	await page.getByRole("heading", { name: "Concha" }).waitFor({ state: "visible" });
 	assert.equal(await page.getByRole("heading", { name: "Agua de jamaica" }).isVisible(), false);
+	await page.getByRole("button", { name: "Todos los productos" }).click();
 	const search = page.getByPlaceholder("Ej. Café de olla");
 	await search.fill("producto inexistente");
 	await page.getByText("No hay productos que coincidan con la búsqueda.").waitFor({ state: "visible" });
