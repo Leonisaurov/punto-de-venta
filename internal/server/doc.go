@@ -1,2 +1,3 @@
-// Package server manages the HTTP server lifecycle for the demo application.
+// Package server manages bounded HTTP/HTTPS serving and graceful shutdown for
+// the demo and synthetic application modes.
 package server

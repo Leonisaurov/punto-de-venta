@@ -184,6 +184,16 @@ async function main() {
 		"the mobile catalog should not overflow horizontally",
 	);
 
+	await search.fill("café");
+	await browserContext.clearCookies({ name: "__Host-pvd_session" });
+	await page.getByRole("button", { name: "Actualizar catálogo" }).click();
+	await page.getByText("La sesión terminó. Vuelve a iniciar sesión para consultar el catálogo.").waitFor({ state: "visible" });
+	await page.screenshot({ path: path.join(screenshotDirectory, "expired-session.png"), fullPage: true });
+	await page.getByLabel("Contraseña").fill(fixture.password);
+	await page.getByRole("button", { name: "Iniciar sesión" }).click();
+	await page.getByRole("heading", { name: "Catálogo" }).waitFor({ state: "visible" });
+	await page.getByRole("heading", { name: "Concha" }).waitFor({ state: "visible" });
+
 	await page.getByRole("button", { name: "Cerrar sesión" }).click();
 	await page.getByRole("heading", { name: "Iniciar sesión" }).waitFor({ state: "visible" });
 	assert.equal((await browserContext.cookies(fixture.url)).some((cookie) => cookie.name === "__Host-pvd_session"), false);

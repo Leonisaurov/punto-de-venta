@@ -1,3 +1,4 @@
 // Package localtls manages installation-bound local HTTPS trust material.
-// It is an isolated foundation and has no application or authentication caller.
+// It is composed into the synthetic app through a callback-scoped StoreLease;
+// no real-data or production caller is qualified.
 package localtls

@@ -285,6 +285,7 @@ p {
 
 .catalog-heading {
 	display: flex;
+	flex-wrap: wrap;
 	align-items: center;
 	justify-content: space-between;
 	gap: 1.5rem;
@@ -307,6 +308,12 @@ p {
 
 .logout-button {
 	flex: 0 0 auto;
+}
+
+.catalog-actions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.65rem;
 }
 
 .catalog-layout {
@@ -479,6 +486,14 @@ p {
 
 	.catalog-page {
 		padding: 1.5rem 1rem 1rem;
+	}
+
+	.catalog-actions {
+		width: 100%;
+	}
+
+	.catalog-actions button {
+		flex: 1 1 10rem;
 	}
 
 	.catalog-layout {

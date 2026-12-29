@@ -60,9 +60,9 @@ func NewEnroller(config Config) (*Enroller, error) {
 }
 
 // Enroll binds an existing actor only after explicit local confirmation and a
-// password proof generated from this unlocked Vault's own Store. The caller
-// must be a future trusted local setup boundary; request fields are not public
-// login claims, and no HTTP or remote-session attribution is accepted here.
+// password proof generated from this unlocked Vault's own Store. The current
+// caller is the attended synthetic CLI setup boundary; request fields are not
+// public login claims, and no HTTP or remote-session attribution is accepted.
 func (enroller *Enroller) Enroll(ctx context.Context, vault *keycustody.Vault, request EnrollmentRequest) error {
 	if enroller == nil || (enroller.credentialProfile != credential.CandidateOWASP19MiB && enroller.credentialProfile != credential.CandidateOWASP9MiB) {
 		return ErrInvalidConfiguration

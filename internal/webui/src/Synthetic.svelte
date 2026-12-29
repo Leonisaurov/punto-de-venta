@@ -88,6 +88,7 @@
 	async function requireLogin(expired: boolean): Promise<void> {
 		catalog = null;
 		csrfToken = "";
+		search = "";
 		selectedCategoryID = "";
 		sessionExpired = expired;
 		view = "login";
@@ -337,9 +338,14 @@
 					<h1>Catálogo</h1>
 					<p>Consulta de productos · solo lectura</p>
 				</div>
-				<button class="secondary-button logout-button" type="button" onclick={logout} disabled={busy}>
-					Cerrar sesión
-				</button>
+				<div class="catalog-actions">
+					<button class="secondary-button" type="button" onclick={loadCatalog} disabled={catalogLoading || busy}>
+						{catalogLoading ? "Actualizando…" : "Actualizar catálogo"}
+					</button>
+					<button class="secondary-button logout-button" type="button" onclick={logout} disabled={busy}>
+						Cerrar sesión
+					</button>
+				</div>
 			</div>
 			{#if logoutError}
 				<p class="error-message" role="alert">{logoutError}</p>

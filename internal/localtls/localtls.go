@@ -1,6 +1,6 @@
 // Package localtls stores an installation-bound TLS authority in the
-// encrypted Vault database. It is not connected to application startup,
-// authentication, business routes, or a live LAN listener.
+// encrypted Vault database. The synthetic app uses ServeWithLease for loopback
+// HTTPS; no real-data or production caller is qualified.
 package localtls
 
 import (
