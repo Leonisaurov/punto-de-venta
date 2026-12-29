@@ -365,7 +365,7 @@ func TestConcurrentBindingTransactionsCommitAtMostOneOwnerAndAudit(t *testing.T)
 		if succeeded != 1 {
 			return fmt.Errorf("concurrent successful bindings = %d; want exactly one", succeeded)
 		}
-		return store.Transaction(ctx, func(tx *sql.Tx) error {
+		return lease.Transaction(ctx, func(tx *sql.Tx) error {
 			var bindingCount, auditCount int
 			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM installation_owner_bindings`).Scan(&bindingCount); err != nil {
 				return err
