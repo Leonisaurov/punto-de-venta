@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 )
 
@@ -36,6 +37,10 @@ func Run(ctx context.Context, address string, handler http.Handler) error {
 }
 
 func Serve(ctx context.Context, listener net.Listener, handler http.Handler) error {
+	return serveWithTimeout(ctx, listener, handler, shutdownTimeout)
+}
+
+func serveWithTimeout(ctx context.Context, listener net.Listener, handler http.Handler, timeout time.Duration) error {
 	if ctx == nil {
 		return errors.New("se requiere un contexto HTTP")
 	}
@@ -45,12 +50,18 @@ func Serve(ctx context.Context, listener net.Listener, handler http.Handler) err
 	if handler == nil {
 		return errors.New("se requiere un handler HTTP")
 	}
+	if timeout <= 0 {
+		return errors.New("se requiere un plazo de cierre HTTP positivo")
+	}
 
+	tracked := newRequestTracker(handler)
 	server := &http.Server{
-		Handler:           handler,
+		Handler:           tracked,
+		ReadTimeout:       15 * time.Second,
 		ReadHeaderTimeout: 5 * time.Second,
+		WriteTimeout:      30 * time.Second,
 		IdleTimeout:       30 * time.Second,
-		MaxHeaderBytes:    1 << 20,
+		MaxHeaderBytes:    32 << 10,
 	}
 	serveResult := make(chan error, 1)
 	go func() {
@@ -59,37 +70,83 @@ func Serve(ctx context.Context, listener net.Listener, handler http.Handler) err
 
 	select {
 	case err := <-serveResult:
-		if errors.Is(err, http.ErrServerClosed) {
-			return nil
-		}
-		if err != nil {
-			return fmt.Errorf("error al servir HTTP: %w", err)
-		}
-		return nil
+		return stopAndDrain(server, tracked, serveResult, err, true, timeout)
 	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
-		defer cancel()
+		return stopAndDrain(server, tracked, serveResult, nil, false, timeout)
+	}
+}
 
-		if err := server.Shutdown(shutdownCtx); err != nil {
-			_ = server.Close()
-			serveErr := <-serveResult
-			if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
-				return errors.Join(
-					fmt.Errorf("no se pudo cerrar el servidor HTTP de forma gradual: %w", err),
-					fmt.Errorf("error al servir HTTP: %w", serveErr),
-				)
-			}
-			return fmt.Errorf("no se pudo cerrar el servidor HTTP de forma gradual: %w", err)
-		}
+func stopAndDrain(server *http.Server, tracked *requestTracker, serveResult <-chan error, serveErr error, serveFinished bool, timeout time.Duration) error {
+	tracked.stop()
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	shutdownErr := server.Shutdown(shutdownCtx)
+	cancel()
+	var closeErr error
+	if shutdownErr != nil {
+		closeErr = server.Close()
+	}
+	if !serveFinished {
+		serveErr = <-serveResult
+	}
+	tracked.wait()
+	var result []error
+	if shutdownErr != nil {
+		result = append(result, fmt.Errorf("no se pudo cerrar el servidor HTTP de forma gradual: %w", shutdownErr))
+	}
+	if closeErr != nil {
+		result = append(result, fmt.Errorf("no se pudo cerrar el servidor HTTP: %w", closeErr))
+	}
+	if serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
+		result = append(result, fmt.Errorf("error al servir HTTP: %w", serveErr))
+	}
+	return errors.Join(result...)
+}
 
-		err := <-serveResult
-		if errors.Is(err, http.ErrServerClosed) {
-			return nil
+type requestTracker struct {
+	mu      sync.Mutex
+	cond    *sync.Cond
+	handler http.Handler
+	active  int
+	stopped bool
+}
+
+func newRequestTracker(handler http.Handler) *requestTracker {
+	tracker := &requestTracker{handler: handler}
+	tracker.cond = sync.NewCond(&tracker.mu)
+	return tracker
+}
+
+func (tracker *requestTracker) ServeHTTP(w http.ResponseWriter, request *http.Request) {
+	tracker.mu.Lock()
+	if tracker.stopped {
+		tracker.mu.Unlock()
+		http.Error(w, "servidor en cierre", http.StatusServiceUnavailable)
+		return
+	}
+	tracker.active++
+	tracker.mu.Unlock()
+	defer func() {
+		tracker.mu.Lock()
+		tracker.active--
+		if tracker.active == 0 {
+			tracker.cond.Broadcast()
 		}
-		if err != nil {
-			return fmt.Errorf("error al servir HTTP: %w", err)
-		}
-		return nil
+		tracker.mu.Unlock()
+	}()
+	tracker.handler.ServeHTTP(w, request)
+}
+
+func (tracker *requestTracker) stop() {
+	tracker.mu.Lock()
+	tracker.stopped = true
+	tracker.mu.Unlock()
+}
+
+func (tracker *requestTracker) wait() {
+	tracker.mu.Lock()
+	defer tracker.mu.Unlock()
+	for tracker.active > 0 {
+		tracker.cond.Wait()
 	}
 }
 

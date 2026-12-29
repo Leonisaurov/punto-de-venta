@@ -218,6 +218,37 @@ func Serve(ctx context.Context, vault *keycustody.Vault, listener net.Listener, 
 	if err != nil {
 		return err
 	}
+	return serveIdentity(ctx, listener, handler, record)
+}
+
+// ServeWithLease starts HTTPS from certificate material read through the
+// caller's active Vault lease. The lease must remain active until ServeWithLease
+// returns, and the caller must release it before locking the Vault.
+func ServeWithLease(ctx context.Context, lease *keycustody.StoreLease, listener net.Listener, handler http.Handler) error {
+	if err := validateContext(ctx); err != nil {
+		return err
+	}
+	if !isLoopbackListener(listener) {
+		return ErrLoopbackOnly
+	}
+	if lease == nil {
+		return keycustody.ErrStoreLeaseExpired
+	}
+	installationID, err := lease.InstallationID()
+	if err != nil {
+		return mapStoreError(ctx, err)
+	}
+	if len(installationID) != 32 {
+		return ErrInvalidIdentity
+	}
+	record, err := readIdentityWithLease(ctx, lease, installationID)
+	if err != nil {
+		return err
+	}
+	return serveIdentity(ctx, listener, handler, record)
+}
+
+func serveIdentity(ctx context.Context, listener net.Listener, handler http.Handler, record tlsRecord) error {
 	defer record.clearPrivateMaterial()
 	pair, err := validateRecord(record, time.Now().UTC(), true)
 	if err != nil {
@@ -471,20 +502,9 @@ func readIdentity(ctx context.Context, vault *keycustody.Vault, installationID s
 	var record tlsRecord
 	err := vault.WithStore(func(store *storage.Store) error {
 		return store.Transaction(ctx, func(tx *sql.Tx) error {
-			err := tx.QueryRowContext(ctx, `SELECT installation_id, format_version, ca_certificate_der, ca_private_key_der, server_certificate_der, server_private_key_der
-				FROM installation_tls_authorities WHERE installation_id = ?`, installationID).Scan(
-				&record.installationID, &record.formatVersion, &record.caCertificate, &record.caPrivateKey, &record.serverCertificate, &record.serverPrivateKey)
-			if !errors.Is(err, sql.ErrNoRows) {
-				return err
-			}
-			var count int
-			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM installation_tls_authorities`).Scan(&count); err != nil {
-				return err
-			}
-			if count == 0 {
-				return ErrNotInitialized
-			}
-			return ErrInstallationMismatch
+			var err error
+			record, err = readIdentityTx(ctx, tx, installationID)
+			return err
 		})
 	})
 	if err != nil {
@@ -492,6 +512,51 @@ func readIdentity(ctx context.Context, vault *keycustody.Vault, installationID s
 		return tlsRecord{}, mapStoreError(ctx, err)
 	}
 	return record, nil
+}
+
+func readIdentityWithLease(ctx context.Context, lease *keycustody.StoreLease, installationID string) (tlsRecord, error) {
+	if err := validateContext(ctx); err != nil {
+		return tlsRecord{}, err
+	}
+	var record tlsRecord
+	err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+		var err error
+		record, err = readIdentityTx(ctx, tx, installationID)
+		return err
+	})
+	if err != nil {
+		record.clearPrivateMaterial()
+		return tlsRecord{}, mapStoreError(ctx, err)
+	}
+	return record, nil
+}
+
+func readIdentityTx(ctx context.Context, tx *sql.Tx, installationID string) (tlsRecord, error) {
+	if err := validateContext(ctx); err != nil {
+		return tlsRecord{}, err
+	}
+	if tx == nil || len(installationID) != 32 {
+		return tlsRecord{}, ErrInvalidIdentity
+	}
+	var record tlsRecord
+	err := tx.QueryRowContext(ctx, `SELECT installation_id, format_version, ca_certificate_der, ca_private_key_der, server_certificate_der, server_private_key_der
+		FROM installation_tls_authorities WHERE installation_id = ?`, installationID).Scan(
+		&record.installationID, &record.formatVersion, &record.caCertificate, &record.caPrivateKey, &record.serverCertificate, &record.serverPrivateKey)
+	if !errors.Is(err, sql.ErrNoRows) {
+		if err != nil {
+			record.clearPrivateMaterial()
+			return tlsRecord{}, err
+		}
+		return record, nil
+	}
+	var count int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM installation_tls_authorities`).Scan(&count); err != nil {
+		return tlsRecord{}, err
+	}
+	if count == 0 {
+		return tlsRecord{}, ErrNotInitialized
+	}
+	return tlsRecord{}, ErrInstallationMismatch
 }
 
 func currentInstallationID(ctx context.Context, vault *keycustody.Vault) (string, error) {
@@ -532,7 +597,7 @@ func mapStoreError(ctx context.Context, err error) error {
 	}
 	for _, known := range []error{
 		ErrNotInitialized, ErrInstallationMismatch, ErrAlreadyInitialized, ErrConcurrentChange,
-		keycustody.ErrLocked,
+		keycustody.ErrLocked, keycustody.ErrStoreLeaseExpired,
 	} {
 		if errors.Is(err, known) {
 			return known
