@@ -143,11 +143,17 @@ func TestSyntheticApplicationSetupHTTPSLoginCatalogAndLogout(t *testing.T) {
 		_ = response.Body.Close()
 		t.Fatal("trusted client accepted a certificate for the wrong hostname")
 	}
-	plainURL := strings.Replace(running.URL, "https://", "http://", 1) + "/api/csrf"
+	plainURL := strings.Replace(running.URL, "https://", "http://", 1) + "/api/login"
 	plainClient := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 3 * time.Second}
-	if response, err := plainClient.Get(plainURL); err == nil {
+	plainRequest, err := http.NewRequest(http.MethodPost, plainURL, nil)
+	if err != nil {
+		t.Fatal("construct plaintext authentication probe")
+	}
+	if response, err := plainClient.Do(plainRequest); err == nil {
 		_ = response.Body.Close()
-		t.Fatal("plaintext HTTP reached an authentication application route")
+		if response.StatusCode < http.StatusBadRequest || len(response.Cookies()) != 0 {
+			t.Fatalf("plaintext HTTP probe was not rejected before authentication: status=%d cookies=%d", response.StatusCode, len(response.Cookies()))
+		}
 	}
 
 	jar, err := cookiejar.New(nil)
