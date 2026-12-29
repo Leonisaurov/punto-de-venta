@@ -116,6 +116,17 @@ async function main() {
 		valid: form.checkValidity(),
 		method: form.method.toUpperCase(),
 		action: new URL(form.action).pathname,
+		fields: Array.from(form.elements).flatMap((element) => {
+			if (!(element instanceof HTMLInputElement)) return [];
+			return [{
+				name: element.name,
+				valid: element.validity.valid,
+				valueLength: element.value.length,
+				valueMissing: element.validity.valueMissing,
+				patternMismatch: element.validity.patternMismatch,
+				tooLong: element.validity.tooLong,
+			}];
+		}),
 	}));
 	if (!formState.valid || formState.method !== "POST" || formState.action !== "/api/login") {
 		throw new Error(`login form contract failed: ${JSON.stringify(formState)}`);
