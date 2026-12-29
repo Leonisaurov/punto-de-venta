@@ -59,11 +59,10 @@ func run() (runErr error) {
 			return err
 		}
 	}
-	info, err := application.InitializeSynthetic(ctx, app.SyntheticSetup{
+	if _, err := application.InitializeSynthetic(ctx, app.SyntheticSetup{
 		StoragePassphrase: storagePassphrase, ActorPassword: actorPassword, ConfirmInitialization: true,
 		ConfirmOwnerEnrollment: func(app.SyntheticInfo) (bool, error) { return true, nil },
-	})
-	if err != nil {
+	}); err != nil {
 		return err
 	}
 	return application.RunWithReady(ctx, func(info app.SyntheticInfo) error {

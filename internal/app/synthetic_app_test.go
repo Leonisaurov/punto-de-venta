@@ -160,7 +160,7 @@ func TestSyntheticApplicationSetupHTTPSLoginCatalogAndLogout(t *testing.T) {
 		Timeout:   5 * time.Second,
 	}
 	homeResponse, homeBody := syntheticRequest(t, client, http.MethodGet, running.URL+"/", nil, "", "", "")
-	if homeResponse.StatusCode != http.StatusOK || !strings.Contains(homeBody, "entorno sintético") || homeResponse.Header.Get("Content-Security-Policy") == "" {
+	if homeResponse.StatusCode != http.StatusOK || !bytes.Contains(homeBody, []byte("entorno sintético")) || homeResponse.Header.Get("Content-Security-Policy") == "" {
 		t.Fatalf("synthetic application entry response status/headers/body = %d/%v/%s", homeResponse.StatusCode, homeResponse.Header, homeBody)
 	}
 	alternateEntry, _ := syntheticRequest(t, client, http.MethodGet, running.URL+"/synthetic.html", nil, "", "", "")
