@@ -114,6 +114,12 @@ The portable restore flow creates a new installation ID and keys while copying l
 
 TLS key custody inherits the current Adiantum confidentiality-only model. Active-page tampering/replay, a compromised unlocked host, malicious administrator access, and memory inspection are not prevented. CA signing material is parsed only for identity operations and cleared best-effort before the HTTPS listener starts. The listener retains its current server leaf key in memory until shutdown; callers must stop it before Vault lock or certificate rotation, and this ordering is not enforced by an application integration. Neither this slice nor a successful hosted handshake qualifies production TLS, physical platform trust, or guaranteed memory erasure.
 
+## Phase 1C.3C-B — owner-binding persistence
+
+Schema v6 stores the installation owner actor reference and non-secret enrollment evidence inside the existing encrypted SQLite database; authenticated backups therefore preserve this row with the rest of the logical database. On portable restore, keycustody creates a fresh installation ID while the inherited owner row remains bound to its source ID. The C-B resolver and enrollment path reject that mismatch; they do not erase or rebind the row, so restore remains without usable owner authority until a separately reviewed attended recovery/rebinding flow exists.
+
+This row is application authorization metadata, not a cryptographic signature over database contents. The existing conditional Adiantum model does not detect hostile active-page edits or anti-rollback, and trusted in-process SQL writers or a compromised unlocked host can alter application rows. No production owner credential, real-data path, or app/HTTP caller was added; do not describe the schema constraints as protection against an unlocked-process compromise.
+
 ## Adoption-readiness matrix
 
 | Requirement | Evidence now | Limitation / block | Proposed resolution and owner input |
