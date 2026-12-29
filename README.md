@@ -25,6 +25,22 @@ El servidor escucha por defecto en `127.0.0.1:8080` y expone:
 
 Este servidor usa HTTP sin TLS solo en modo demo y loopback. La interfaz muestra el estado real de `/healthz` y la versión de `/version`; no implementa usuarios, permisos, ventas, persistencia, SQLite, cifrado ni facturación. No uses datos reales ni lo expongas a la red. No existe un modo de producción ni un fallback de almacenamiento en texto claro.
 
+## Modo sintético interactivo
+
+Este modo crea una instalación cifrada nueva dentro de un directorio temporal generado, configura un actor ficticio con permiso explícito `catalog.read`, enlaza el primer propietario mediante confirmación atendida y sirve solo HTTPS en `127.0.0.1`. Nunca abre el directorio `data` persistente ni acepta una base existente. No uses datos reales.
+
+Desde la raíz, compila los activos y arranca la aplicación con una sola invocación reproducible:
+
+```sh
+(cd internal/webui && npm ci && npm run build) && go run ./cmd/punto -mode=synthetic -listen 127.0.0.1:8443
+```
+
+Confirma `CREAR`, introduce sin eco la frase de almacenamiento dos veces y una contraseña sintética distinta dos veces. La CLI muestra los IDs del actor creado y pide `VINCULAR` para confirmar que ese actor será el primer propietario. Guarda la ruta local del certificado raíz y compara su huella SHA-256 mostrada por la CLI; importa y confía manualmente esa raíz en el navegador antes de escribir la contraseña de acceso. No aceptes avisos de certificado ni instales certificados automáticamente. En Firefox, importa el archivo desde Privacidad y seguridad → Certificados → Ver certificados → Autoridades y confirma la confianza para identificar sitios web. Otros sistemas requieren su propio procedimiento manual; Android/iPadOS físicos no están cualificados.
+
+La CLI imprime la URL `https://127.0.0.1:8443` cuando el listener está listo. Cada ejecución crea una instalación y una CA nuevas, por lo que tendrás que repetir la confianza manual del certificado raíz. En la pantalla de acceso usa el identificador de acceso mostrado y la contraseña que creaste; el catálogo ficticio se consulta desde la base cifrada y solo admite lectura. Pulsa `Ctrl+C` para detener el servidor, drenar las solicitudes, cerrar sesiones/Vault y eliminar el directorio temporal que creó esta ejecución. Si el proceso termina abruptamente, puede quedar un directorio sintético cifrado en el temporal del sistema; nunca se limpia ningún directorio ajeno.
+
+Este es un entorno de desarrollo sintético, no producción: no habilita LAN, datos reales, administración de roles, ventas, recuperación de propietario ni confianza automática. El demo HTTP sigue separado y no ofrece rutas de login, sesión o catálogo.
+
 ## Construir la aplicación
 
 Node.js y npm solo se necesitan para validar y compilar el frontend durante el desarrollo. Desde la raíz del repositorio:

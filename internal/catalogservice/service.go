@@ -593,6 +593,8 @@ func writeMutationRecords(ctx context.Context, tx *sql.Tx, actorID catalog.ID, e
 			version = entity.Version
 		case productSnapshot:
 			version = entity.Version
+		case syntheticCatalogSeedSnapshot:
+			version = entity.Version
 		}
 	}
 	if version <= 0 {

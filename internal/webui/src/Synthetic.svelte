@@ -1,0 +1,406 @@
+<script lang="ts">
+	import { onMount } from "svelte";
+
+	type Category = { id: string; name: string };
+	type Product = {
+		id: string;
+		name: string;
+		category_id: string;
+		price: string;
+		currency: string;
+		active: boolean;
+	};
+	type Catalog = { categories: Category[]; products: Product[] };
+	type SessionResponse = { authenticated: true; csrf_token: string };
+	type CSRFResponse = { csrf_token: string };
+	type View = "loading" | "login" | "catalog";
+
+	let view = $state<View>("loading");
+	let catalog = $state<Catalog | null>(null);
+	let credentialID = $state("");
+	let password = $state("");
+	let csrfToken = $state("");
+	let search = $state("");
+	let selectedCategoryID = $state("");
+	let loginError = $state("");
+	let credentialsInvalid = $state(false);
+	let catalogError = $state("");
+	let pageError = $state("");
+	let logoutError = $state("");
+	let sessionExpired = $state(false);
+	let busy = $state(false);
+	let catalogLoading = $state(false);
+
+	let visibleProducts = $derived.by(() => {
+		const query = search.trim().toLocaleLowerCase("es-MX");
+		return (catalog?.products ?? []).filter((product) => {
+			const matchesCategory = selectedCategoryID === "" || product.category_id === selectedCategoryID;
+			const matchesName = query === "" || product.name.toLocaleLowerCase("es-MX").includes(query);
+			return product.active && matchesCategory && matchesName;
+		});
+	});
+
+	function isRecord(value: unknown): value is Record<string, unknown> {
+		return typeof value === "object" && value !== null;
+	}
+
+	function isSessionResponse(value: unknown): value is SessionResponse {
+		return isRecord(value) && value.authenticated === true && typeof value.csrf_token === "string" && value.csrf_token.length > 0;
+	}
+
+	function isCSRFResponse(value: unknown): value is CSRFResponse {
+		return isRecord(value) && typeof value.csrf_token === "string" && value.csrf_token.length > 0;
+	}
+
+	function isCatalogResponse(value: unknown): value is Catalog {
+		if (!isRecord(value) || !Array.isArray(value.categories) || !Array.isArray(value.products)) {
+			return false;
+		}
+		return (
+			value.categories.every(
+				(category) => isRecord(category) && typeof category.id === "string" && typeof category.name === "string",
+			) &&
+			value.products.every(
+				(product) =>
+					isRecord(product) &&
+					typeof product.id === "string" &&
+					typeof product.name === "string" &&
+					typeof product.category_id === "string" &&
+					typeof product.price === "string" &&
+					/^[A-Z]{3}$/.test(String(product.currency)) &&
+					typeof product.active === "boolean",
+			)
+		);
+	}
+
+	async function fetchBootstrapCSRF(): Promise<string> {
+		const response = await fetch("/api/csrf", { cache: "no-store", credentials: "same-origin" });
+		if (!response.ok) {
+			throw new Error("No se pudo preparar el formulario de acceso.");
+		}
+		const payload: unknown = await response.json();
+		if (!isCSRFResponse(payload)) {
+			throw new Error("La respuesta de seguridad no es válida.");
+		}
+		return payload.csrf_token;
+	}
+
+	async function requireLogin(expired: boolean): Promise<void> {
+		catalog = null;
+		csrfToken = "";
+		selectedCategoryID = "";
+		sessionExpired = expired;
+		view = "login";
+		try {
+			csrfToken = await fetchBootstrapCSRF();
+			pageError = "";
+		} catch {
+			pageError = "No se pudo conectar con la aplicación local. Comprueba que siga abierta y vuelve a intentar.";
+		}
+	}
+
+	async function loadCatalog(): Promise<void> {
+		catalogLoading = true;
+		catalogError = "";
+		try {
+			const response = await fetch("/api/catalog", { cache: "no-store", credentials: "same-origin" });
+			if (response.status === 401) {
+				await requireLogin(true);
+				return;
+			}
+			if (response.status === 403) {
+				catalogError = "Tu cuenta no tiene permiso para consultar el catálogo.";
+				return;
+			}
+			if (!response.ok) {
+				throw new Error("No se pudo cargar el catálogo.");
+			}
+			const payload: unknown = await response.json();
+			if (!isCatalogResponse(payload)) {
+				throw new Error("La respuesta del catálogo no es válida.");
+			}
+			catalog = payload;
+			if (!catalog.categories.some((category) => category.id === selectedCategoryID)) {
+				selectedCategoryID = "";
+			}
+		} catch {
+			catalogError = "No se pudo cargar el catálogo. Comprueba la conexión e inténtalo de nuevo.";
+		} finally {
+			catalogLoading = false;
+		}
+	}
+
+	async function bootstrap(isActive: () => boolean): Promise<void> {
+		try {
+			const response = await fetch("/api/session", { cache: "no-store", credentials: "same-origin" });
+			if (!isActive()) return;
+			if (response.status === 401) {
+				await requireLogin(false);
+				return;
+			}
+			if (!response.ok) {
+				throw new Error("No se pudo validar la sesión.");
+			}
+			const payload: unknown = await response.json();
+			if (!isSessionResponse(payload)) {
+				throw new Error("La respuesta de sesión no es válida.");
+			}
+			csrfToken = payload.csrf_token;
+			await loadCatalog();
+			if (isActive() && view === "loading") {
+				view = "catalog";
+			}
+		} catch {
+			if (isActive()) {
+				pageError = "No se pudo conectar con la aplicación local. Comprueba que siga abierta y vuelve a intentar.";
+				view = "login";
+			}
+		}
+	}
+
+	onMount(() => {
+		let active = true;
+		void bootstrap(() => active);
+		return () => {
+			active = false;
+		};
+	});
+
+	async function submitLogin(event: SubmitEvent): Promise<void> {
+		event.preventDefault();
+		if (busy || csrfToken === "") return;
+		busy = true;
+		loginError = "";
+		credentialsInvalid = false;
+		pageError = "";
+		try {
+			const response = await fetch("/api/login", {
+				method: "POST",
+				credentials: "same-origin",
+				cache: "no-store",
+				headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
+				body: JSON.stringify({ credential_id: credentialID.trim(), password }),
+			});
+			password = "";
+			if (response.status === 401) {
+				loginError = "No se pudo iniciar sesión. Revisa el identificador y la contraseña.";
+				credentialsInvalid = true;
+				return;
+			}
+			if (response.status === 503) {
+				loginError = "El acceso está temporalmente ocupado. Espera un momento e inténtalo de nuevo.";
+				return;
+			}
+			if (!response.ok) {
+				throw new Error("No se pudo completar el inicio de sesión.");
+			}
+			const payload: unknown = await response.json();
+			if (!isSessionResponse(payload)) {
+				throw new Error("La respuesta de sesión no es válida.");
+			}
+			csrfToken = payload.csrf_token;
+			sessionExpired = false;
+			view = "loading";
+			await loadCatalog();
+			if (view === "loading") view = "catalog";
+		} catch {
+			password = "";
+			loginError = "No se pudo conectar con la aplicación local. Inténtalo de nuevo.";
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function logout(): Promise<void> {
+		if (busy || csrfToken === "") return;
+		busy = true;
+		logoutError = "";
+		try {
+			const response = await fetch("/api/logout", {
+				method: "POST",
+				credentials: "same-origin",
+				cache: "no-store",
+				headers: { "X-CSRF-Token": csrfToken },
+			});
+			if (response.status !== 204) {
+				throw new Error("No se pudo cerrar la sesión.");
+			}
+			credentialID = "";
+			password = "";
+			csrfToken = "";
+			catalog = null;
+			search = "";
+			selectedCategoryID = "";
+			sessionExpired = false;
+			view = "login";
+			csrfToken = await fetchBootstrapCSRF();
+		} catch {
+			if (view === "login") {
+				pageError = "La sesión se cerró, pero no se pudo preparar otro inicio de sesión. Comprueba la conexión y vuelve a intentar.";
+			} else {
+				logoutError = "No se pudo cerrar la sesión. Comprueba la conexión e inténtalo de nuevo.";
+			}
+		} finally {
+			busy = false;
+		}
+	}
+</script>
+
+<div class="synthetic-app">
+	<header class="app-header">
+		<a class="brand" href="/" aria-label="Punto de Venta, inicio">
+			<span class="brand-mark" aria-hidden="true">PV</span>
+			<span>Punto de Venta</span>
+		</a>
+		<p class="environment">Entorno sintético · datos ficticios</p>
+	</header>
+
+	{#if view === "loading"}
+		<main class="loading-screen" aria-busy="true">
+			<p role="status">Comprobando la sesión y el catálogo…</p>
+		</main>
+	{:else if view === "login"}
+		<main class="login-page">
+			<section class="login-introduction" aria-labelledby="login-title">
+				<h1 id="login-title">Consulta el catálogo local</h1>
+				<p>Inicia sesión con el actor sintético creado durante la configuración atendida.</p>
+				<p class="synthetic-notice">Este entorno usa datos ficticios temporales. No introduzcas datos reales.</p>
+			</section>
+			<section class="login-panel" aria-labelledby="login-form-title">
+				<h2 id="login-form-title">Iniciar sesión</h2>
+				{#if sessionExpired}
+					<p class="notice" role="status">La sesión terminó. Vuelve a iniciar sesión para consultar el catálogo.</p>
+				{/if}
+				{#if pageError}
+					<p class="error-message" role="alert">{pageError}</p>
+					<button class="secondary-button retry-button" type="button" onclick={() => bootstrap(() => true)}>
+						Reintentar conexión
+					</button>
+				{/if}
+				<form action="/api/login" method="POST" aria-labelledby="login-form-title" onsubmit={submitLogin}>
+					<label for="credential-id">Identificador de acceso</label>
+					<input
+						id="credential-id"
+						name="username"
+						type="text"
+						autocomplete="username"
+						inputmode="text"
+						autocorrect="off"
+						autocapitalize="none"
+						enterkeyhint="next"
+						maxlength="32"
+						pattern="[0-9a-f]{32}"
+						spellcheck="false"
+						aria-invalid={credentialsInvalid ? "true" : undefined}
+						aria-describedby={credentialsInvalid ? "login-error" : undefined}
+						oninput={() => {
+							loginError = "";
+							credentialsInvalid = false;
+						}}
+						required
+						bind:value={credentialID}
+					/>
+					<label for="actor-password">Contraseña</label>
+					<input
+						id="actor-password"
+						name="password"
+						type="password"
+						autocomplete="current-password"
+						enterkeyhint="go"
+						aria-invalid={credentialsInvalid ? "true" : undefined}
+						aria-describedby={credentialsInvalid ? "login-error" : undefined}
+						oninput={() => {
+							loginError = "";
+							credentialsInvalid = false;
+						}}
+						required
+						bind:value={password}
+					/>
+					{#if loginError}
+						<p id="login-error" class="error-message" role="alert">{loginError}</p>
+					{/if}
+					<button class="primary-button" type="submit" disabled={busy || csrfToken === ""}>
+						{busy ? "Verificando…" : "Iniciar sesión"}
+					</button>
+				</form>
+			</section>
+		</main>
+	{:else}
+		<main class="catalog-page">
+			<div class="catalog-heading">
+				<div>
+					<h1>Catálogo</h1>
+					<p>Consulta de productos · solo lectura</p>
+				</div>
+				<button class="secondary-button logout-button" type="button" onclick={logout} disabled={busy}>
+					Cerrar sesión
+				</button>
+			</div>
+			{#if logoutError}
+				<p class="error-message" role="alert">{logoutError}</p>
+			{/if}
+			<div class="catalog-layout">
+				<aside class="category-panel" aria-label="Filtros del catálogo">
+					<h2>Categorías</h2>
+					<div class="category-list" role="group" aria-label="Seleccionar categoría">
+						<button
+							class:selected={selectedCategoryID === ""}
+							aria-pressed={selectedCategoryID === ""}
+							type="button"
+							onclick={() => (selectedCategoryID = "")}
+						>
+							Todos los productos
+						</button>
+						{#each catalog?.categories ?? [] as category (category.id)}
+							<button
+								class:selected={selectedCategoryID === category.id}
+								aria-pressed={selectedCategoryID === category.id}
+								type="button"
+								onclick={() => (selectedCategoryID = category.id)}
+							>
+								{category.name}
+							</button>
+						{/each}
+					</div>
+				</aside>
+				<section class="products-section" aria-labelledby="products-title">
+					<div class="products-toolbar">
+						<h2 id="products-title">Productos</h2>
+						<search class="search-field" aria-label="Buscar productos">
+							<label for="product-search">Buscar por nombre</label>
+							<input id="product-search" name="product-search" type="search" autocomplete="off" enterkeyhint="search" placeholder="Ej. Café de olla" bind:value={search} />
+						</search>
+					</div>
+					{#if !catalogLoading && !catalogError && visibleProducts.length > 0}
+						<p class="result-count" role="status">{visibleProducts.length} {visibleProducts.length === 1 ? "producto" : "productos"}</p>
+					{/if}
+					{#if catalogLoading}
+						<p class="inline-status" role="status">Cargando productos…</p>
+					{:else if catalogError}
+						<div class="empty-state" role="alert">
+							<p>{catalogError}</p>
+							<button class="secondary-button" type="button" onclick={loadCatalog}>Volver a intentar</button>
+						</div>
+					{:else if visibleProducts.length === 0}
+						<p class="empty-state" role="status">
+							{search.trim() ? "No hay productos que coincidan con la búsqueda." : "Esta categoría todavía no tiene productos activos."}
+						</p>
+					{:else}
+						<ul class="product-list" role="list">
+							{#each visibleProducts as product (product.id)}
+								<li class="product-row">
+									<div class="product-description">
+										<h3>{product.name}</h3>
+										<p>{catalog?.categories.find((category) => category.id === product.category_id)?.name ?? "Sin categoría"}</p>
+									</div>
+									<p class="product-price"><span>{product.currency}</span> {product.price}</p>
+								</li>
+							{/each}
+						</ul>
+					{/if}
+				</section>
+			</div>
+			<p class="synthetic-notice catalog-notice">Datos ficticios y temporales. No introduzcas datos reales.</p>
+		</main>
+	{/if}
+</div>

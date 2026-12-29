@@ -27,6 +27,7 @@ const (
 var (
 	ErrInvalidConfig               = errors.New("authentication configuration is invalid")
 	ErrAuthenticationBusy          = errors.New("authentication is temporarily unavailable")
+	ErrCSRFInvalid                 = errors.New("request verification failed")
 	ErrServiceClosed               = errors.New("authentication service is closed")
 	processAuthenticationAdmission = &admission{
 		accepted: make(chan struct{}, maxAuthenticationKDFs+maxProcessQueuedKDFs),
@@ -189,6 +190,29 @@ func (service *Service) Login(ctx context.Context, credentialID credential.Crede
 	}
 	result = attemptSucceeded
 	return token, nil
+}
+
+// LoginWithCSRF returns a session-bound request token for browser clients. The
+// session token remains separate and must only be sent in an HttpOnly cookie.
+func (service *Service) LoginWithCSRF(ctx context.Context, credentialID credential.CredentialID, password string, options SessionOptions) (SessionToken, string, error) {
+	token, err := service.Login(ctx, credentialID, password, options)
+	if err != nil {
+		return "", "", err
+	}
+	if err := ctx.Err(); err != nil {
+		service.RevokeSession(token)
+		return "", "", err
+	}
+	csrfToken, err := service.SessionCSRFToken(token)
+	if err != nil {
+		service.RevokeSession(token)
+		return "", "", ErrSessionInvalid
+	}
+	if err := ctx.Err(); err != nil {
+		service.RevokeSession(token)
+		return "", "", err
+	}
+	return token, csrfToken, nil
 }
 
 func (service *Service) validateSessionOptions(options SessionOptions) error {

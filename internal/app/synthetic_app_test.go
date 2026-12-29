@@ -190,6 +190,7 @@ func TestSyntheticApplicationSetupHTTPSLoginCatalogAndLogout(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	wrongPortOrigin := strings.TrimSuffix(running.URL, target.Port()) + "1"
 	for _, test := range []struct {
 		name   string
 		origin string
@@ -198,6 +199,7 @@ func TestSyntheticApplicationSetupHTTPSLoginCatalogAndLogout(t *testing.T) {
 		{name: "missing origin", csrf: csrf.Token},
 		{name: "foreign origin", origin: "https://attacker.invalid", csrf: csrf.Token},
 		{name: "opaque null origin", origin: "null", csrf: csrf.Token},
+		{name: "same host wrong port", origin: wrongPortOrigin, csrf: csrf.Token},
 		{name: "missing csrf", origin: running.URL},
 	} {
 		t.Run(test.name, func(t *testing.T) {

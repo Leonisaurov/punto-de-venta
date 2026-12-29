@@ -1,0 +1,157 @@
+import assert from "node:assert/strict";
+import { spawn, execFileSync } from "node:child_process";
+import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { firefox } from "playwright";
+
+const fixtureBinary = process.env.PVD_SYNTHETIC_FIXTURE_BINARY;
+const screenshotDirectory = process.env.PVD_E2E_SCREENSHOTS;
+assert.ok(fixtureBinary, "synthetic fixture binary path is required");
+assert.ok(screenshotDirectory, "browser screenshot directory is required");
+
+const fixtureProcess = spawn(fixtureBinary, [], { stdio: ["ignore", "pipe", "inherit"] });
+let browserContext;
+let profileDirectory;
+
+function waitForFixture(processHandle) {
+	return new Promise((resolve, reject) => {
+		let output = "";
+		let ready = false;
+		processHandle.stdout.on("data", (chunk) => {
+			output += chunk.toString("utf8");
+			const lineEnd = output.indexOf("\n");
+			if (lineEnd < 0 || ready) return;
+			ready = true;
+			try {
+				resolve(JSON.parse(output.slice(0, lineEnd)));
+			} catch {
+				reject(new Error("synthetic fixture returned invalid readiness data"));
+			}
+		});
+		processHandle.once("error", () => reject(new Error("synthetic fixture could not start")));
+		processHandle.once("exit", (code) => {
+			if (!ready) reject(new Error(`synthetic fixture exited before readiness (${code})`));
+		});
+	});
+}
+
+async function main() {
+	const fixture = await waitForFixture(fixtureProcess);
+	assert.match(fixture.url, /^https:\/\/127\.0\.0\.1:\d+$/);
+	assert.match(fixture.credential_id, /^[0-9a-f]{32}$/);
+	assert.ok(fixture.password.length >= 15);
+	assert.ok(fixture.root_certificate_path);
+
+	profileDirectory = mkdtempSync(path.join(os.tmpdir(), "pvd-firefox-profile-"));
+	execFileSync("certutil", ["-N", "-d", `sql:${profileDirectory}`, "--empty-password"], { stdio: "ignore" });
+	execFileSync(
+		"certutil",
+		[
+			"-A",
+			"-d",
+			`sql:${profileDirectory}`,
+			"-n",
+			"Punto de Venta synthetic CA",
+			"-t",
+			"C,,",
+			"-i",
+			fixture.root_certificate_path,
+		],
+		{ stdio: "ignore" },
+	);
+
+	mkdirSync(screenshotDirectory, { recursive: true });
+	browserContext = await firefox.launchPersistentContext(profileDirectory, {
+		headless: true,
+		ignoreHTTPSErrors: false,
+		viewport: { width: 1440, height: 900 },
+		firefoxUserPrefs: {
+			"signon.rememberSignons": false,
+			"signon.autofillForms": false,
+			"browser.shell.checkDefaultBrowser": false,
+			"toolkit.telemetry.reportingpolicy.firstRun": false,
+		},
+	});
+	const page = browserContext.pages()[0] ?? (await browserContext.newPage());
+	const pageErrors = [];
+	const externalRequests = [];
+	const expectedOrigin = new URL(fixture.url).origin;
+	page.on("pageerror", (error) => pageErrors.push(error.message));
+	page.on("request", (request) => {
+		if (new URL(request.url()).origin !== expectedOrigin) externalRequests.push(new URL(request.url()).origin);
+	});
+
+	const response = await page.goto(fixture.url, { waitUntil: "networkidle" });
+	assert.equal(response?.status(), 200, "the trusted browser should load the synthetic HTTPS page");
+	await page.getByRole("heading", { name: "Consulta el catálogo local" }).waitFor({ state: "visible" });
+	await page.screenshot({ path: path.join(screenshotDirectory, "login-screen.png"), fullPage: true });
+	await page.keyboard.press("Tab");
+	await page.keyboard.press("Tab");
+	assert.equal(await page.evaluate(() => document.activeElement?.id), "credential-id", "keyboard focus should reach the first credential field");
+	assert.equal(await page.locator("#credential-id").evaluate((input) => getComputedStyle(input).outlineStyle), "solid");
+	await page.getByLabel("Identificador de acceso").fill(fixture.credential_id);
+	await page.getByLabel("Contraseña").fill("incorrect synthetic password");
+	await page.getByRole("button", { name: "Iniciar sesión" }).click();
+	await page.getByText("No se pudo iniciar sesión. Revisa el identificador y la contraseña.").waitFor({ state: "visible" });
+	await page.getByLabel("Contraseña").fill(fixture.password);
+	await page.getByRole("button", { name: "Iniciar sesión" }).click();
+	await page.getByRole("heading", { name: "Catálogo" }).waitFor({ state: "visible" });
+	await page.getByRole("heading", { name: "Agua de jamaica" }).waitFor({ state: "visible" });
+
+	const agua = page.locator(".product-row", { hasText: "Agua de jamaica" });
+	assert.match(await agua.locator(".product-price").innerText(), /MXN\s+47\.50/);
+	const cookies = await browserContext.cookies(fixture.url);
+	const sessionCookie = cookies.find((cookie) => cookie.name === "__Host-pvd_session");
+	assert.ok(sessionCookie, "login should issue the protected session cookie");
+	assert.equal(sessionCookie.secure, true);
+	assert.equal(sessionCookie.httpOnly, true);
+	assert.equal(sessionCookie.sameSite, "Strict");
+	assert.equal(sessionCookie.path, "/");
+	assert.equal(await page.evaluate(() => document.cookie), "", "the HttpOnly session cookie must be hidden from JavaScript");
+	assert.deepEqual(await page.evaluate(() => [localStorage.length, sessionStorage.length]), [0, 0]);
+	await page.screenshot({ path: path.join(screenshotDirectory, "desktop-catalog.png"), fullPage: true });
+
+	await page.getByRole("button", { name: "Panadería" }).click();
+	await page.getByRole("heading", { name: "Concha" }).waitFor({ state: "visible" });
+	assert.equal(await page.getByRole("heading", { name: "Agua de jamaica" }).isVisible(), false);
+	const search = page.getByPlaceholder("Ej. Café de olla");
+	await search.fill("producto inexistente");
+	await page.getByText("No hay productos que coincidan con la búsqueda.").waitFor({ state: "visible" });
+	await search.fill("café");
+	await page.getByRole("heading", { name: "Café de olla" }).waitFor({ state: "visible" });
+	assert.equal(await page.getByRole("heading", { name: "Concha" }).isVisible(), false);
+	await page.getByRole("button", { name: "Todos los productos" }).click();
+	await search.fill("");
+	await page.setViewportSize({ width: 390, height: 844 });
+	await page.screenshot({ path: path.join(screenshotDirectory, "mobile-catalog.png"), fullPage: true });
+	assert.equal(
+		await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth),
+		true,
+		"the mobile catalog should not overflow horizontally",
+	);
+
+	await page.getByRole("button", { name: "Cerrar sesión" }).click();
+	await page.getByRole("heading", { name: "Iniciar sesión" }).waitFor({ state: "visible" });
+	assert.equal((await browserContext.cookies(fixture.url)).some((cookie) => cookie.name === "__Host-pvd_session"), false);
+	assert.deepEqual(pageErrors, [], "the browser should not report application errors");
+	assert.deepEqual(externalRequests, [], "the synthetic UI must not load third-party resources");
+}
+
+try {
+	await main();
+	console.log("Synthetic Firefox flow passed: trusted HTTPS, login, authorized catalog, responsive view, logout.");
+} catch (error) {
+	console.error(error instanceof Error ? error.message : "synthetic browser test failed");
+	process.exitCode = 1;
+} finally {
+	if (browserContext) await browserContext.close();
+	if (profileDirectory) rmSync(profileDirectory, { recursive: true, force: true });
+	if (fixtureProcess.pid && fixtureProcess.exitCode === null && fixtureProcess.signalCode === null) {
+		fixtureProcess.kill("SIGINT");
+		if (fixtureProcess.exitCode === null && fixtureProcess.signalCode === null) {
+			const code = await new Promise((resolve) => fixtureProcess.once("exit", resolve));
+			if (code !== 0) throw new Error(`synthetic fixture did not shut down cleanly (${code})`);
+		}
+	}
+}

@@ -1,4 +1,4 @@
-name: Phase 0B qualification
+name: Phase 1C.4 synthetic application build and smoke qualification
 
 on:
   push:
@@ -102,7 +102,7 @@ jobs:
         run: |
           GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/punto-windows-amd64.exe" ./cmd/punto
           GOOS=windows GOARCH=386 CGO_ENABLED=0 go build -trimpath -o "$RUNNER_TEMP/punto-windows-386.exe" ./cmd/punto
-      - name: Smoke test isolated Linux executable
+      - name: Smoke test isolated Linux demo executable
         run: python3 tools/ci-smoke-demo.py "$RUNNER_TEMP/punto-linux-amd64"
       - name: Report build sizes
         run: |
@@ -115,7 +115,7 @@ jobs:
           printf 'Windows amd64 executable (cross-build): %s bytes\n' "$windows_amd64_bytes"
           printf 'Windows 386 executable (cross-build): %s bytes\n' "$windows_386_bytes"
           {
-            echo '### Phase 0B build sizes'
+            echo '### Phase 1C.4 build sizes'
             echo
             echo '| Output | Bytes |'
             echo '| --- | ---: |'
@@ -124,3 +124,51 @@ jobs:
             echo "| Windows amd64 executable (cross-build) | $windows_amd64_bytes |"
             echo "| Windows 386 executable (cross-build) | $windows_386_bytes |"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  browser-e2e:
+    needs: [frontend-lock, qualify]
+    if: needs.frontend-lock.outputs.committed == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      CGO_ENABLED: '0'
+      PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/playwright-browsers
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: Install locked frontend dependencies
+        working-directory: internal/webui
+        run: npm ci --no-audit --no-fund
+      - name: Install pinned hosted browser-test tool
+        working-directory: internal/webui
+        run: npm install --no-save --no-package-lock --no-audit --no-fund playwright@1.66.1
+      - name: Build the embedded UI for the browser fixture
+        working-directory: internal/webui
+        run: npm run build
+      - name: Install Firefox and isolated NSS trust tooling
+        working-directory: internal/webui
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libnss3-tools
+          ./node_modules/.bin/playwright install --with-deps firefox
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.27.5'
+          cache: false
+      - name: Build temporary synthetic browser fixture
+        run: go build -trimpath -o "$RUNNER_TEMP/pvd-synthetic-browser-fixture" ./tools/ci-synthetic-browser
+      - name: Verify the browser login, authorized catalog, and logout flow
+        working-directory: internal/webui
+        env:
+          PVD_SYNTHETIC_FIXTURE_BINARY: ${{ runner.temp }}/pvd-synthetic-browser-fixture
+          PVD_E2E_SCREENSHOTS: ${{ runner.temp }}/pvd-synthetic-browser-screenshots
+        run: node e2e/synthetic-browser.mjs
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: phase-1c4-synthetic-browser-screenshots
+          path: ${{ runner.temp }}/pvd-synthetic-browser-screenshots
+          if-no-files-found: warn
+          retention-days: 1

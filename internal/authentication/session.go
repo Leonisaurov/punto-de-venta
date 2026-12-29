@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/base64"
 	"errors"
@@ -51,6 +52,7 @@ type sessionRecord struct {
 	inactivity   time.Duration
 	installation string
 	shiftScope   string
+	csrfToken    string
 }
 
 func (service *Service) issueSession(ctx context.Context, verified credential.VerifiedCredential, options SessionOptions) (SessionToken, error) {
@@ -87,6 +89,13 @@ func (service *Service) issueSession(ctx context.Context, verified credential.Ve
 	token := SessionToken(base64.RawURLEncoding.EncodeToString(tokenBytes[:]))
 	digest := sha256.Sum256(tokenBytes[:])
 	clear(tokenBytes[:])
+	var csrfBytes [32]byte
+	if _, err := rand.Read(csrfBytes[:]); err != nil {
+		clear(csrfBytes[:])
+		return "", ErrAuthenticationBusy
+	}
+	csrfToken := base64.RawURLEncoding.EncodeToString(csrfBytes[:])
+	clear(csrfBytes[:])
 
 	now := service.config.Now().UTC()
 	record := sessionRecord{
@@ -99,6 +108,7 @@ func (service *Service) issueSession(ctx context.Context, verified credential.Ve
 		inactivity:   options.InactivityLifetime,
 		installation: service.config.InstallationScope,
 		shiftScope:   options.ShiftScope,
+		csrfToken:    csrfToken,
 	}
 
 	service.mu.Lock()
@@ -202,6 +212,47 @@ func (service *Service) Validate(ctx context.Context, tx *sql.Tx, token SessionT
 		InstallationScope:    current.installation,
 		ShiftScope:           current.shiftScope,
 	}, nil
+}
+
+// SessionCSRFToken returns the synchronizer token paired with a live volatile
+// session. Callers must also validate the session against its current database
+// state before using this value in an authenticated response.
+func (service *Service) SessionCSRFToken(token SessionToken) (string, error) {
+	if service == nil {
+		return "", ErrSessionInvalid
+	}
+	digest, ok := tokenDigest(token)
+	if !ok {
+		return "", ErrSessionInvalid
+	}
+	now := service.config.Now().UTC()
+	service.mu.Lock()
+	defer service.mu.Unlock()
+	if service.closed || service.observeTimeLocked(now) != nil {
+		return "", ErrSessionInvalid
+	}
+	record, exists := service.sessions[digest]
+	if !exists || sessionExpired(record, now) || len(record.csrfToken) != base64.RawURLEncoding.EncodedLen(32) {
+		delete(service.sessions, digest)
+		return "", ErrSessionInvalid
+	}
+	return record.csrfToken, nil
+}
+
+// ValidateCSRF checks the session-bound synchronizer token and current actor/
+// credential state in the caller's transaction.
+func (service *Service) ValidateCSRF(ctx context.Context, tx *sql.Tx, token SessionToken, submitted string) (AuthenticatedIdentity, error) {
+	if submitted == "" {
+		return AuthenticatedIdentity{}, ErrCSRFInvalid
+	}
+	expected, err := service.SessionCSRFToken(token)
+	if err != nil {
+		return AuthenticatedIdentity{}, err
+	}
+	if len(expected) != len(submitted) || subtle.ConstantTimeCompare([]byte(expected), []byte(submitted)) != 1 {
+		return AuthenticatedIdentity{}, ErrCSRFInvalid
+	}
+	return service.Validate(ctx, tx, token)
 }
 
 // RevokeSession removes one session without exposing whether a token was known.
@@ -329,7 +380,7 @@ func sameSessionBinding(left, right sessionRecord) bool {
 	return left.actorID == right.actorID && left.credentialID == right.credentialID &&
 		left.generation == right.generation && left.createdAt.Equal(right.createdAt) &&
 		left.expiresAt.Equal(right.expiresAt) && left.inactivity == right.inactivity &&
-		left.installation == right.installation && left.shiftScope == right.shiftScope
+		left.installation == right.installation && left.shiftScope == right.shiftScope && left.csrfToken == right.csrfToken
 }
 
 func tokenDigest(token SessionToken) ([32]byte, bool) {

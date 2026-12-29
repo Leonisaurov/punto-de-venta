@@ -23,22 +23,27 @@ const (
 )
 
 var (
-	ErrInvalidMode          = errors.New("el modo de aplicación no es válido")
-	ErrModeUnavailable      = errors.New("el modo de aplicación no está disponible")
-	ErrInvalidConfig        = errors.New("la configuración de aplicación no es válida")
-	ErrInvalidPath          = errors.New("la ruta de aplicación no es válida")
-	ErrPathOverlap          = errors.New("las rutas sintética y persistente se traslapan")
-	ErrDemoDataDirectory    = errors.New("el modo demo no puede usar un directorio de datos persistente")
-	ErrUnsafeSyntheticPath  = errors.New("la instalación sintética no es un fixture temporal aislado")
-	ErrVaultAlreadyAttached = errors.New("ya hay un Vault sintético vinculado")
-	ErrApplicationClosed    = errors.New("la aplicación está cerrada")
-	ErrApplicationRunning   = errors.New("el servidor de aplicación ya está activo")
+	ErrInvalidMode                         = errors.New("el modo de aplicación no es válido")
+	ErrModeUnavailable                     = errors.New("el modo de aplicación no está disponible")
+	ErrInvalidConfig                       = errors.New("la configuración de aplicación no es válida")
+	ErrInvalidPath                         = errors.New("la ruta de aplicación no es válida")
+	ErrPathOverlap                         = errors.New("las rutas sintética y persistente se traslapan")
+	ErrDemoDataDirectory                   = errors.New("el modo demo no puede usar un directorio de datos persistente")
+	ErrSyntheticDataDirectory              = errors.New("el modo sintético siempre crea su propio directorio temporal")
+	ErrUnsafeSyntheticPath                 = errors.New("la instalación sintética no es un fixture temporal aislado")
+	ErrVaultAlreadyAttached                = errors.New("ya hay un Vault sintético vinculado")
+	ErrInitializationConfirmationRequired  = errors.New("se requiere confirmación local para inicializar el modo sintético")
+	ErrOwnerEnrollmentConfirmationRequired = errors.New("se requiere confirmación local para vincular al primer propietario sintético")
+	ErrSyntheticSecretsMustDiffer          = errors.New("la frase de desbloqueo y la contraseña de actor deben ser distintas")
+	ErrApplicationClosed                   = errors.New("la aplicación está cerrada")
+	ErrApplicationRunning                  = errors.New("el servidor de aplicación ya está activo")
 )
 
 type Mode string
 
 const (
 	ModeDemo       Mode = "demo"
+	ModeSynthetic  Mode = "synthetic"
 	ModeProduction Mode = "production"
 	ModeRealData   Mode = "real-data"
 	ModePersistent Mode = "persistent"
@@ -57,17 +62,21 @@ type Paths struct {
 }
 
 type Application struct {
-	mu        sync.Mutex
-	closeMu   sync.Mutex
-	config    Config
-	paths     Paths
-	handler   http.Handler
-	vault     *keycustody.Vault
-	closed    bool
-	running   bool
-	runCancel context.CancelFunc
-	runDone   chan struct{}
-	closeErr  error
+	mu                 sync.Mutex
+	closeMu            sync.Mutex
+	config             Config
+	paths              Paths
+	handler            http.Handler
+	vault              *keycustody.Vault
+	syntheticRoot      string
+	syntheticInfo      SyntheticInfo
+	initializing       bool
+	initializationDone chan struct{}
+	closed             bool
+	running            bool
+	runCancel          context.CancelFunc
+	runDone            chan struct{}
+	closeErr           error
 }
 
 // Compose validates configuration and builds the demo HTTP application without
@@ -77,10 +86,14 @@ func Compose(config Config) (*Application, error) {
 	if err != nil {
 		return nil, err
 	}
+	var handler http.Handler
+	if config.Mode == ModeDemo {
+		handler = httpapi.NewHandler(config.Version)
+	}
 	return &Application{
 		config:  config,
 		paths:   paths,
-		handler: httpapi.NewHandler(config.Version),
+		handler: handler,
 	}, nil
 }
 
@@ -95,14 +108,20 @@ func validateConfig(config Config) (Paths, error) {
 	switch config.Mode {
 	case ModeProduction, ModeRealData, ModePersistent:
 		return Paths{}, ErrModeUnavailable
-	case ModeDemo:
+	case ModeDemo, ModeSynthetic:
 	default:
 		return Paths{}, ErrInvalidMode
 	}
 	if config.DataDirectory != "" {
+		if config.Mode == ModeSynthetic {
+			return Paths{}, ErrSyntheticDataDirectory
+		}
 		return Paths{}, ErrDemoDataDirectory
 	}
 	if strings.TrimSpace(config.Version) == "" || strings.ContainsRune(config.Version, '\x00') || !isLoopbackAddress(config.ListenAddress) {
+		return Paths{}, ErrInvalidConfig
+	}
+	if config.Mode == ModeSynthetic && !isSyntheticAddress(config.ListenAddress) {
 		return Paths{}, ErrInvalidConfig
 	}
 	return ResolvePaths(config.ExecutablePath, config.DataDirectory)
@@ -159,6 +178,9 @@ func ValidateSyntheticSeparation(persistentPath, syntheticPath string) error {
 func (application *Application) Run(ctx context.Context) error {
 	if application == nil || ctx == nil {
 		return ErrInvalidConfig
+	}
+	if application.config.Mode == ModeSynthetic {
+		return application.RunWithReady(ctx, nil)
 	}
 	application.mu.Lock()
 	if application.closed {
@@ -249,6 +271,12 @@ func (application *Application) Close() error {
 	application.closeMu.Lock()
 	defer application.closeMu.Unlock()
 	application.mu.Lock()
+	if application.initializing {
+		done := application.initializationDone
+		application.mu.Unlock()
+		<-done
+		application.mu.Lock()
+	}
 	if application.closed {
 		err := application.closeErr
 		application.mu.Unlock()
@@ -258,7 +286,7 @@ func (application *Application) Close() error {
 	cancel := application.runCancel
 	done := application.runDone
 	vault := application.vault
-	application.vault = nil
+	syntheticRoot := application.syntheticRoot
 	application.mu.Unlock()
 
 	if cancel != nil {
@@ -271,7 +299,11 @@ func (application *Application) Close() error {
 	if vault != nil {
 		err = vault.Close()
 	}
+	if syntheticRoot != "" && !errors.Is(err, keycustody.ErrStoreLeaseBusy) {
+		err = errors.Join(err, removeOwnedSyntheticDirectory(syntheticRoot, application.paths.DataDirectory))
+	}
 	application.mu.Lock()
+	application.vault = nil
 	application.closeErr = err
 	application.mu.Unlock()
 	return err
@@ -361,6 +393,11 @@ func isLoopbackAddress(address string) bool {
 	}
 	ip := net.ParseIP(host)
 	return ip != nil && ip.IsLoopback()
+}
+
+func isSyntheticAddress(address string) bool {
+	host, _, err := net.SplitHostPort(address)
+	return err == nil && host == "127.0.0.1" && isLoopbackAddress(address)
 }
 
 func isGeneratedSyntheticInstallation(path string) bool {

@@ -1,0 +1,416 @@
+package httpapi
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"mime"
+	"net"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/Leonisaurov/punto-de-venta/internal/authentication"
+	"github.com/Leonisaurov/punto-de-venta/internal/catalogservice"
+	"github.com/Leonisaurov/punto-de-venta/internal/credential"
+	"github.com/Leonisaurov/punto-de-venta/internal/money"
+	"github.com/Leonisaurov/punto-de-venta/internal/webui"
+)
+
+const (
+	sessionCookieName   = "__Host-pvd_session"
+	maxLoginBodyBytes   = 4096
+	maxRequestBodyBytes = 8192
+)
+
+type TransactionRunner interface {
+	Transaction(context.Context, func(*sql.Tx) error) error
+}
+
+type SyntheticConfig struct {
+	ExpectedHost  string
+	Transactions  TransactionRunner
+	Sessions      *authentication.Service
+	Catalog       *catalogservice.SessionReader
+	SessionPolicy authentication.SessionOptions
+}
+
+type syntheticHandler struct {
+	expectedHost   string
+	expectedOrigin string
+	bootstrapCSRF  string
+	transactions   TransactionRunner
+	sessions       *authentication.Service
+	catalog        *catalogservice.SessionReader
+	sessionPolicy  authentication.SessionOptions
+}
+
+type loginRequest struct {
+	CredentialID string `json:"credential_id"`
+	Password     string `json:"password"`
+}
+
+type catalogResponse struct {
+	Categories []categoryResponse `json:"categories"`
+	Products   []productResponse  `json:"products"`
+}
+
+type categoryResponse struct {
+	ID   string `json:"id"`
+	Name string `json:"name"`
+}
+
+type productResponse struct {
+	ID         string `json:"id"`
+	Name       string `json:"name"`
+	CategoryID string `json:"category_id"`
+	Price      string `json:"price"`
+	Currency   string `json:"currency"`
+	Active     bool   `json:"active"`
+}
+
+func NewSyntheticHandler(config SyntheticConfig) (http.Handler, error) {
+	if !validExpectedHost(config.ExpectedHost) || config.Transactions == nil || config.Sessions == nil || config.Catalog == nil ||
+		config.SessionPolicy.AbsoluteLifetime <= 0 || config.SessionPolicy.InactivityLifetime <= 0 || !webui.HasSyntheticPage() {
+		return nil, ErrInvalidConfig
+	}
+	var tokenBytes [32]byte
+	if _, err := rand.Read(tokenBytes[:]); err != nil {
+		clear(tokenBytes[:])
+		return nil, ErrInvalidConfig
+	}
+	bootstrapCSRF := base64.RawURLEncoding.EncodeToString(tokenBytes[:])
+	clear(tokenBytes[:])
+	handler := &syntheticHandler{
+		expectedHost: config.ExpectedHost, expectedOrigin: "https://" + config.ExpectedHost,
+		bootstrapCSRF: bootstrapCSRF, transactions: config.Transactions, sessions: config.Sessions,
+		catalog: config.Catalog, sessionPolicy: config.SessionPolicy,
+	}
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/csrf", handler.getCSRF)
+	mux.HandleFunc("POST /api/login", handler.login)
+	mux.HandleFunc("GET /api/session", handler.sessionStatus)
+	mux.HandleFunc("POST /api/logout", handler.logout)
+	mux.HandleFunc("GET /api/catalog", handler.readCatalog)
+	mux.Handle("GET /", webui.SyntheticHandler())
+	return http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		setSyntheticSecurityHeaders(w.Header())
+		if request.ContentLength > maxRequestBodyBytes {
+			http.Error(w, "solicitud demasiado grande", http.StatusRequestEntityTooLarge)
+			return
+		}
+		request.Body = http.MaxBytesReader(w, request.Body, maxRequestBodyBytes)
+		w.Header().Add("Vary", "Origin")
+		if request.TLS == nil {
+			http.Error(w, "HTTPS es obligatorio", http.StatusBadRequest)
+			return
+		}
+		if request.Host != handler.expectedHost {
+			http.Error(w, "host no permitido", http.StatusMisdirectedRequest)
+			return
+		}
+		mux.ServeHTTP(w, request)
+	}), nil
+}
+
+func validExpectedHost(value string) bool {
+	host, port, err := net.SplitHostPort(value)
+	if err != nil || host != "127.0.0.1" {
+		return false
+	}
+	portNumber, err := strconv.ParseUint(port, 10, 16)
+	return err == nil && portNumber > 0
+}
+
+func setSyntheticSecurityHeaders(header http.Header) {
+	header.Set("Cache-Control", "no-store")
+	header.Set("Pragma", "no-cache")
+	header.Set("X-Content-Type-Options", "nosniff")
+	header.Set("X-Frame-Options", "DENY")
+	header.Set("Referrer-Policy", "no-referrer")
+	header.Set("Permissions-Policy", "camera=(), geolocation=(), microphone=()")
+	header.Set("Cross-Origin-Opener-Policy", "same-origin")
+	header.Set("Cross-Origin-Resource-Policy", "same-origin")
+	header.Set("Content-Security-Policy", "default-src 'self'; base-uri 'none'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; img-src 'self' data:; object-src 'none'; script-src 'self'; style-src 'self'")
+}
+
+func (handler *syntheticHandler) getCSRF(w http.ResponseWriter, request *http.Request) {
+	if !emptyRequestBody(request) {
+		http.Error(w, "solicitud inválida", http.StatusBadRequest)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"csrf_token": handler.bootstrapCSRF})
+}
+
+func (handler *syntheticHandler) login(w http.ResponseWriter, request *http.Request) {
+	if !handler.verifyOriginAndToken(request, handler.bootstrapCSRF) {
+		http.Error(w, "solicitud no permitida", http.StatusForbidden)
+		return
+	}
+	mediaType, _, mediaTypeErr := mime.ParseMediaType(request.Header.Get("Content-Type"))
+	if mediaTypeErr != nil || mediaType != "application/json" {
+		http.Error(w, "solicitud inválida", http.StatusBadRequest)
+		return
+	}
+	request.Body = http.MaxBytesReader(w, request.Body, maxLoginBodyBytes)
+	decoder := json.NewDecoder(request.Body)
+	decoder.DisallowUnknownFields()
+	var input loginRequest
+	if err := decoder.Decode(&input); err != nil || !validCredentialSelector(input.CredentialID) || input.Password == "" || len(input.Password) > 1024 {
+		http.Error(w, "solicitud inválida", http.StatusBadRequest)
+		return
+	}
+	var extra any
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		http.Error(w, "solicitud inválida", http.StatusBadRequest)
+		return
+	}
+	token, csrfToken, err := handler.sessions.LoginWithCSRF(request.Context(), credential.CredentialID(input.CredentialID), input.Password, handler.sessionPolicy)
+	if err != nil {
+		if request.Context().Err() != nil {
+			return
+		}
+		if errors.Is(err, credential.ErrAuthenticationFailed) {
+			http.Error(w, "No se pudo iniciar sesión.", http.StatusUnauthorized)
+			return
+		}
+		if errors.Is(err, authentication.ErrAuthenticationBusy) || errors.Is(err, authentication.ErrSessionCapacity) {
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "El acceso está temporalmente ocupado. Intenta de nuevo.", http.StatusServiceUnavailable)
+			return
+		}
+		http.Error(w, "No se pudo iniciar sesión.", http.StatusUnauthorized)
+		return
+	}
+	http.SetCookie(w, sessionCookie(token, handler.sessionPolicy.AbsoluteLifetime))
+	writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "csrf_token": csrfToken})
+}
+
+func validCredentialSelector(value string) bool {
+	if len(value) != 32 {
+		return false
+	}
+	for index := 0; index < len(value); index++ {
+		if (value[index] < '0' || value[index] > '9') && (value[index] < 'a' || value[index] > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func (handler *syntheticHandler) sessionStatus(w http.ResponseWriter, request *http.Request) {
+	if !emptyRequestBody(request) {
+		http.Error(w, "solicitud inválida", http.StatusBadRequest)
+		return
+	}
+	token, ok := readSessionCookie(request)
+	if !ok {
+		http.Error(w, "La sesión no está activa.", http.StatusUnauthorized)
+		return
+	}
+	var csrfToken string
+	err := handler.transactions.Transaction(request.Context(), func(tx *sql.Tx) error {
+		if _, err := handler.sessions.Validate(request.Context(), tx, token); err != nil {
+			return err
+		}
+		var err error
+		csrfToken, err = handler.sessions.SessionCSRFToken(token)
+		return err
+	})
+	if err != nil {
+		handler.writeSessionError(w, request, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "csrf_token": csrfToken})
+}
+
+func (handler *syntheticHandler) logout(w http.ResponseWriter, request *http.Request) {
+	if !handler.verifyOrigin(request) {
+		http.Error(w, "solicitud no permitida", http.StatusForbidden)
+		return
+	}
+	if !emptyRequestBody(request) {
+		http.Error(w, "solicitud inválida", http.StatusBadRequest)
+		return
+	}
+	token, hasCookie := readSessionCookie(request)
+	if !hasCookie {
+		if !handler.verifyCSRFHeader(request, handler.bootstrapCSRF) {
+			http.Error(w, "solicitud no permitida", http.StatusForbidden)
+			return
+		}
+		handler.clearSessionCookie(w)
+		w.Header().Set("Clear-Site-Data", `"cache", "cookies", "storage"`)
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	var identityValid bool
+	err := handler.transactions.Transaction(request.Context(), func(tx *sql.Tx) error {
+		_, err := handler.sessions.ValidateCSRF(request.Context(), tx, token, singleHeaderValue(request, "X-CSRF-Token"))
+		if err != nil {
+			return err
+		}
+		identityValid = true
+		return nil
+	})
+	if errors.Is(err, authentication.ErrCSRFInvalid) {
+		http.Error(w, "solicitud no permitida", http.StatusForbidden)
+		return
+	}
+	if err != nil && !errors.Is(err, authentication.ErrSessionInvalid) {
+		http.Error(w, "No se pudo cerrar la sesión.", http.StatusServiceUnavailable)
+		return
+	}
+	if identityValid {
+		handler.sessions.RevokeSession(token)
+	}
+	handler.clearSessionCookie(w)
+	w.Header().Set("Clear-Site-Data", `"cache", "cookies", "storage"`)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (handler *syntheticHandler) readCatalog(w http.ResponseWriter, request *http.Request) {
+	if !emptyRequestBody(request) {
+		http.Error(w, "solicitud inválida", http.StatusBadRequest)
+		return
+	}
+	token, ok := readSessionCookie(request)
+	if !ok {
+		http.Error(w, "La sesión no está activa.", http.StatusUnauthorized)
+		return
+	}
+	data, err := handler.catalog.Read(request.Context(), token)
+	if err != nil {
+		if errors.Is(err, authentication.ErrSessionInvalid) {
+			handler.clearSessionCookie(w)
+			http.Error(w, "La sesión no está activa.", http.StatusUnauthorized)
+			return
+		}
+		if errors.Is(err, catalogservice.ErrForbidden) {
+			http.Error(w, "No tienes permiso para consultar el catálogo.", http.StatusForbidden)
+			return
+		}
+		if request.Context().Err() != nil {
+			return
+		}
+		http.Error(w, "No se pudo cargar el catálogo.", http.StatusServiceUnavailable)
+		return
+	}
+	response := catalogResponse{
+		Categories: make([]categoryResponse, 0, len(data.Categories)),
+		Products:   make([]productResponse, 0, len(data.Products)),
+	}
+	for _, category := range data.Categories {
+		response.Categories = append(response.Categories, categoryResponse{ID: category.ID.String(), Name: category.Name})
+	}
+	for _, product := range data.Products {
+		price, err := formatMoney(product.BasePrice)
+		if err != nil {
+			http.Error(w, "No se pudo cargar el catálogo.", http.StatusServiceUnavailable)
+			return
+		}
+		response.Products = append(response.Products, productResponse{
+			ID: product.ID.String(), Name: product.Name, CategoryID: product.CategoryID.String(),
+			Price: price, Currency: product.BasePrice.Currency().Code(), Active: product.IsActive,
+		})
+	}
+	writeJSON(w, http.StatusOK, response)
+}
+
+func formatMoney(amount money.Money) (string, error) {
+	if !amount.Valid() {
+		return "", money.ErrInvalidAmount
+	}
+	minor := strconv.FormatInt(amount.MinorUnits(), 10)
+	negative := strings.HasPrefix(minor, "-")
+	digits := strings.TrimPrefix(minor, "-")
+	scale := int(amount.Currency().Scale())
+	if scale > 0 {
+		if len(digits) <= scale {
+			digits = strings.Repeat("0", scale+1-len(digits)) + digits
+		}
+		separator := len(digits) - scale
+		digits = digits[:separator] + "." + digits[separator:]
+	}
+	if negative {
+		digits = "-" + digits
+	}
+	return digits, nil
+}
+
+func readSessionCookie(request *http.Request) (authentication.SessionToken, bool) {
+	var token authentication.SessionToken
+	count := 0
+	for _, cookie := range request.Cookies() {
+		if cookie.Name == sessionCookieName {
+			count++
+			token = authentication.SessionToken(cookie.Value)
+		}
+	}
+	return token, count == 1 && token != ""
+}
+
+func sessionCookie(token authentication.SessionToken, lifetime time.Duration) *http.Cookie {
+	return &http.Cookie{
+		Name: sessionCookieName, Value: string(token), Path: "/", Secure: true, HttpOnly: true,
+		SameSite: http.SameSiteStrictMode, MaxAge: int(lifetime.Seconds()),
+		Expires: time.Now().Add(lifetime).UTC(),
+	}
+}
+
+func (handler *syntheticHandler) clearSessionCookie(w http.ResponseWriter) {
+	http.SetCookie(w, &http.Cookie{
+		Name: sessionCookieName, Value: "", Path: "/", Secure: true, HttpOnly: true,
+		SameSite: http.SameSiteStrictMode, MaxAge: -1, Expires: time.Unix(1, 0).UTC(),
+	})
+}
+
+func (handler *syntheticHandler) verifyOriginAndToken(request *http.Request, expectedToken string) bool {
+	return handler.verifyOrigin(request) && handler.verifyCSRFHeader(request, expectedToken)
+}
+
+func (handler *syntheticHandler) verifyOrigin(request *http.Request) bool {
+	values := request.Header.Values("Origin")
+	return len(values) == 1 && values[0] == handler.expectedOrigin
+}
+
+func (handler *syntheticHandler) verifyCSRFHeader(request *http.Request, expectedToken string) bool {
+	value := singleHeaderValue(request, "X-CSRF-Token")
+	return len(value) == len(expectedToken) && subtle.ConstantTimeCompare([]byte(value), []byte(expectedToken)) == 1
+}
+
+func singleHeaderValue(request *http.Request, name string) string {
+	values := request.Header.Values(name)
+	if len(values) != 1 {
+		return ""
+	}
+	return values[0]
+}
+
+func emptyRequestBody(request *http.Request) bool {
+	return request.ContentLength == 0 && len(request.TransferEncoding) == 0
+}
+
+func (handler *syntheticHandler) writeSessionError(w http.ResponseWriter, request *http.Request, err error) {
+	if errors.Is(err, authentication.ErrSessionInvalid) || errors.Is(err, credential.ErrAuthenticationFailed) {
+		handler.clearSessionCookie(w)
+		http.Error(w, "La sesión no está activa.", http.StatusUnauthorized)
+		return
+	}
+	if request.Context().Err() != nil {
+		return
+	}
+	http.Error(w, "No se pudo validar la sesión.", http.StatusServiceUnavailable)
+}
+
+func writeJSON(w http.ResponseWriter, status int, value any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(value)
+}

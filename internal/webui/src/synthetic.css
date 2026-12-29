@@ -1,0 +1,539 @@
+:root {
+	font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+	font-synthesis: none;
+	text-rendering: optimizeLegibility;
+	color: #102f34;
+	background: #102f34;
+	font-weight: 400;
+	color-scheme: light;
+
+	--ink: #102f34;
+	--paper: #f2f6ec;
+	--signal: #d7f36a;
+	--muted: #bed0ca;
+	--leaf: #183b35;
+	--line: #c8d7ce;
+	--white: #fff;
+}
+
+* {
+	box-sizing: border-box;
+}
+
+html {
+	min-inline-size: 320px;
+	scrollbar-color: #77948b #e4ece4;
+}
+
+body {
+	min-inline-size: 320px;
+	min-block-size: 100vh;
+	min-block-size: 100dvh;
+	margin: 0;
+}
+
+button,
+input {
+	font: inherit;
+}
+
+button {
+	cursor: pointer;
+}
+
+button:disabled {
+	cursor: not-allowed;
+}
+
+::selection {
+	color: var(--ink);
+	background: var(--signal);
+}
+
+:focus-visible {
+	outline: 3px solid #6b8617;
+	outline-offset: 3px;
+}
+
+.synthetic-app {
+	min-block-size: 100vh;
+	min-block-size: 100dvh;
+	padding: 0 clamp(1rem, 4vw, 3.75rem) 2rem;
+	background: var(--ink);
+}
+
+.app-header {
+	width: min(100%, 88rem);
+	min-block-size: 5.5rem;
+	margin-inline: auto;
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 1rem;
+	color: var(--paper);
+}
+
+.brand {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.75rem;
+	color: inherit;
+	font-size: 1rem;
+	font-weight: 700;
+	letter-spacing: -0.02em;
+	text-decoration: none;
+}
+
+.brand-mark {
+	width: 2.5rem;
+	block-size: 2.5rem;
+	display: grid;
+	place-items: center;
+	color: var(--ink);
+	background: var(--signal);
+	font-size: 0.82rem;
+	font-weight: 800;
+	letter-spacing: -0.04em;
+}
+
+.environment {
+	margin: 0;
+	padding: 0.5rem 0.75rem;
+	border: 1px solid rgb(242 246 236 / 32%);
+	border-radius: 999px;
+	color: var(--muted);
+	font-size: 0.82rem;
+}
+
+.login-page,
+.catalog-page,
+.loading-screen {
+	width: min(100%, 88rem);
+	min-block-size: min(72vh, 52rem);
+	min-block-size: min(72dvh, 52rem);
+	margin-inline: auto;
+	background: var(--paper);
+}
+
+.login-page {
+	display: grid;
+	grid-template-columns: minmax(0, 1.08fr) minmax(20rem, 0.92fr);
+	align-items: stretch;
+}
+
+.login-introduction {
+	padding: clamp(2rem, 6vw, 6rem);
+	display: flex;
+	flex-direction: column;
+	justify-content: center;
+	background: var(--leaf);
+	color: var(--paper);
+}
+
+h1,
+h2,
+h3,
+p {
+	margin-block-start: 0;
+}
+
+.login-introduction h1 {
+	max-inline-size: 11ch;
+	margin-block-end: 1.25rem;
+	font-size: clamp(2.4rem, 5vw, 4.5rem);
+	font-weight: 650;
+	letter-spacing: -0.035em;
+	line-height: 1.02;
+}
+
+.login-introduction > p {
+	max-inline-size: 44ch;
+	margin-block-end: 1rem;
+	color: var(--muted);
+	font-size: 1.05rem;
+	line-height: 1.6;
+}
+
+.login-introduction .synthetic-notice {
+	margin-block-start: 2rem;
+	margin-block-end: 0;
+	color: var(--signal);
+	font-size: 0.92rem;
+}
+
+.login-panel {
+	padding: clamp(1.5rem, 5vw, 4.25rem);
+	display: flex;
+	flex-direction: column;
+	justify-content: center;
+}
+
+.login-panel h2 {
+	margin-block-end: 2rem;
+	font-size: clamp(1.65rem, 3vw, 2.15rem);
+	font-weight: 650;
+	letter-spacing: -0.025em;
+}
+
+.login-panel form {
+	display: grid;
+	gap: 0.7rem;
+}
+
+.login-panel label,
+.search-field label {
+	font-size: 0.92rem;
+	font-weight: 650;
+}
+
+.login-panel input,
+.search-field input {
+	width: 100%;
+	min-block-size: 3.25rem;
+	margin-block-end: 0.65rem;
+	padding: 0.75rem 0.85rem;
+	border: 1px solid #718a81;
+	border-radius: 0.35rem;
+	background: var(--white);
+	color: var(--ink);
+	caret-color: var(--ink);
+}
+
+.login-panel input:focus-visible,
+.search-field input:focus-visible {
+	outline-color: #54711b;
+}
+
+.search-field input::placeholder {
+	color: #527069;
+	opacity: 1;
+}
+
+.primary-button,
+.secondary-button {
+	min-block-size: 3rem;
+	padding: 0.65rem 1rem;
+	border: 1px solid transparent;
+	border-radius: 0.35rem;
+	font-weight: 650;
+}
+
+.primary-button {
+	margin-block-start: 0.65rem;
+	background: var(--ink);
+	color: var(--paper);
+}
+
+.primary-button:hover:not(:disabled) {
+	background: #1d4848;
+}
+
+.primary-button:disabled {
+	background: #52665f;
+	color: #f2f6ec;
+}
+
+.secondary-button {
+	border-color: #54716a;
+	background: transparent;
+	color: var(--ink);
+}
+
+.secondary-button:hover:not(:disabled) {
+	background: #e4ece4;
+}
+
+.retry-button {
+	align-self: flex-start;
+	margin-block-end: 1.25rem;
+}
+
+.notice,
+.error-message {
+	padding: 0.8rem 0.9rem;
+	border-radius: 0.35rem;
+	font-size: 0.9rem;
+	line-height: 1.45;
+}
+
+.notice {
+	background: #e2edcf;
+	color: #1c3d2c;
+}
+
+.error-message {
+	background: #fae6dd;
+	color: #702b18;
+}
+
+.loading-screen {
+	display: grid;
+	place-items: center;
+	padding: 2rem;
+	color: #31544e;
+	font-size: 1rem;
+}
+
+.loading-screen p,
+.inline-status {
+	margin: 0;
+}
+
+.catalog-page {
+	padding: clamp(1.25rem, 3.5vw, 3.25rem);
+}
+
+.catalog-heading {
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 1.5rem;
+	padding-block-end: 1.5rem;
+	border-block-end: 1px solid var(--line);
+}
+
+.catalog-heading h1 {
+	margin-block-end: 0.35rem;
+	font-size: clamp(2rem, 4vw, 3rem);
+	font-weight: 650;
+	letter-spacing: -0.035em;
+}
+
+.catalog-heading p {
+	margin: 0;
+	color: #416058;
+	font-size: 0.95rem;
+}
+
+.logout-button {
+	flex: 0 0 auto;
+}
+
+.catalog-layout {
+	padding-block: 2rem 1rem;
+	display: grid;
+	grid-template-columns: minmax(12rem, 0.28fr) minmax(0, 1fr);
+	gap: clamp(1.5rem, 4vw, 4rem);
+}
+
+.category-panel h2,
+.products-toolbar h2 {
+	margin-block-end: 1rem;
+	font-size: 1.1rem;
+	font-weight: 700;
+	letter-spacing: -0.015em;
+}
+
+.category-list {
+	display: grid;
+	gap: 0.35rem;
+}
+
+.category-list button {
+	min-block-size: 3rem;
+	padding: 0.65rem 0.75rem;
+	border: 1px solid transparent;
+	border-radius: 0.35rem;
+	background: transparent;
+	color: #294d47;
+	text-align: left;
+}
+
+.category-list button:hover {
+	background: #e4ece4;
+}
+
+.category-list button.selected {
+	border-color: #9baa7a;
+	background: #e9f1d4;
+	color: var(--ink);
+	font-weight: 700;
+}
+
+.products-toolbar {
+	display: flex;
+	align-items: end;
+	justify-content: space-between;
+	gap: 1.25rem;
+	margin-block-end: 0.8rem;
+}
+
+.products-toolbar h2 {
+	margin-block-end: 1.35rem;
+}
+
+.result-count {
+	margin: 0 0 0.6rem;
+	color: #416058;
+	font-size: 0.85rem;
+}
+
+.search-field {
+	width: min(100%, 22rem);
+	display: grid;
+	gap: 0.45rem;
+}
+
+.search-field input {
+	min-block-size: 3rem;
+	margin: 0;
+}
+
+.product-list {
+	margin: 0;
+	padding: 0;
+	list-style: none;
+	border-block-start: 1px solid var(--line);
+}
+
+.product-row {
+	min-block-size: 5.25rem;
+	padding: 1rem 0.4rem;
+	display: flex;
+	align-items: center;
+	justify-content: space-between;
+	gap: 1.25rem;
+	border-block-end: 1px solid var(--line);
+}
+
+.product-description h3 {
+	margin-block-end: 0.35rem;
+	font-size: 1rem;
+	font-weight: 650;
+}
+
+.product-description p {
+	margin: 0;
+	color: #527069;
+	font-size: 0.85rem;
+}
+
+.product-price {
+	margin: 0;
+	font-variant-numeric: tabular-nums;
+	font-size: 1.05rem;
+	font-weight: 700;
+	white-space: nowrap;
+}
+
+.product-price span {
+	margin-inline-end: 0.2rem;
+	color: #45635c;
+	font-size: 0.8rem;
+	font-weight: 650;
+}
+
+.inline-status,
+.empty-state {
+	padding-block: 1.5rem;
+	color: #31544e;
+}
+
+.empty-state p {
+	margin-block-end: 1rem;
+}
+
+.catalog-notice {
+	margin: 1rem 0 0;
+	padding-block-start: 1rem;
+	border-block-start: 1px solid var(--line);
+	color: #416058;
+	font-size: 0.85rem;
+}
+
+@media (max-width: 760px) {
+	.synthetic-app {
+		padding-inline: 0.75rem;
+	}
+
+	.app-header {
+		min-block-size: 4.75rem;
+	}
+
+	.environment {
+		max-inline-size: 11.5rem;
+		font-size: 0.75rem;
+		text-align: center;
+	}
+
+	.login-page {
+		grid-template-columns: 1fr;
+	}
+
+	.login-introduction {
+		padding: 2rem 1.5rem;
+	}
+
+	.login-introduction h1 {
+		max-inline-size: 14ch;
+		font-size: clamp(2.25rem, 10vw, 3.35rem);
+	}
+
+	.login-introduction .synthetic-notice {
+		margin-block-start: 1rem;
+	}
+
+	.login-panel {
+		padding: 2rem 1.5rem 2.5rem;
+	}
+
+	.catalog-page {
+		padding: 1.5rem 1rem 1rem;
+	}
+
+	.catalog-layout {
+		grid-template-columns: minmax(0, 1fr);
+		gap: 1.5rem;
+	}
+
+	.category-list {
+		margin-inline: -1rem;
+		padding-inline: 1rem;
+		display: flex;
+		gap: 0.45rem;
+		overflow-x: auto;
+		overscroll-behavior-inline: contain;
+		scrollbar-width: thin;
+	}
+
+	.category-list button {
+		flex: 0 0 auto;
+		max-inline-size: 13rem;
+		white-space: nowrap;
+	}
+
+	.products-toolbar {
+		align-items: stretch;
+		flex-direction: column;
+		gap: 0.5rem;
+	}
+
+	.products-toolbar h2 {
+		margin-block-end: 0.5rem;
+	}
+
+	.search-field {
+		width: 100%;
+	}
+}
+
+@media (max-width: 420px) {
+	.brand {
+		gap: 0.5rem;
+		font-size: 0.9rem;
+	}
+
+	.brand-mark {
+		width: 2.25rem;
+		block-size: 2.25rem;
+	}
+
+	.product-row {
+		min-block-size: 4.75rem;
+		gap: 0.65rem;
+	}
+
+	.product-price {
+		font-size: 0.98rem;
+	}
+}
