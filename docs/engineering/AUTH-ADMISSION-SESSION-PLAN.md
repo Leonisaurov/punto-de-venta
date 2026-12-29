@@ -1,12 +1,12 @@
-# Phase 1C.3B — bounded authentication admission and session lifecycle
+# Phase 1C.3B/1C.4 — bounded authentication admission and session lifecycle
 
-Status: SYNTHETIC HOSTED QUALIFICATION PASSED on source candidate `e44f04163175b9aa4c05c4639b7e9eb3c81ad765`; storage run `52389045147` and application/build/smoke run `52388998334` both reported that exact SHA. This implementation is isolated from `internal/app`, HTTP, frontend, and real data. Requirements: master specification §11 SEC-02, invariant 3, portable local-first operation, and the 2-GiB-class target constraint.
+Status: Phase 1C.3B admission/session foundations remain synthetically hosted-qualified as recorded below. Phase 1C.4 passed its synthetic HTTPS app composition on candidate `3443e8cd019b6764e26a67a3718d346642f99f30` (storage run `52444181612`, application/browser run `52444181611`). Requirements remain master specification §11 SEC-02, invariant 3, portable local-first operation, and the 2-GiB-class target constraint.
 
 ## Scope and trust boundary
 
 `internal/authentication.Service.Login` accepts an existing persisted password credential selector and the actual password. It reuses the qualified Argon2id verifier, requires an opaque `VerifiedCredential` binding the exact actor, credential ID, and generation, revalidates that binding before session insertion, and returns a random bearer token. No caller can mint a usable session by supplying an actor ID. A successful session establishes identity only: it carries no permission snapshot and never asserts `OwnerAuthority`.
 
-No public login or business endpoint, browser cookie, real-data authentication, PIN/pattern/shared access, passkey/WebAuthn, biometrics, QR invitation, device enrollment, owner bootstrap, staff/role administration, password recovery, or TLS integration was added. These remain future product requirements where applicable, not rejected features. Sensitive credentials must not be accepted over plaintext HTTP.
+At the C-B boundary no public login or business endpoint, browser cookie, real-data authentication, PIN/pattern/shared access, passkey/WebAuthn, biometrics, QR invitation, device enrollment, owner bootstrap, staff/role administration, password recovery, or TLS integration was added. Phase 1C.4 adds only an HTTPS loopback synthetic caller; all excluded methods remain future product requirements where applicable, not rejected features. Sensitive credentials are never accepted over plaintext HTTP.
 
 ## Bounded admission and failed attempts
 
@@ -23,7 +23,13 @@ No public login or business endpoint, browser cookie, real-data authentication, 
 - `SyntheticConfig` permits 128 total sessions and four per actor, with administrator maxima of eight hours absolute and 30 minutes inactivity. `SessionOptions` must explicitly request positive lifetimes no greater than those configured maxima. Hard bounds cap total records at 1,024 and absolute lifetime at 30 days. Capacity exhaustion rejects issuance; it does not evict valid sessions.
 - Validation requires the caller's existing `*sql.Tx`, rejects malformed/unknown/expired sessions, checks enabled actor and credential state plus exact generation in that transaction, then renews activity. Renewal never extends the absolute deadline. Backward/ambiguous clock movement invalidates all volatile sessions and fails closed. Expired entries are removed lazily; no cleanup daemon runs.
 - Individual, actor-wide, credential-wide, and shift-scope revocation are explicit operations. `RevokeShiftSessions` is the synchronous end-of-shift hook; sessions without that shift scope are unaffected. `Close` invalidates every session; process restart naturally loses all tokens. No production shift-close caller is wired.
-- A future business request must validate its session and resolve current actor/role/grants/overrides through `internal/identity`, then evaluate through `internal/authorization`, within the same relevant transaction. This package has no business caller and does not infer owner authority.
+- Phase 1C.4's synthetic `GET /api/catalog` implements this rule through `catalogservice.SessionReader` in one lease transaction. Future catalog mutations must keep the same session/current-identity/current-permission transaction boundary and use no role/permission snapshot in the session. Session validation never infers owner authority.
+
+## Phase 1C.4 synthetic browser composition
+
+The synthetic HTTPS API uses the existing `LoginWithCSRF`, volatile session manager, and lease-bound credential verifier. The bearer is delivered only in the `Secure`, `HttpOnly`, host-only `__Host-` cookie with `SameSite=Strict`, `Path=/`, and no `Domain`; it is not returned in JSON or stored by the UI. A separate per-session random synchronizer token is returned to same-origin code and required in `X-CSRF-Token` for logout; login additionally requires the startup bootstrap token. Both state-changing routes require exact `Origin` including port. Host and actual TLS transport are checked before route handling, forwarded authority is ignored, and there is no CORS or plaintext fallback.
+
+`GET /api/session` validates current actor/credential in one lease transaction; `GET /api/catalog` goes through `catalogservice.SessionReader`, which validates session, resolves current installation-bound identity/grants, checks explicit `catalog.read`, and reads active catalog data in that same transaction. Session state remains volatile. The UI can keep previously loaded synthetic products in an already-open page until a later server request observes session expiry/revocation; this is a known production active-page gate. There is no catalog mutation endpoint or permission snapshot in a cookie/session.
 
 ## Qualification evidence
 
@@ -34,4 +40,4 @@ No public login or business endpoint, browser cookie, real-data authentication, 
 
 ## Remaining production gates and next proposal
 
-This slice does not qualify actual credentials, TLS, browser/session transport, multi-process coordination, durable or distributed throttling, owner enrollment, production KDF parameters, physical Windows 10, power-loss durability, 2-GiB-class hardware, active-page authentication/anti-rollback, full source provenance/notices, real-data security, or official binary distribution. The next proposal is [`AUTH-HTTPS-OWNER-PLAN.md`](AUTH-HTTPS-OWNER-PLAN.md), covering trusted local HTTPS and explicit installation-bound owner enrollment. It is not implementation authorization; do not begin it automatically.
+The C3B foundation and C4 integration do not qualify production credentials, TLS/client trust, multi-process coordination, durable/distributed throttling, owner UX/recovery, production KDF parameters, physical Windows 10/mobile trust, power-loss durability, 2-GiB-class hardware, active-page authentication/anti-rollback, full source provenance/notices, real-data security, or official binary distribution. Phase 1C.4 passed only synthetic hosted HTTPS/browser qualification. The next proposal is Phase 1C.5 authorized interactive catalog create/edit/archive in `AUTHORIZATION-CONTRACT.md` and `CATALOG-SERVICE-CONTRACT.md`; it is not implementation authorization.
