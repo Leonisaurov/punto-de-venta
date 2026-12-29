@@ -92,7 +92,12 @@ async function main() {
 	assert.equal(await page.locator("#credential-id").evaluate((input) => getComputedStyle(input).outlineStyle), "solid");
 	await page.getByLabel("Identificador de acceso").fill(fixture.credential_id);
 	await page.getByLabel("Contraseña").fill("incorrect synthetic password");
+	const rejectedLoginResponse = page.waitForResponse(
+		(response) => new URL(response.url()).pathname === "/api/login" && response.request().method() === "POST",
+	);
 	await page.getByRole("button", { name: "Iniciar sesión" }).click();
+	const rejectedStatus = (await rejectedLoginResponse).status();
+	if (rejectedStatus !== 401) throw new Error(`invalid synthetic credentials returned HTTP ${rejectedStatus}`);
 	await page.getByText("No se pudo iniciar sesión. Revisa el identificador y la contraseña.").waitFor({ state: "visible" });
 	await page.getByLabel("Contraseña").fill(fixture.password);
 	await page.getByRole("button", { name: "Iniciar sesión" }).click();
