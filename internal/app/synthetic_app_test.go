@@ -47,12 +47,17 @@ func TestSyntheticApplicationSetupHTTPSLoginCatalogAndLogout(t *testing.T) {
 	if application.vault != nil || application.syntheticRoot != "" {
 		t.Fatal("an unconfirmed setup created persistent state")
 	}
-	setup.ConfirmOwnerEnrollment = true
+	setup.ConfirmOwnerEnrollment = func(info SyntheticInfo) (bool, error) {
+		if info.ActorID == "" || info.CredentialID == "" {
+			return false, errors.New("owner confirmation did not identify the selected synthetic actor")
+		}
+		return true, nil
+	}
 	info, err := application.InitializeSynthetic(ctx, setup)
 	if err != nil {
 		t.Fatalf("initialize and enroll synthetic installation: %v", err)
 	}
-	if info.ActorID == "" || info.CredentialID == "" || len(info.RootFingerprint) != 64 || info.RootCertificatePath == "" {
+	if info.ActorID == "" || info.CredentialID == "" || !strings.HasPrefix(info.RootFingerprint, "SHA256:") || strings.Count(info.RootFingerprint, ":") != 32 || info.RootCertificatePath == "" {
 		t.Fatalf("synthetic setup summary is incomplete: %+v", info)
 	}
 	if err := ValidateSyntheticSeparation(application.paths.DataDirectory, application.syntheticRoot); err != nil {
@@ -67,6 +72,9 @@ func TestSyntheticApplicationSetupHTTPSLoginCatalogAndLogout(t *testing.T) {
 	}
 	if bytes.Contains(rootPEM, []byte("PRIVATE KEY")) {
 		t.Fatal("public root export contains private key material")
+	}
+	if err := assertSyntheticSecretsAbsent(application.syntheticRoot, setup.StoragePassphrase, setup.ActorPassword); err != nil {
+		t.Fatalf("synthetic secret appeared in a persisted artifact: %v", err)
 	}
 	if err := application.vault.WithStoreLease(ctx, func(lease *keycustody.StoreLease) error {
 		return lease.Transaction(ctx, func(tx *sql.Tx) error {
@@ -136,7 +144,7 @@ func TestSyntheticApplicationSetupHTTPSLoginCatalogAndLogout(t *testing.T) {
 		t.Fatal("trusted client accepted a certificate for the wrong hostname")
 	}
 	plainURL := strings.Replace(running.URL, "https://", "http://", 1) + "/api/csrf"
-	plainClient := &http.Client{Timeout: 3 * time.Second}
+	plainClient := &http.Client{Transport: &http.Transport{Proxy: nil}, Timeout: 3 * time.Second}
 	if response, err := plainClient.Get(plainURL); err == nil {
 		_ = response.Body.Close()
 		t.Fatal("plaintext HTTP reached an authentication application route")
@@ -151,6 +159,14 @@ func TestSyntheticApplicationSetupHTTPSLoginCatalogAndLogout(t *testing.T) {
 		Jar:       jar,
 		Timeout:   5 * time.Second,
 	}
+	homeResponse, homeBody := syntheticRequest(t, client, http.MethodGet, running.URL+"/", nil, "", "", "")
+	if homeResponse.StatusCode != http.StatusOK || !strings.Contains(homeBody, "entorno sintético") || homeResponse.Header.Get("Content-Security-Policy") == "" {
+		t.Fatalf("synthetic application entry response status/headers/body = %d/%v/%s", homeResponse.StatusCode, homeResponse.Header, homeBody)
+	}
+	alternateEntry, _ := syntheticRequest(t, client, http.MethodGet, running.URL+"/synthetic.html", nil, "", "", "")
+	if alternateEntry.StatusCode != http.StatusNotFound {
+		t.Fatalf("synthetic application exposed its alternate HTML entry: %d", alternateEntry.StatusCode)
+	}
 	target, err := url.Parse(running.URL)
 	if err != nil {
 		t.Fatal(err)
@@ -160,10 +176,10 @@ func TestSyntheticApplicationSetupHTTPSLoginCatalogAndLogout(t *testing.T) {
 		t.Fatalf("CSRF bootstrap status/cache-control = %d/%q", response.StatusCode, response.Header.Get("Cache-Control"))
 	}
 	var csrf struct {
-		Token string `json:"token"`
+		Token string `json:"csrf_token"`
 	}
 	if err := json.Unmarshal(body, &csrf); err != nil || csrf.Token == "" {
-		t.Fatalf("CSRF bootstrap response is invalid: %v", err)
+		t.Fatal("CSRF bootstrap response is invalid")
 	}
 
 	wrongHost, body := syntheticRequest(t, client, http.MethodGet, running.URL+"/api/csrf", nil, running.URL, "", "127.0.0.1.evil:"+target.Port())
@@ -181,6 +197,7 @@ func TestSyntheticApplicationSetupHTTPSLoginCatalogAndLogout(t *testing.T) {
 	}{
 		{name: "missing origin", csrf: csrf.Token},
 		{name: "foreign origin", origin: "https://attacker.invalid", csrf: csrf.Token},
+		{name: "opaque null origin", origin: "null", csrf: csrf.Token},
 		{name: "missing csrf", origin: running.URL},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -192,7 +209,7 @@ func TestSyntheticApplicationSetupHTTPSLoginCatalogAndLogout(t *testing.T) {
 	}
 	response, body = syntheticRequest(t, client, http.MethodPost, running.URL+"/api/login", loginBody, running.URL, csrf.Token, "")
 	if response.StatusCode != http.StatusUnauthorized || bytes.Contains(body, []byte("synthetic wrong password")) || len(response.Cookies()) != 0 {
-		t.Fatalf("invalid credentials response leaked state: status=%d body=%s cookies=%v", response.StatusCode, body, response.Cookies())
+		t.Fatalf("invalid credentials response contract failed: status=%d password_echo=%t cookie_count=%d", response.StatusCode, bytes.Contains(body, []byte("synthetic wrong password")), len(response.Cookies()))
 	}
 	loginBody, err = json.Marshal(map[string]string{"credential_id": info.CredentialID, "password": setup.ActorPassword})
 	if err != nil {
@@ -200,22 +217,25 @@ func TestSyntheticApplicationSetupHTTPSLoginCatalogAndLogout(t *testing.T) {
 	}
 	response, body = syntheticRequest(t, client, http.MethodPost, running.URL+"/api/login", loginBody, running.URL, csrf.Token, "")
 	if response.StatusCode != http.StatusOK {
-		t.Fatalf("valid synthetic login status=%d body=%s", response.StatusCode, body)
+		t.Fatalf("valid synthetic login status=%d", response.StatusCode)
 	}
 	cookies := response.Cookies()
 	if len(cookies) != 1 || cookies[0].Name != "__Host-pvd_session" || !cookies[0].Secure || !cookies[0].HttpOnly || cookies[0].SameSite != http.SameSiteStrictMode || cookies[0].Path != "/" || cookies[0].Domain != "" {
-		t.Fatalf("session cookie attributes are invalid: %+v", cookies)
+		t.Fatalf("session cookie attributes are invalid: count=%d", len(cookies))
 	}
 	if len(jar.Cookies(target)) != 1 || bytes.Contains(body, []byte(cookies[0].Value)) {
 		t.Fatal("session token was not confined to the protected cookie")
 	}
+	if err := assertSyntheticSecretsAbsent(application.syntheticRoot, setup.StoragePassphrase, setup.ActorPassword, cookies[0].Value); err != nil {
+		t.Fatalf("session or credential secret appeared in a persisted artifact: %v", err)
+	}
 	response, body = syntheticRequest(t, client, http.MethodGet, running.URL+"/api/session", nil, "", "", "")
 	if response.StatusCode != http.StatusOK || !bytes.Contains(body, []byte(`"authenticated":true`)) {
-		t.Fatalf("authenticated session status=%d body=%s", response.StatusCode, body)
+		t.Fatalf("authenticated session response status=%d authenticated_flag=%t", response.StatusCode, bytes.Contains(body, []byte(`"authenticated":true`)))
 	}
 	response, body = syntheticRequest(t, client, http.MethodGet, running.URL+"/api/catalog", nil, "", "", "")
 	if response.StatusCode != http.StatusOK {
-		t.Fatalf("authorized catalog status=%d body=%s", response.StatusCode, body)
+		t.Fatalf("authorized catalog status=%d", response.StatusCode)
 	}
 	var catalog struct {
 		Categories []struct {
@@ -228,7 +248,7 @@ func TestSyntheticApplicationSetupHTTPSLoginCatalogAndLogout(t *testing.T) {
 		} `json:"products"`
 	}
 	if err := json.Unmarshal(body, &catalog); err != nil || len(catalog.Categories) == 0 || len(catalog.Products) == 0 {
-		t.Fatalf("catalog data is invalid: %v body=%s", err, body)
+		t.Fatal("catalog response is invalid or empty")
 	}
 	foundExactPrice := false
 	for _, product := range catalog.Products {
@@ -305,6 +325,27 @@ func syntheticRequest(t *testing.T, client *http.Client, method, target string, 
 		t.Fatalf("read %s response: %v", method, err)
 	}
 	return response, responseBody
+}
+
+func assertSyntheticSecretsAbsent(root string, secrets ...string) error {
+	return filepath.WalkDir(root, func(path string, entry os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if entry.IsDir() {
+			return nil
+		}
+		artifact, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		for _, secret := range secrets {
+			if bytes.Contains(artifact, []byte(secret)) {
+				return errors.New("synthetic credential material was written in plaintext")
+			}
+		}
+		return nil
+	})
 }
 
 func TestSyntheticModeRejectsPersistentDataDirectory(t *testing.T) {

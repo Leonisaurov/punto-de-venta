@@ -12,10 +12,10 @@ import (
 func TestHealthAndVersionEndpoints(t *testing.T) {
 	handler := NewHandler("test-version")
 	tests := []struct {
-		name    string
-		path    string
-		field   string
-		want    string
+		name  string
+		path  string
+		field string
+		want  string
 	}{
 		{name: "health", path: "/healthz", field: "status", want: "ok"},
 		{name: "version", path: "/version", field: "version", want: "test-version"},
@@ -132,5 +132,34 @@ func TestStaticRouteRejectsUnsupportedMethod(t *testing.T) {
 
 	if response.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("status = %d, want %d", response.Code, http.StatusMethodNotAllowed)
+	}
+}
+
+func TestPlaintextDemoDoesNotExposeSyntheticPageOrAuthenticationRoutes(t *testing.T) {
+	handler := NewHandler("test-version")
+	for _, test := range []struct {
+		method string
+		path   string
+		status int
+	}{
+		{method: http.MethodGet, path: "/synthetic.html", status: http.StatusNotFound},
+		{method: http.MethodGet, path: "/api/csrf", status: http.StatusNotFound},
+		{method: http.MethodGet, path: "/api/session", status: http.StatusNotFound},
+		{method: http.MethodPost, path: "/api/login"},
+	} {
+		t.Run(test.method+" "+test.path, func(t *testing.T) {
+			request := httptest.NewRequest(test.method, test.path, nil)
+			response := httptest.NewRecorder()
+			handler.ServeHTTP(response, request)
+			if test.status != 0 && response.Code != test.status {
+				t.Fatalf("status = %d; want %d", response.Code, test.status)
+			}
+			if response.Code < http.StatusBadRequest {
+				t.Fatalf("plaintext demo accepted %s %s with status %d", test.method, test.path, response.Code)
+			}
+			if len(response.Result().Cookies()) != 0 {
+				t.Fatal("plaintext demo issued a session cookie")
+			}
+		})
 	}
 }
