@@ -29,6 +29,8 @@ const (
 	maxRequestBodyBytes = 8192
 )
 
+var ErrInvalidSyntheticConfig = errors.New("synthetic HTTPS handler configuration is invalid")
+
 type TransactionRunner interface {
 	Transaction(context.Context, func(*sql.Tx) error) error
 }
@@ -78,12 +80,12 @@ type productResponse struct {
 func NewSyntheticHandler(config SyntheticConfig) (http.Handler, error) {
 	if !validExpectedHost(config.ExpectedHost) || config.Transactions == nil || config.Sessions == nil || config.Catalog == nil ||
 		config.SessionPolicy.AbsoluteLifetime <= 0 || config.SessionPolicy.InactivityLifetime <= 0 || !webui.HasSyntheticPage() {
-		return nil, ErrInvalidConfig
+		return nil, ErrInvalidSyntheticConfig
 	}
 	var tokenBytes [32]byte
 	if _, err := rand.Read(tokenBytes[:]); err != nil {
 		clear(tokenBytes[:])
-		return nil, ErrInvalidConfig
+		return nil, ErrInvalidSyntheticConfig
 	}
 	bootstrapCSRF := base64.RawURLEncoding.EncodeToString(tokenBytes[:])
 	clear(tokenBytes[:])
@@ -145,7 +147,7 @@ func (handler *syntheticHandler) getCSRF(w http.ResponseWriter, request *http.Re
 		http.Error(w, "solicitud inválida", http.StatusBadRequest)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"csrf_token": handler.bootstrapCSRF})
+	writeSyntheticJSON(w, http.StatusOK, map[string]string{"csrf_token": handler.bootstrapCSRF})
 }
 
 func (handler *syntheticHandler) login(w http.ResponseWriter, request *http.Request) {
@@ -189,7 +191,7 @@ func (handler *syntheticHandler) login(w http.ResponseWriter, request *http.Requ
 		return
 	}
 	http.SetCookie(w, sessionCookie(token, handler.sessionPolicy.AbsoluteLifetime))
-	writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "csrf_token": csrfToken})
+	writeSyntheticJSON(w, http.StatusOK, map[string]any{"authenticated": true, "csrf_token": csrfToken})
 }
 
 func validCredentialSelector(value string) bool {
@@ -227,7 +229,7 @@ func (handler *syntheticHandler) sessionStatus(w http.ResponseWriter, request *h
 		handler.writeSessionError(w, request, err)
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"authenticated": true, "csrf_token": csrfToken})
+	writeSyntheticJSON(w, http.StatusOK, map[string]any{"authenticated": true, "csrf_token": csrfToken})
 }
 
 func (handler *syntheticHandler) logout(w http.ResponseWriter, request *http.Request) {
@@ -320,7 +322,7 @@ func (handler *syntheticHandler) readCatalog(w http.ResponseWriter, request *htt
 			Price: price, Currency: product.BasePrice.Currency().Code(), Active: product.IsActive,
 		})
 	}
-	writeJSON(w, http.StatusOK, response)
+	writeSyntheticJSON(w, http.StatusOK, response)
 }
 
 func formatMoney(amount money.Money) (string, error) {
@@ -409,7 +411,7 @@ func (handler *syntheticHandler) writeSessionError(w http.ResponseWriter, reques
 	http.Error(w, "No se pudo validar la sesión.", http.StatusServiceUnavailable)
 }
 
-func writeJSON(w http.ResponseWriter, status int, value any) {
+func writeSyntheticJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(value)
