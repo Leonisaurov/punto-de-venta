@@ -15,7 +15,6 @@ func NewHandler(version string) http.Handler {
 	mux.HandleFunc("GET /version", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSON(w, map[string]string{"version": version})
 	})
-	mux.Handle("/api/", http.NotFoundHandler())
 	mux.Handle("GET /", webui.Handler())
 	return mux
 }
