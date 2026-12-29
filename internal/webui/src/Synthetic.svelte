@@ -169,6 +169,12 @@
 	async function submitLogin(event: SubmitEvent): Promise<void> {
 		event.preventDefault();
 		if (busy || csrfToken === "") return;
+		const selector = credentialID.trim();
+		if (!/^[0-9a-f]{32}$/.test(selector)) {
+			loginError = "El identificador de acceso debe tener 32 caracteres hexadecimales.";
+			credentialsInvalid = true;
+			return;
+		}
 		busy = true;
 		loginError = "";
 		credentialsInvalid = false;
@@ -179,7 +185,7 @@
 				credentials: "same-origin",
 				cache: "no-store",
 				headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
-				body: JSON.stringify({ credential_id: credentialID.trim(), password }),
+				body: JSON.stringify({ credential_id: selector, password }),
 			});
 			password = "";
 			if (response.status === 401) {
@@ -289,7 +295,6 @@
 						autocapitalize="none"
 						enterkeyhint="next"
 						maxlength="32"
-						pattern="[0-9a-f]{32}"
 						spellcheck="false"
 						aria-invalid={credentialsInvalid ? "true" : undefined}
 						aria-describedby={credentialsInvalid ? "login-error" : undefined}
