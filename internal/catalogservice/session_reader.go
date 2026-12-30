@@ -1,19 +1,275 @@
 package catalogservice
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
+	"errors"
+	"time"
 
 	"github.com/Leonisaurov/punto-de-venta/internal/authentication"
 	"github.com/Leonisaurov/punto-de-venta/internal/authorization"
 	"github.com/Leonisaurov/punto-de-venta/internal/catalog"
 	"github.com/Leonisaurov/punto-de-venta/internal/identity"
 	"github.com/Leonisaurov/punto-de-venta/internal/keycustody"
+	"github.com/Leonisaurov/punto-de-venta/internal/money"
 )
 
 type SessionCatalog struct {
 	Categories []catalog.Category
 	Products   []catalog.Product
+}
+
+type SessionCommand struct {
+	Operation       string
+	Key             string
+	ID              string
+	ExpectedVersion int64
+	Name            string
+	CategoryID      string
+	PriceMinor      int64
+	CurrencyCode    string
+	CurrencyScale   uint8
+}
+
+// Mutate authorizes the live session and current permission before consulting
+// actor-scoped idempotency, then commits the domain change and records together
+// in the lease-owned transaction.
+func (reader *SessionReader) Mutate(ctx context.Context, token authentication.SessionToken, command SessionCommand) (json.RawMessage, error) {
+	if reader == nil || reader.lease == nil || reader.sessions == nil || ctx == nil {
+		return nil, ErrInvalidService
+	}
+	if command.Operation == "" || !validIdempotencyKey(command.Key) {
+		return nil, ErrInvalidCommand
+	}
+	request, err := json.Marshal(command)
+	if err != nil {
+		return nil, ErrInvalidCommand
+	}
+	hash := sha256.Sum256(request)
+	var result json.RawMessage
+	err = reader.lease.Transaction(ctx, func(tx *sql.Tx) error {
+		authenticated, err := reader.sessions.Validate(ctx, tx, token)
+		if err != nil {
+			return err
+		}
+		principal, policy, err := identity.ResolveForInstallation(ctx, tx, authenticated.ActorID, reader.lease, nil)
+		if err != nil {
+			return err
+		}
+		permission := authorization.PermissionCatalogCreate
+		switch command.Operation {
+		case "category.create", "product.create":
+			permission = authorization.PermissionCatalogCreate
+		case "category.update", "product.update":
+			permission = authorization.PermissionCatalogEdit
+		case "category.archive", "product.archive":
+			permission = authorization.PermissionCatalogArchive
+		default:
+			return ErrInvalidCommand
+		}
+		if !authorization.Evaluate(policy, &principal, permission).Allowed {
+			return ErrForbidden
+		}
+		actor, err := catalog.ParseID(string(principal.UserID()))
+		if err != nil {
+			return ErrInvalidActor
+		}
+		scope := actorScope(actor)
+		var previous []byte
+		var saved string
+		err = tx.QueryRowContext(ctx, `SELECT request_hash, response_json FROM idempotency_records WHERE scope=? AND idempotency_key=?`, scope, command.Key).Scan(&previous, &saved)
+		if err == nil {
+			if !bytes.Equal(previous, hash[:]) {
+				return ErrIdempotencyConflict
+			}
+			result = json.RawMessage(saved)
+			return nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return storageError(ctx)
+		}
+		occurred := time.Now().UTC().Format(time.RFC3339Nano)
+		result, err = applySessionCommand(ctx, tx, actor, command, occurred)
+		if err != nil {
+			return err
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO idempotency_records(scope,idempotency_key,request_hash,response_json,created_at) VALUES(?,?,?,?,?)`, scope, command.Key, hash[:], string(result), occurred); err != nil {
+			return storageError(ctx)
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return result, nil
+}
+
+func applySessionCommand(ctx context.Context, tx *sql.Tx, actor catalog.ID, c SessionCommand, at string) (json.RawMessage, error) {
+	var value any
+	var err error
+	switch c.Operation {
+	case "category.create":
+		name, e := catalog.NormalizeName(c.Name)
+		if e != nil {
+			return nil, e
+		}
+		found, e := catalog.CategoryNameExists(ctx, tx, name, "")
+		if e != nil {
+			return nil, e
+		}
+		if found {
+			return nil, ErrDuplicateName
+		}
+		id, e := catalog.NewID()
+		if e != nil {
+			return nil, ErrIdentifierGeneration
+		}
+		item := catalog.Category{ID: id, Name: name, IsActive: true, Version: 1}
+		e = catalog.InsertCategory(ctx, tx, item)
+		if e != nil {
+			return nil, e
+		}
+		err = writeMutationRecords(ctx, tx, actor, "category", id, "catalog.category.created", at, changeDetails{Result: item})
+		value = item
+	case "category.update", "category.archive":
+		id, e := parseCommandID(c.ID)
+		if e != nil {
+			return nil, e
+		}
+		current, e := catalog.CategoryByID(ctx, tx, id)
+		if e != nil {
+			return nil, e
+		}
+		if e = checkExpectedVersion(current.Version, current.IsActive, c.ExpectedVersion); e != nil {
+			return nil, e
+		}
+		item := current
+		if c.Operation == "category.update" {
+			name, e := catalog.NormalizeName(c.Name)
+			if e != nil {
+				return nil, e
+			}
+			exists, e := catalog.CategoryNameExists(ctx, tx, name, id)
+			if e != nil {
+				return nil, e
+			}
+			if exists {
+				return nil, ErrDuplicateName
+			}
+			item, e = catalog.UpdateCategory(ctx, tx, id, c.ExpectedVersion, name)
+		} else {
+			item, e = catalog.ArchiveCategory(ctx, tx, id, c.ExpectedVersion)
+		}
+		if e != nil {
+			return nil, e
+		}
+		action := "catalog.category.updated"
+		if c.Operation == "category.archive" {
+			action = "catalog.category.archived"
+		}
+		err = writeMutationRecords(ctx, tx, actor, "category", id, action, at, changeDetails{Previous: current, Result: item})
+		value = item
+	case "product.create":
+		name, e := catalog.NormalizeName(c.Name)
+		if e != nil {
+			return nil, e
+		}
+		id, e := parseCommandID(c.CategoryID)
+		if e != nil {
+			return nil, e
+		}
+		currency, e := money.NewCurrency(c.CurrencyCode, c.CurrencyScale)
+		if e != nil {
+			return nil, ErrInvalidPrice
+		}
+		price, e := money.New(c.PriceMinor, currency)
+		if e != nil || catalog.ValidateBasePrice(price) != nil {
+			return nil, ErrInvalidPrice
+		}
+		category, e := catalog.CategoryByID(ctx, tx, id)
+		if e != nil {
+			return nil, e
+		}
+		if !category.IsActive {
+			return nil, ErrInvalidState
+		}
+		exists, e := catalog.ProductNameExists(ctx, tx, id, name, "")
+		if e != nil {
+			return nil, e
+		}
+		if exists {
+			return nil, ErrDuplicateName
+		}
+		productID, e := catalog.NewID()
+		if e != nil {
+			return nil, ErrIdentifierGeneration
+		}
+		item := catalog.Product{ID: productID, Name: name, CategoryID: id, BasePrice: price, IsActive: true, Version: 1}
+		e = catalog.InsertProduct(ctx, tx, item)
+		if e != nil {
+			return nil, e
+		}
+		err = writeMutationRecords(ctx, tx, actor, "product", item.ID, "catalog.product.created", at, changeDetails{Result: snapshotProduct(item)})
+		value = snapshotProduct(item)
+	case "product.update", "product.archive":
+		id, e := parseCommandID(c.ID)
+		if e != nil {
+			return nil, e
+		}
+		current, e := catalog.ProductByID(ctx, tx, id)
+		if e != nil {
+			return nil, e
+		}
+		if e = checkExpectedVersion(current.Version, current.IsActive, c.ExpectedVersion); e != nil {
+			return nil, e
+		}
+		item := current
+		action := "catalog.product.updated"
+		if c.Operation == "product.update" {
+			name, e := catalog.NormalizeName(c.Name)
+			if e != nil {
+				return nil, e
+			}
+			categoryID, e := parseCommandID(c.CategoryID)
+			if e != nil {
+				return nil, e
+			}
+			category, e := catalog.CategoryByID(ctx, tx, categoryID)
+			if e != nil {
+				return nil, e
+			}
+			if !category.IsActive && categoryID != current.CategoryID {
+				return nil, ErrInvalidState
+			}
+			exists, e := catalog.ProductNameExists(ctx, tx, categoryID, name, id)
+			if e != nil {
+				return nil, e
+			}
+			if exists {
+				return nil, ErrDuplicateName
+			}
+			item, e = catalog.UpdateProduct(ctx, tx, id, c.ExpectedVersion, name, categoryID)
+		} else {
+			action = "catalog.product.archived"
+			item, e = catalog.ArchiveProduct(ctx, tx, id, c.ExpectedVersion)
+		}
+		if e != nil {
+			return nil, e
+		}
+		err = writeMutationRecords(ctx, tx, actor, "product", id, action, at, changeDetails{Previous: snapshotProduct(current), Result: snapshotProduct(item)})
+		value = snapshotProduct(item)
+	}
+	if err != nil {
+		return nil, err
+	}
+	encoded, err := json.Marshal(value)
+	if err != nil {
+		return nil, ErrPersistence
+	}
+	return encoded, nil
 }
 
 // SessionReader owns one lease transaction for session validation, current
@@ -31,6 +287,10 @@ func NewSessionReader(lease *keycustody.StoreLease, sessions *authentication.Ser
 }
 
 func (reader *SessionReader) Read(ctx context.Context, token authentication.SessionToken) (SessionCatalog, error) {
+	return reader.ReadWithArchived(ctx, token, false)
+}
+
+func (reader *SessionReader) ReadWithArchived(ctx context.Context, token authentication.SessionToken, includeArchived bool) (SessionCatalog, error) {
 	if reader == nil || reader.lease == nil || reader.sessions == nil || ctx == nil {
 		return SessionCatalog{}, ErrInvalidService
 	}
@@ -48,11 +308,11 @@ func (reader *SessionReader) Read(ctx context.Context, token authentication.Sess
 		if !decision.Allowed {
 			return ErrForbidden
 		}
-		categories, err := catalog.ListCategories(ctx, tx, false)
+		categories, err := catalog.ListCategories(ctx, tx, includeArchived)
 		if err != nil {
 			return err
 		}
-		products, err := catalog.ListProducts(ctx, tx, false)
+		products, err := catalog.ListProducts(ctx, tx, includeArchived)
 		if err != nil {
 			return err
 		}

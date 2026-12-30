@@ -64,8 +64,10 @@ type catalogResponse struct {
 }
 
 type categoryResponse struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+	ID      string `json:"id"`
+	Name    string `json:"name"`
+	Active  bool   `json:"active"`
+	Version string `json:"version"`
 }
 
 type productResponse struct {
@@ -75,6 +77,19 @@ type productResponse struct {
 	Price      string `json:"price"`
 	Currency   string `json:"currency"`
 	Active     bool   `json:"active"`
+	Version    string `json:"version"`
+}
+
+type mutationRequest struct {
+	Operation       string `json:"operation"`
+	Key             string `json:"idempotency_key"`
+	ID              string `json:"id"`
+	ExpectedVersion string `json:"expected_version"`
+	Name            string `json:"name"`
+	CategoryID      string `json:"category_id"`
+	PriceMinor      string `json:"price_minor"`
+	CurrencyCode    string `json:"currency_code"`
+	CurrencyScale   uint8  `json:"currency_scale"`
 }
 
 func NewSyntheticHandler(config SyntheticConfig) (http.Handler, error) {
@@ -100,6 +115,7 @@ func NewSyntheticHandler(config SyntheticConfig) (http.Handler, error) {
 	mux.HandleFunc("GET /api/session", handler.sessionStatus)
 	mux.HandleFunc("POST /api/logout", handler.logout)
 	mux.HandleFunc("GET /api/catalog", handler.readCatalog)
+	mux.HandleFunc("POST /api/catalog/mutations", handler.mutateCatalog)
 	mux.Handle("GET /", webui.SyntheticHandler())
 	return http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		setSyntheticSecurityHeaders(w.Header())
@@ -287,7 +303,8 @@ func (handler *syntheticHandler) readCatalog(w http.ResponseWriter, request *htt
 		http.Error(w, "La sesión no está activa.", http.StatusUnauthorized)
 		return
 	}
-	data, err := handler.catalog.Read(request.Context(), token)
+	includeArchived := request.URL.Query().Get("archived") == "1"
+	data, err := handler.catalog.ReadWithArchived(request.Context(), token, includeArchived)
 	if err != nil {
 		if errors.Is(err, authentication.ErrSessionInvalid) {
 			handler.clearSessionCookie(w)
@@ -309,7 +326,7 @@ func (handler *syntheticHandler) readCatalog(w http.ResponseWriter, request *htt
 		Products:   make([]productResponse, 0, len(data.Products)),
 	}
 	for _, category := range data.Categories {
-		response.Categories = append(response.Categories, categoryResponse{ID: category.ID.String(), Name: category.Name})
+		response.Categories = append(response.Categories, categoryResponse{ID: category.ID.String(), Name: category.Name, Active: category.IsActive, Version: strconv.FormatInt(category.Version, 10)})
 	}
 	for _, product := range data.Products {
 		price, err := formatMoney(product.BasePrice)
@@ -319,10 +336,96 @@ func (handler *syntheticHandler) readCatalog(w http.ResponseWriter, request *htt
 		}
 		response.Products = append(response.Products, productResponse{
 			ID: product.ID.String(), Name: product.Name, CategoryID: product.CategoryID.String(),
-			Price: price, Currency: product.BasePrice.Currency().Code(), Active: product.IsActive,
+			Price: price, Currency: product.BasePrice.Currency().Code(), Active: product.IsActive, Version: strconv.FormatInt(product.Version, 10),
 		})
 	}
 	writeSyntheticJSON(w, http.StatusOK, response)
+}
+
+func (handler *syntheticHandler) mutateCatalog(w http.ResponseWriter, request *http.Request) {
+	if !handler.verifyOrigin(request) {
+		http.Error(w, "solicitud no permitida", http.StatusForbidden)
+		return
+	}
+	if !strings.HasPrefix(request.Header.Get("Content-Type"), "application/json") {
+		http.Error(w, "solicitud inválida", http.StatusBadRequest)
+		return
+	}
+	token, ok := readSessionCookie(request)
+	if !ok {
+		http.Error(w, "La sesión no está activa.", http.StatusUnauthorized)
+		return
+	}
+	var input mutationRequest
+	decoder := json.NewDecoder(request.Body)
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&input); err != nil {
+		http.Error(w, "solicitud inválida", http.StatusBadRequest)
+		return
+	}
+	var extra any
+	if err := decoder.Decode(&extra); !errors.Is(err, io.EOF) {
+		http.Error(w, "solicitud inválida", http.StatusBadRequest)
+		return
+	}
+	var expected int64
+	if input.ExpectedVersion != "" {
+		value, err := strconv.ParseInt(input.ExpectedVersion, 10, 64)
+		if err != nil {
+			http.Error(w, "versión inválida", http.StatusBadRequest)
+			return
+		}
+		expected = value
+	}
+	var minor int64
+	if input.PriceMinor != "" {
+		value, err := strconv.ParseInt(input.PriceMinor, 10, 64)
+		if err != nil {
+			http.Error(w, "precio inválido", http.StatusBadRequest)
+			return
+		}
+		minor = value
+	}
+	csrf := singleHeaderValue(request, "X-CSRF-Token")
+	err := handler.transactions.Transaction(request.Context(), func(tx *sql.Tx) error {
+		_, err := handler.sessions.ValidateCSRF(request.Context(), tx, token, csrf)
+		return err
+	})
+	if errors.Is(err, authentication.ErrCSRFInvalid) {
+		http.Error(w, "solicitud no permitida", http.StatusForbidden)
+		return
+	}
+	if err != nil {
+		handler.writeSessionError(w, request, err)
+		return
+	}
+	result, err := handler.catalog.Mutate(request.Context(), token, catalogservice.SessionCommand{Operation: input.Operation, Key: input.Key, ID: input.ID, ExpectedVersion: expected, Name: input.Name, CategoryID: input.CategoryID, PriceMinor: minor, CurrencyCode: input.CurrencyCode, CurrencyScale: input.CurrencyScale})
+	if err != nil {
+		status := http.StatusBadRequest
+		message := "No se pudo guardar el cambio."
+		switch {
+		case errors.Is(err, authentication.ErrSessionInvalid):
+			status = http.StatusUnauthorized
+			message = "La sesión no está activa."
+		case errors.Is(err, catalogservice.ErrForbidden):
+			status = http.StatusForbidden
+			message = "No tienes permiso para realizar este cambio."
+		case errors.Is(err, catalogservice.ErrVersionConflict):
+			status = http.StatusConflict
+			message = "El registro cambió. Actualiza el catálogo e inténtalo de nuevo."
+		case errors.Is(err, catalogservice.ErrDuplicateName):
+			status = http.StatusConflict
+			message = "Ya existe un registro activo con ese nombre."
+		case errors.Is(err, catalogservice.ErrIdempotencyConflict):
+			status = http.StatusConflict
+			message = "La clave de operación ya se usó para otro cambio."
+		case request.Context().Err() != nil:
+			return
+		}
+		http.Error(w, message, status)
+		return
+	}
+	writeSyntheticJSON(w, http.StatusOK, json.RawMessage(result))
 }
 
 func formatMoney(amount money.Money) (string, error) {

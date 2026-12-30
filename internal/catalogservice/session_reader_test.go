@@ -3,6 +3,7 @@ package catalogservice
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -102,10 +103,49 @@ func TestSessionReaderUsesLeaseTransactionAndCurrentCatalogPermission(t *testing
 		if _, err := reader.Read(ctx, token); !errors.Is(err, ErrForbidden) {
 			return errors.New("owner-named role received catalog.read without a persisted grant")
 		}
+		if _, err := reader.Mutate(ctx, token, SessionCommand{Operation: "category.create", Key: "unauthorized-create", Name: "Bebidas nuevas"}); !errors.Is(err, ErrForbidden) {
+			return errors.New("catalog mutation succeeded without an explicit current grant")
+		}
 		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
 			_, err := tx.ExecContext(ctx, `INSERT INTO role_permission_grants (role_id, permission_id) VALUES (?, ?)`, roleID, string(authorization.PermissionCatalogRead))
 			return err
 		}); err != nil {
+			return err
+		}
+		for _, permission := range []authorization.Permission{authorization.PermissionCatalogCreate, authorization.PermissionCatalogEdit, authorization.PermissionCatalogArchive} {
+			if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+				_, e := tx.ExecContext(ctx, `INSERT INTO role_permission_grants(role_id,permission_id) VALUES(?,?)`, roleID, string(permission))
+				return e
+			}); err != nil {
+				return err
+			}
+		}
+		created, err := reader.Mutate(ctx, token, SessionCommand{Operation: "category.create", Key: "category-intent-1", Name: "Comida nueva"})
+		if err != nil {
+			return err
+		}
+		if _, err := reader.Mutate(ctx, token, SessionCommand{Operation: "category.create", Key: "category-intent-1", Name: "Comida nueva"}); err != nil {
+			return errors.New("same category intent was not replayed")
+		}
+		if _, err := reader.Mutate(ctx, token, SessionCommand{Operation: "category.create", Key: "category-intent-1", Name: "Otra comida"}); !errors.Is(err, ErrIdempotencyConflict) {
+			return errors.New("changed intent reused the old idempotency key")
+		}
+		var createdCategory catalog.Category
+		if err := json.Unmarshal(created, &createdCategory); err != nil {
+			return err
+		}
+		updated, err := reader.Mutate(ctx, token, SessionCommand{Operation: "category.update", Key: "category-intent-2", ID: createdCategory.ID.String(), ExpectedVersion: 1, Name: "Comida editada"})
+		if err != nil {
+			return err
+		}
+		if _, err := reader.Mutate(ctx, token, SessionCommand{Operation: "category.archive", Key: "category-intent-3", ID: createdCategory.ID.String(), ExpectedVersion: 1}); !errors.Is(err, ErrVersionConflict) {
+			return errors.New("stale category version was not rejected")
+		}
+		var updatedCategory catalog.Category
+		if err := json.Unmarshal(updated, &updatedCategory); err != nil {
+			return err
+		}
+		if _, err := reader.Mutate(ctx, token, SessionCommand{Operation: "category.archive", Key: "category-intent-4", ID: createdCategory.ID.String(), ExpectedVersion: updatedCategory.Version}); err != nil {
 			return err
 		}
 
