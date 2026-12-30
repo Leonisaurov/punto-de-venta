@@ -162,6 +162,11 @@ async function main() {
 	assert.equal(sessionCookie.path, "/");
 	assert.equal(await page.evaluate(() => document.cookie), "", "the HttpOnly session cookie must be hidden from JavaScript");
 	assert.deepEqual(await page.evaluate(() => [localStorage.length, sessionStorage.length]), [0, 0]);
+	const rejectedMutation = await page.evaluate(async () => {
+		const response = await fetch("/api/catalog/mutations", { method:"POST", credentials:"same-origin", headers:{"Content-Type":"application/json","X-CSRF-Token":"invalid-synthetic-csrf"}, body:JSON.stringify({operation:"category.create",idempotency_key:"invalid-csrf",name:"No debe crearse"}) });
+		return response.status;
+	});
+	assert.equal(rejectedMutation,403,"catalog mutation must reject invalid CSRF before processing");
 	await page.screenshot({ path: path.join(screenshotDirectory, "desktop-catalog.png"), fullPage: true });
 	await page.getByLabel("Nombre", { exact: true }).first().fill("Categoría Firefox");
 	await page.getByRole("button", { name: "Crear categoría" }).click();

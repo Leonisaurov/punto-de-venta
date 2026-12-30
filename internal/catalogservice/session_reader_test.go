@@ -128,6 +128,21 @@ func TestSessionReaderUsesLeaseTransactionAndCurrentCatalogPermission(t *testing
 		if _, err := reader.Mutate(ctx, token, SessionCommand{Operation: "category.create", Key: "category-intent-1", Name: "Comida nueva"}); err != nil {
 			return errors.New("same category intent was not replayed")
 		}
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			_, e := tx.ExecContext(ctx, `DELETE FROM role_permission_grants WHERE role_id=? AND permission_id=?`, roleID, string(authorization.PermissionCatalogCreate))
+			return e
+		}); err != nil {
+			return err
+		}
+		if _, err := reader.Mutate(ctx, token, SessionCommand{Operation: "category.create", Key: "category-intent-1", Name: "Comida nueva"}); !errors.Is(err, ErrForbidden) {
+			return errors.New("revoked create permission was bypassed by idempotency replay")
+		}
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			_, e := tx.ExecContext(ctx, `INSERT INTO role_permission_grants(role_id,permission_id) VALUES(?,?)`, roleID, string(authorization.PermissionCatalogCreate))
+			return e
+		}); err != nil {
+			return err
+		}
 		if _, err := reader.Mutate(ctx, token, SessionCommand{Operation: "category.create", Key: "category-intent-1", Name: "Otra comida"}); !errors.Is(err, ErrIdempotencyConflict) {
 			return errors.New("changed intent reused the old idempotency key")
 		}
