@@ -551,4 +551,19 @@ p {
 	.product-price {
 		font-size: 0.98rem;
 	}
+
+	.product-row {
+		flex-wrap: wrap;
+		justify-content: flex-start;
+	}
+
+	.product-description {
+		flex: 1 1 7rem;
+		min-inline-size: 0;
+	}
+
+	.product-row .secondary-button {
+		flex: 1 1 100%;
+		inline-size: 100%;
+	}
 }
