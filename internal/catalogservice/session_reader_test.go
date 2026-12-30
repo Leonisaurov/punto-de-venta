@@ -157,6 +157,24 @@ func TestSessionReaderUsesLeaseTransactionAndCurrentCatalogPermission(t *testing
 		if _, err := reader.Mutate(ctx, token, SessionCommand{Operation: "category.archive", Key: "category-intent-4", ID: createdResult.ID, ExpectedVersion: version}); err != nil {
 			return err
 		}
+		zeroProduct, err := reader.Mutate(ctx, token, SessionCommand{Operation: "product.create", Key: "product-zero", Name: "Artículo gratuito", CategoryID: categoryID.String(), PriceMinor: 0, CurrencyCode: "MXN", CurrencyScale: 2})
+		if err != nil {
+			return err
+		}
+		var zeroResult struct {
+			ID      string `json:"id"`
+			Price   string `json:"price"`
+			Version string `json:"version"`
+		}
+		if err := json.Unmarshal(zeroProduct, &zeroResult); err != nil {
+			return err
+		}
+		if zeroResult.Price != "0.00" || zeroResult.Version != "1" {
+			return errors.New("zero price or exact version was not preserved")
+		}
+		if _, err := reader.Mutate(ctx, token, SessionCommand{Operation: "product.archive", Key: "product-archive", ID: zeroResult.ID, ExpectedVersion: 1}); err != nil {
+			return err
+		}
 
 		result, err := reader.Read(ctx, token)
 		if err != nil {

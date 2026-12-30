@@ -286,8 +286,17 @@ func seedSyntheticIdentity(ctx context.Context, vault *keycustody.Vault, actorID
 			if _, err := tx.ExecContext(ctx, `INSERT INTO actors (actor_id, role_id) VALUES (?, ?)`, actorID.String(), roleID); err != nil {
 				return err
 			}
-			_, err := tx.ExecContext(ctx, `INSERT INTO role_permission_grants (role_id, permission_id) VALUES (?, ?)`, roleID, string(authorization.PermissionCatalogRead))
-			return err
+			for _, permission := range []authorization.Permission{
+				authorization.PermissionCatalogRead,
+				authorization.PermissionCatalogCreate,
+				authorization.PermissionCatalogEdit,
+				authorization.PermissionCatalogArchive,
+			} {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO role_permission_grants (role_id, permission_id) VALUES (?, ?)`, roleID, string(permission)); err != nil {
+					return err
+				}
+			}
+			return nil
 		})
 	})
 }
