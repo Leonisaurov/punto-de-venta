@@ -7,6 +7,8 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/Leonisaurov/punto-de-venta/internal/authentication"
@@ -133,7 +135,7 @@ func applySessionCommand(ctx context.Context, tx *sql.Tx, actor catalog.ID, c Se
 			return nil, e
 		}
 		err = writeMutationRecords(ctx, tx, actor, "category", id, "catalog.category.created", at, changeDetails{Result: item})
-		value = item
+		value = sessionCategoryResult(item)
 	case "category.update", "category.archive":
 		id, e := parseCommandID(c.ID)
 		if e != nil {
@@ -171,7 +173,7 @@ func applySessionCommand(ctx context.Context, tx *sql.Tx, actor catalog.ID, c Se
 			action = "catalog.category.archived"
 		}
 		err = writeMutationRecords(ctx, tx, actor, "category", id, action, at, changeDetails{Previous: current, Result: item})
-		value = item
+		value = sessionCategoryResult(item)
 	case "product.create":
 		name, e := catalog.NormalizeName(c.Name)
 		if e != nil {
@@ -213,7 +215,7 @@ func applySessionCommand(ctx context.Context, tx *sql.Tx, actor catalog.ID, c Se
 			return nil, e
 		}
 		err = writeMutationRecords(ctx, tx, actor, "product", item.ID, "catalog.product.created", at, changeDetails{Result: snapshotProduct(item)})
-		value = snapshotProduct(item)
+		value = sessionProductResult(item)
 	case "product.update", "product.archive":
 		id, e := parseCommandID(c.ID)
 		if e != nil {
@@ -260,7 +262,7 @@ func applySessionCommand(ctx context.Context, tx *sql.Tx, actor catalog.ID, c Se
 			return nil, e
 		}
 		err = writeMutationRecords(ctx, tx, actor, "product", id, action, at, changeDetails{Previous: snapshotProduct(current), Result: snapshotProduct(item)})
-		value = snapshotProduct(item)
+		value = sessionProductResult(item)
 	}
 	if err != nil {
 		return nil, err
@@ -270,6 +272,31 @@ func applySessionCommand(ctx context.Context, tx *sql.Tx, actor catalog.ID, c Se
 		return nil, ErrPersistence
 	}
 	return encoded, nil
+}
+
+func sessionCategoryResult(c catalog.Category) map[string]any {
+	return map[string]any{"id": c.ID.String(), "name": c.Name, "active": c.IsActive, "version": strconv.FormatInt(c.Version, 10)}
+}
+
+func sessionProductResult(p catalog.Product) map[string]any {
+	price, _ := formatServiceMoney(p.BasePrice)
+	return map[string]any{"id": p.ID.String(), "name": p.Name, "category_id": p.CategoryID.String(), "price": price, "currency": p.BasePrice.Currency().Code(), "active": p.IsActive, "version": strconv.FormatInt(p.Version, 10)}
+}
+
+func formatServiceMoney(value money.Money) (string, error) {
+	if !value.Valid() {
+		return "", ErrInvalidPrice
+	}
+	digits := strconv.FormatInt(value.MinorUnits(), 10)
+	scale := int(value.Currency().Scale())
+	if scale > 0 {
+		if len(digits) <= scale {
+			digits = strings.Repeat("0", scale+1-len(digits)) + digits
+		}
+		at := len(digits) - scale
+		digits = digits[:at] + "." + digits[at:]
+	}
+	return digits, nil
 }
 
 // SessionReader owns one lease transaction for session validation, current

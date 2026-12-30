@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onMount } from "svelte";
 
-	type Category = { id: string; name: string };
+	type Category = { id: string; name: string; active: boolean; version: string };
 	type Product = {
 		id: string;
 		name: string;
@@ -9,6 +9,7 @@
 		price: string;
 		currency: string;
 		active: boolean;
+		version: string;
 	};
 	type Catalog = { categories: Category[]; products: Product[] };
 	type SessionResponse = { authenticated: true; csrf_token: string };
@@ -30,13 +31,24 @@
 	let sessionExpired = $state(false);
 	let busy = $state(false);
 	let catalogLoading = $state(false);
+	let showArchived = $state(false);
+	let mutationError = $state("");
+	let draftName = $state("");
+	let draftCategory = $state("");
+	let draftPrice = $state("0.00");
+	function decimalMinor(value: string): string | null {
+		const match = /^(0|[1-9]\\d*)(?:\\.(\\d{1,2}))?$/.exec(value.trim());
+		if (!match) return null;
+		const amount = BigInt(match[1]) * 100n + BigInt((match[2] ?? "").padEnd(2,"0") || "0");
+		return amount <= 9223372036854775807n ? amount.toString() : null;
+	}
 
 	let visibleProducts = $derived.by(() => {
 		const query = search.trim().toLocaleLowerCase("es-MX");
 		return (catalog?.products ?? []).filter((product) => {
 			const matchesCategory = selectedCategoryID === "" || product.category_id === selectedCategoryID;
 			const matchesName = query === "" || product.name.toLocaleLowerCase("es-MX").includes(query);
-			return product.active && matchesCategory && matchesName;
+			return product.active === !showArchived && matchesCategory && matchesName;
 		});
 	});
 
@@ -104,7 +116,7 @@
 		catalogLoading = true;
 		catalogError = "";
 		try {
-			const response = await fetch("/api/catalog", { cache: "no-store", credentials: "same-origin" });
+			const response = await fetch(showArchived ? "/api/catalog?archived=1" : "/api/catalog", { cache: "no-store", credentials: "same-origin" });
 			if (response.status === 401) {
 				await requireLogin(true);
 				return;
@@ -130,6 +142,20 @@
 			catalogLoading = false;
 		}
 	}
+
+	async function mutate(operation: string, fields: Record<string, string>): Promise<void> {
+		if (busy || !csrfToken) return;
+		busy = true; mutationError = "";
+		try {
+			const response = await fetch("/api/catalog/mutations", {method:"POST",credentials:"same-origin",cache:"no-store",headers:{"Content-Type":"application/json","X-CSRF-Token":csrfToken},body:JSON.stringify({operation,idempotency_key:crypto.randomUUID(),...fields})});
+			if (response.status === 401) { await requireLogin(true); return; }
+			if (!response.ok) { mutationError = (await response.text()).trim() || "No se pudo guardar el cambio."; return; }
+			draftName = ""; draftPrice = "0.00"; await loadCatalog();
+		} catch { mutationError = "No se pudo conectar con la aplicación. El cambio puede no haberse guardado."; }
+		finally { busy = false; }
+	}
+
+	function setArchived(value: boolean): void { showArchived = value; selectedCategoryID = ""; void loadCatalog(); }
 
 	async function bootstrap(isActive: () => boolean): Promise<void> {
 		try {
@@ -336,7 +362,7 @@
 			<div class="catalog-heading">
 				<div>
 					<h1>Catálogo</h1>
-					<p>Consulta de productos · solo lectura</p>
+					<p>Entorno sintético · catálogo {showArchived ? "archivado" : "activo"}</p>
 				</div>
 				<div class="catalog-actions">
 					<button class="secondary-button" type="button" onclick={loadCatalog} disabled={catalogLoading || busy}>
@@ -347,6 +373,27 @@
 					</button>
 				</div>
 			</div>
+			<div class="catalog-actions" aria-label="Estado del catálogo">
+				<button class="secondary-button" aria-pressed={!showArchived} onclick={() => setArchived(false)} type="button">Activos</button>
+				<button class="secondary-button" aria-pressed={showArchived} onclick={() => setArchived(true)} type="button">Archivados</button>
+			</div>
+			{#if mutationError}<p class="error-message" role="alert">{mutationError}</p>{/if}
+			<section class="login-panel" aria-labelledby="create-category-title">
+				<h2 id="create-category-title">Crear categoría</h2>
+				<form onsubmit={(event) => { event.preventDefault(); void mutate("category.create", {name:draftName}); }}>
+					<label for="new-category">Nombre</label><input id="new-category" bind:value={draftName} required maxlength="120" />
+					<button class="primary-button" disabled={busy || showArchived}>Crear categoría</button>
+				</form>
+			</section>
+			<section class="login-panel" aria-labelledby="create-product-title">
+				<h2 id="create-product-title">Crear producto</h2>
+				<form onsubmit={(event) => { event.preventDefault(); const minor = decimalMinor(draftPrice); if (minor === null) { mutationError = "Escribe un precio MXN válido con hasta dos decimales."; return; } void mutate("product.create", {name:draftName,category_id:draftCategory,price_minor:minor,currency_code:"MXN",currency_scale:"2"}); }}>
+					<label for="new-product">Nombre</label><input id="new-product" bind:value={draftName} required maxlength="120" />
+					<label for="new-product-category">Categoría</label><select id="new-product-category" bind:value={draftCategory} required><option value="">Selecciona</option>{#each catalog?.categories.filter((item)=>item.active) ?? [] as category}<option value={category.id}>{category.name}</option>{/each}</select>
+					<label for="new-product-price">Precio inicial (MXN)</label><input id="new-product-price" inputmode="decimal" bind:value={draftPrice} required />
+					<button class="primary-button" disabled={busy || showArchived}>Crear producto</button>
+				</form>
+			</section>
 			{#if logoutError}
 				<p class="error-message" role="alert">{logoutError}</p>
 			{/if}
@@ -371,6 +418,10 @@
 							>
 								{category.name}
 							</button>
+							{#if !showArchived}
+								<button type="button" class="secondary-button" onclick={() => { const name = prompt("Nuevo nombre de categoría", category.name); if (name !== null) void mutate("category.update", {id:category.id,expected_version:category.version,name}); }}>Renombrar</button>
+								<button type="button" class="secondary-button" onclick={() => void mutate("category.archive", {id:category.id,expected_version:category.version})}>Archivar</button>
+							{/if}
 						{/each}
 					</div>
 				</aside>
@@ -405,6 +456,10 @@
 										<p>{catalog?.categories.find((category) => category.id === product.category_id)?.name ?? "Sin categoría"}</p>
 									</div>
 									<p class="product-price"><span>{product.currency}</span> {product.price}</p>
+									{#if !showArchived}
+										<button class="secondary-button" type="button" onclick={() => { const name=prompt("Nombre del producto",product.name); if(name!==null) void mutate("product.update",{id:product.id,expected_version:product.version,name,category_id:product.category_id}); }}>Editar nombre/categoría</button>
+										<button class="secondary-button" type="button" onclick={() => void mutate("product.archive",{id:product.id,expected_version:product.version})}>Archivar</button>
+									{/if}
 								</li>
 							{/each}
 						</ul>

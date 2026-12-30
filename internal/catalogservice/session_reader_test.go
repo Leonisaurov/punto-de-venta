@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
@@ -130,22 +131,30 @@ func TestSessionReaderUsesLeaseTransactionAndCurrentCatalogPermission(t *testing
 		if _, err := reader.Mutate(ctx, token, SessionCommand{Operation: "category.create", Key: "category-intent-1", Name: "Otra comida"}); !errors.Is(err, ErrIdempotencyConflict) {
 			return errors.New("changed intent reused the old idempotency key")
 		}
-		var createdCategory catalog.Category
-		if err := json.Unmarshal(created, &createdCategory); err != nil {
+		var createdResult struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(created, &createdResult); err != nil {
 			return err
 		}
-		updated, err := reader.Mutate(ctx, token, SessionCommand{Operation: "category.update", Key: "category-intent-2", ID: createdCategory.ID.String(), ExpectedVersion: 1, Name: "Comida editada"})
+		updated, err := reader.Mutate(ctx, token, SessionCommand{Operation: "category.update", Key: "category-intent-2", ID: createdResult.ID, ExpectedVersion: 1, Name: "Comida editada"})
 		if err != nil {
 			return err
 		}
-		if _, err := reader.Mutate(ctx, token, SessionCommand{Operation: "category.archive", Key: "category-intent-3", ID: createdCategory.ID.String(), ExpectedVersion: 1}); !errors.Is(err, ErrVersionConflict) {
+		if _, err := reader.Mutate(ctx, token, SessionCommand{Operation: "category.archive", Key: "category-intent-3", ID: createdResult.ID, ExpectedVersion: 1}); !errors.Is(err, ErrVersionConflict) {
 			return errors.New("stale category version was not rejected")
 		}
-		var updatedCategory catalog.Category
-		if err := json.Unmarshal(updated, &updatedCategory); err != nil {
+		var updatedResult struct {
+			Version string `json:"version"`
+		}
+		if err := json.Unmarshal(updated, &updatedResult); err != nil {
 			return err
 		}
-		if _, err := reader.Mutate(ctx, token, SessionCommand{Operation: "category.archive", Key: "category-intent-4", ID: createdCategory.ID.String(), ExpectedVersion: updatedCategory.Version}); err != nil {
+		version, err := strconv.ParseInt(updatedResult.Version, 10, 64)
+		if err != nil {
+			return err
+		}
+		if _, err := reader.Mutate(ctx, token, SessionCommand{Operation: "category.archive", Key: "category-intent-4", ID: createdResult.ID, ExpectedVersion: version}); err != nil {
 			return err
 		}
 
