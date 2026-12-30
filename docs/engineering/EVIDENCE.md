@@ -1,5 +1,16 @@
 # Engineering evidence log
 
+## Phase 1C.5 — authorized interactive catalog management (in progress)
+
+- Feature branch: `codex/phase-1c5-authorized-catalog`; pushed candidates `e691a6c28278993356f18fbb46a62fc982321d26`, `f2ef276762a2db386fc530d46f32d57585485e9c`, and current `ca367dc596a847341f5225ef14edd538c5ee91a4`. Each push was checked against the remote feature ref; develop remains at `e4f86fb88534b29c030242f2df8bd95c6237f668`.
+- Added caller-owned lease transaction mutation boundary in `internal/catalogservice.SessionReader`: current session/credential and current installation identity/explicit permission before idempotency lookup/replay; actor-scoped keys; expected-version checks; domain write, audit/outbox/idempotency atomic. Commands cover category/product create, non-price edit and archive.
+- Synthetic HTTPS mutation route uses existing Secure/HttpOnly/SameSite session cookie, exact Host/Origin, session CSRF token, bounded JSON, sanitized errors and no-store headers. Catalog read supports `archived=1`. Synthetic operator has explicit read/create/edit/archive grants and no price-modify grant.
+- Spanish interface has create category/product, exact string-to-BigInt minor-unit conversion (including zero), product name/category edit, archive and active/archive filtering. No existing-product price edit was added.
+- Focused `PATH=/tmp/pdv-tools/go127/bin:$PATH GOMAXPROCS=1 go test -p 1 ./internal/catalogservice ./internal/httpapi` passed. Full local `PATH=/tmp/pdv-tools/go127/bin:$PATH GOMAXPROCS=1 go test -p 1 ./...` passed after explicit grants and zero-price/service tests. `npm run check` passed with two Svelte deprecation warnings; `npm run build` passed. Linux demo smoke `CGO_ENABLED=0 go build -p 1 -trimpath -o /tmp/pdv-tools/punto-linux-amd64 ./cmd/punto && python3 tools/ci-smoke-demo.py /tmp/pdv-tools/punto-linux-amd64` passed.
+- Hosted Actions workflow dispatch `52849234419` was triggered on feature ref candidate `ca367dc...`; frontend, Go suite, Linux smoke, Windows amd64/386 cross-builds and trusted-CA Firefox E2E outcomes/screenshots are pending.
+- Port 8080 is already bound by the environment `config_server` on `0.0.0.0:8080`; the safe demo could not bind. No process was stopped. Authenticated synthetic HTTPS was not weakened for preview.
+- Remaining: inspect hosted results/screenshots and add real HTTP/E2E coverage for read-only denial and CSRF/replay cases. No production or real-data readiness is implied.
+
 The Phase 0B Go demo and embedded Svelte web foundation passed exact-SHA hosted qualification. Production/platform gates remain open. Append only executed results; distinguish implementation from qualification. This public log omits personal paths, account-administrative information, and previous private Git history.
 
 Entry template:

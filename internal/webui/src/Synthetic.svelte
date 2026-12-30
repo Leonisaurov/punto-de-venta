@@ -36,6 +36,8 @@
 	let draftName = $state("");
 	let draftCategory = $state("");
 	let draftPrice = $state("0.00");
+	let pendingIntent = "";
+	let pendingKey = "";
 	function decimalMinor(value: string): string | null {
 		const match = /^(0|[1-9]\\d*)(?:\\.(\\d{1,2}))?$/.exec(value.trim());
 		if (!match) return null;
@@ -147,9 +149,12 @@
 		if (busy || !csrfToken) return;
 		busy = true; mutationError = "";
 		try {
-			const response = await fetch("/api/catalog/mutations", {method:"POST",credentials:"same-origin",cache:"no-store",headers:{"Content-Type":"application/json","X-CSRF-Token":csrfToken},body:JSON.stringify({operation,idempotency_key:crypto.randomUUID(),...fields})});
+			const intent = JSON.stringify([operation, fields]);
+			if (pendingIntent !== intent) { pendingIntent = intent; pendingKey = crypto.randomUUID(); }
+			const response = await fetch("/api/catalog/mutations", {method:"POST",credentials:"same-origin",cache:"no-store",headers:{"Content-Type":"application/json","X-CSRF-Token":csrfToken},body:JSON.stringify({operation,idempotency_key:pendingKey,...fields})});
 			if (response.status === 401) { await requireLogin(true); return; }
 			if (!response.ok) { mutationError = (await response.text()).trim() || "No se pudo guardar el cambio."; return; }
+			pendingIntent = ""; pendingKey = "";
 			draftName = ""; draftPrice = "0.00"; await loadCatalog();
 		} catch { mutationError = "No se pudo conectar con la aplicación. El cambio puede no haberse guardado."; }
 		finally { busy = false; }
