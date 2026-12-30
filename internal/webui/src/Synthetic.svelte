@@ -39,7 +39,7 @@
 	let pendingIntent = "";
 	let pendingKey = "";
 	function decimalMinor(value: string): string | null {
-		const match = /^(0|[1-9]\\d*)(?:\\.(\\d{1,2}))?$/.exec(value.trim());
+		const match = /^(0|[1-9]\d*)(?:\.(\d{1,2}))?$/.exec(value.trim());
 		if (!match) return null;
 		const amount = BigInt(match[1]) * 100n + BigInt((match[2] ?? "").padEnd(2,"0") || "0");
 		return amount <= 9223372036854775807n ? amount.toString() : null;
