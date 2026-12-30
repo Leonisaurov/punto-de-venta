@@ -145,7 +145,7 @@
 		}
 	}
 
-	async function mutate(operation: string, fields: Record<string, string>): Promise<void> {
+	async function mutate(operation: string, fields: Record<string, string | number>): Promise<void> {
 		if (busy || !csrfToken) return;
 		busy = true; mutationError = "";
 		try {
@@ -392,7 +392,7 @@
 			</section>
 			<section class="login-panel" aria-labelledby="create-product-title">
 				<h2 id="create-product-title">Crear producto</h2>
-				<form onsubmit={(event) => { event.preventDefault(); const minor = decimalMinor(draftPrice); if (minor === null) { mutationError = "Escribe un precio MXN válido con hasta dos decimales."; return; } void mutate("product.create", {name:draftName,category_id:draftCategory,price_minor:minor,currency_code:"MXN",currency_scale:"2"}); }}>
+				<form onsubmit={(event) => { event.preventDefault(); const minor = decimalMinor(draftPrice); if (minor === null) { mutationError = "Escribe un precio MXN válido con hasta dos decimales."; return; } void mutate("product.create", {name:draftName,category_id:draftCategory,price_minor:minor,currency_code:"MXN",currency_scale:2}); }}>
 					<label for="new-product">Nombre</label><input id="new-product" bind:value={draftName} required maxlength="120" />
 					<label for="new-product-category">Categoría</label><select id="new-product-category" bind:value={draftCategory} required><option value="">Selecciona</option>{#each catalog?.categories.filter((item)=>item.active) ?? [] as category}<option value={category.id}>{category.name}</option>{/each}</select>
 					<label for="new-product-price">Precio inicial (MXN)</label><input id="new-product-price" inputmode="decimal" bind:value={draftPrice} required />
