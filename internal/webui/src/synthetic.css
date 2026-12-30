@@ -336,6 +336,12 @@ p {
 	gap: 0.35rem;
 }
 
+.category-item {
+	min-width: 0;
+	display: grid;
+	gap: 0.35rem;
+}
+
 .category-list button {
 	min-block-size: 3rem;
 	padding: 0.65rem 0.75rem;
@@ -355,6 +361,35 @@ p {
 	background: #e9f1d4;
 	color: var(--ink);
 	font-weight: 700;
+}
+
+.category-actions,
+.form-actions {
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.5rem;
+}
+
+.inline-edit-form {
+	min-width: 0;
+	width: 100%;
+	margin-block: 0.5rem;
+	padding: 0.85rem;
+	display: grid;
+	gap: 0.5rem;
+	border: 1px solid var(--line);
+	border-radius: 0.4rem;
+	background: #f7f8f1;
+}
+
+.inline-edit-form input,
+.inline-edit-form select {
+	min-width: 0;
+	margin: 0;
+}
+
+.inline-edit-form .form-actions button {
+	flex: 1 1 9rem;
 }
 
 .products-toolbar {
@@ -502,19 +537,28 @@ p {
 	}
 
 	.category-list {
-		margin-inline: -1rem;
-		padding-inline: 1rem;
-		display: flex;
-		gap: 0.45rem;
-		overflow-x: auto;
-		overscroll-behavior-inline: contain;
-		scrollbar-width: thin;
+		margin-inline: 0;
+		padding-inline: 0;
+		display: grid;
+		grid-template-columns: minmax(0, 1fr);
+		gap: 0.65rem;
 	}
 
 	.category-list button {
-		flex: 0 0 auto;
-		max-inline-size: 13rem;
-		white-space: nowrap;
+		width: 100%;
+		max-inline-size: none;
+		white-space: normal;
+		text-align: left;
+		overflow-wrap: anywhere;
+	}
+
+	.category-actions > button {
+		flex: 1 1 8rem;
+	}
+
+	.product-edit-form {
+		flex: 1 1 100%;
+		order: 5;
 	}
 
 	.products-toolbar {

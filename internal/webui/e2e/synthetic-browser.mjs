@@ -41,6 +41,8 @@ async function main() {
 	assert.match(fixture.url, /^https:\/\/127\.0\.0\.1:\d+$/);
 	assert.match(fixture.credential_id, /^[0-9a-f]{32}$/);
 	assert.ok(fixture.password.length >= 15);
+	assert.match(fixture.read_only_credential_id, /^[0-9a-f]{32}$/);
+	assert.ok(fixture.read_only_password.length >= 15);
 	assert.ok(fixture.root_certificate_path);
 
 	profileDirectory = mkdtempSync(path.join(os.tmpdir(), "pvd-firefox-profile-"));
@@ -172,6 +174,27 @@ async function main() {
 	await page.getByRole("button", { name: "Crear categoría" }).click();
 	await page.getByRole("button", { name: "Categoría Firefox" }).waitFor({ state: "visible" });
 	await page.screenshot({ path: path.join(screenshotDirectory, "catalog-category-created.png"), fullPage: true });
+	await page.getByLabel("Nombre", { exact: true }).first().fill("Categoría temporal");
+	await page.getByRole("button", { name: "Crear categoría" }).click();
+	const temporaryCategory = page.locator(".category-item", { has: page.getByRole("button", { name: "Categoría temporal" }) });
+	await temporaryCategory.getByRole("button", { name: "Renombrar" }).click();
+	await temporaryCategory.getByLabel("Nuevo nombre de categoría").fill("Categoría renombrada");
+	await temporaryCategory.getByRole("button", { name: "Cancelar" }).click();
+	await temporaryCategory.getByRole("button", { name: "Renombrar" }).click();
+	await temporaryCategory.getByLabel("Nuevo nombre de categoría").fill("Categoría renombrada");
+	await temporaryCategory.getByRole("button", { name: "Guardar nombre" }).click();
+	await page.getByRole("button", { name: "Categoría renombrada" }).waitFor({ state: "visible" });
+	await page.screenshot({ path: path.join(screenshotDirectory, "catalog-category-renamed.png"), fullPage: true });
+	const renamedCategory = page.locator(".category-item", { has: page.getByRole("button", { name: "Categoría renombrada" }) });
+	await renamedCategory.getByRole("button", { name: "Archivar" }).click();
+	await page.getByRole("button", { name: "Archivados" }).click();
+	await page.getByRole("button", { name: "Categoría renombrada" }).waitFor({ state: "visible" });
+	const archivedCategoryID = await page.getByRole("button", { name: "Categoría renombrada" }).getAttribute("data-category-id");
+	await page.screenshot({ path: path.join(screenshotDirectory, "catalog-category-archived.png"), fullPage: true });
+	await page.getByRole("button", { name: "Activos" }).click();
+	await page.getByLabel("Nombre", { exact: true }).first().fill("Destino Firefox");
+	await page.getByRole("button", { name: "Crear categoría" }).click();
+	await page.getByRole("button", { name: "Destino Firefox" }).waitFor({ state: "visible" });
 	await page.getByLabel("Nombre", { exact: true }).nth(1).fill("Producto Firefox");
 	await page.getByLabel("Categoría", { exact: true }).selectOption({ label: "Categoría Firefox" });
 	await page.getByLabel("Precio inicial (MXN)").fill("0.00");
@@ -180,11 +203,71 @@ async function main() {
 	const createdRow = page.locator(".product-row", { hasText: "Producto Firefox" });
 	assert.match(await createdRow.locator(".product-price").innerText(), /MXN\s+0\.00/);
 	await page.screenshot({ path: path.join(screenshotDirectory, "catalog-product-created.png"), fullPage: true });
-	page.once("dialog", (dialog) => dialog.accept("Producto Firefox editado"));
 	await createdRow.getByRole("button", { name: "Editar nombre/categoría" }).click();
+	await createdRow.getByLabel("Nombre del producto").fill("Edición cancelada");
+	await createdRow.getByLabel("Categoría activa").selectOption({ label: "Destino Firefox" });
+	await createdRow.getByRole("button", { name: "Cancelar" }).click();
+	assert.equal(await createdRow.locator(".product-description h3").innerText(), "Producto Firefox", "canceling product edit should preserve its name");
+	assert.equal(await createdRow.locator(".product-description p").innerText(), "Categoría Firefox", "canceling product edit should preserve its category");
+	await createdRow.getByRole("button", { name: "Editar nombre/categoría" }).click();
+	await createdRow.getByLabel("Nombre del producto").fill("Producto Firefox editado");
+	await createdRow.getByLabel("Categoría activa").selectOption({ label: "Destino Firefox" });
+	await page.screenshot({ path: path.join(screenshotDirectory, "product-category-selector.png"), fullPage: true });
+	const staleSubmit = page.evaluate(async ({ productID, categoryID }) => {
+		const session = await fetch("/api/session", { credentials: "same-origin", cache: "no-store" }).then((response) => response.json());
+		const response = await fetch("/api/catalog/mutations", { method: "POST", credentials: "same-origin", cache: "no-store", headers: { "Content-Type": "application/json", "X-CSRF-Token": session.csrf_token }, body: JSON.stringify({ operation: "product.update", idempotency_key: crypto.randomUUID(), id: productID, expected_version: "1", name: "Producto actualizado en paralelo", category_id: categoryID }) });
+		return response.status;
+	}, { productID: await createdRow.getAttribute("data-product-id"), categoryID: await page.getByRole("button", { name: "Categoría Firefox" }).getAttribute("data-category-id") });
+	assert.equal(await staleSubmit, 200, "second current writer should establish the newer product version");
+	await createdRow.getByRole("button", { name: "Guardar cambios" }).click();
+	await page.getByRole("alert").filter({ hasText: "El registro cambió" }).waitFor({ state: "visible" });
+	await page.screenshot({ path: path.join(screenshotDirectory, "catalog-product-conflict.png"), fullPage: true });
+	await createdRow.getByRole("button", { name: "Cancelar" }).click();
+	await page.getByRole("button", { name: "Actualizar catálogo" }).click();
+	const concurrentRow = page.locator(".product-row", { hasText: "Producto actualizado en paralelo" });
+	await concurrentRow.waitFor({ state: "visible" });
+	await concurrentRow.getByRole("button", { name: "Editar nombre/categoría" }).click();
+	await concurrentRow.getByLabel("Nombre del producto").fill("Producto Firefox editado");
+	await concurrentRow.getByLabel("Categoría activa").selectOption({ label: "Destino Firefox" });
+	await page.screenshot({ path: path.join(screenshotDirectory, "product-category-selector.png"), fullPage: true });
+	await concurrentRow.getByRole("button", { name: "Guardar cambios" }).click();
 	await page.getByRole("heading", { name: "Producto Firefox editado" }).waitFor({ state: "visible" });
-	await page.screenshot({ path: path.join(screenshotDirectory, "catalog-product-edited.png"), fullPage: true });
 	const editedRow = page.locator(".product-row", { hasText: "Producto Firefox editado" });
+	assert.match(await editedRow.locator(".product-price").innerText(), /MXN\s+0\.00/, "category/name edit must preserve exact initial price");
+	assert.equal(await editedRow.locator(".product-description p").innerText(), "Destino Firefox");
+	await page.screenshot({ path: path.join(screenshotDirectory, "catalog-product-reassigned.png"), fullPage: true });
+	await page.getByRole("button", { name: "Categoría Firefox" }).click();
+	assert.equal(await page.getByRole("heading", { name: "Producto Firefox editado" }).count(), 0, "source category filter should no longer include reassigned product");
+	await page.screenshot({ path: path.join(screenshotDirectory, "catalog-filter-source.png"), fullPage: true });
+	await page.getByRole("button", { name: "Destino Firefox" }).click();
+	await page.getByRole("heading", { name: "Producto Firefox editado" }).waitFor({ state: "visible" });
+	await page.screenshot({ path: path.join(screenshotDirectory, "catalog-filter-destination.png"), fullPage: true });
+	await page.getByLabel("Nombre", { exact: true }).nth(1).fill("Producto duplicado");
+	await page.getByLabel("Categoría", { exact: true }).selectOption({ label: "Destino Firefox" });
+	await page.getByLabel("Precio inicial (MXN)").fill("1.00");
+	await page.getByRole("button", { name: "Crear producto" }).click();
+	await page.getByRole("heading", { name: "Producto duplicado" }).waitFor({ state: "visible" });
+	const originalEditedRow = page.locator(".product-row", { hasText: "Producto Firefox editado" });
+	await originalEditedRow.getByRole("button", { name: "Editar nombre/categoría" }).click();
+	await originalEditedRow.getByLabel("Nombre del producto").fill("Producto duplicado");
+	await originalEditedRow.getByRole("button", { name: "Guardar cambios" }).click();
+	await page.getByRole("alert").filter({ hasText: "Ya existe un registro activo" }).waitFor({ state: "visible" });
+	await originalEditedRow.getByRole("button", { name: "Cancelar" }).click();
+	await page.getByRole("button", { name: "Todos los productos" }).click();
+	const staleResponse = await page.evaluate(async ({ productID, categoryID }) => {
+		const session = await fetch("/api/session", { credentials: "same-origin", cache: "no-store" }).then((response) => response.json());
+		const response = await fetch("/api/catalog/mutations", { method: "POST", credentials: "same-origin", cache: "no-store", headers: { "Content-Type": "application/json", "X-CSRF-Token": session.csrf_token }, body: JSON.stringify({ operation: "product.update", idempotency_key: crypto.randomUUID(), id: productID, expected_version: "1", name: "Versión obsoleta", category_id: categoryID }) });
+		return { status: response.status, body: await response.text() };
+	}, { productID: await editedRow.getAttribute("data-product-id"), categoryID: await page.getByRole("button", { name: "Destino Firefox" }).getAttribute("data-category-id") });
+	assert.equal(staleResponse.status, 409, `stale product version should return 409: ${staleResponse.body}`);
+	assert.match(staleResponse.body, /El registro cambió/);
+	const archivedDestinationResponse = await page.evaluate(async ({ productID, categoryID }) => {
+		const session = await fetch("/api/session", { credentials: "same-origin", cache: "no-store" }).then((response) => response.json());
+		const response = await fetch("/api/catalog/mutations", { method: "POST", credentials: "same-origin", cache: "no-store", headers: { "Content-Type": "application/json", "X-CSRF-Token": session.csrf_token }, body: JSON.stringify({ operation: "product.update", idempotency_key: crypto.randomUUID(), id: productID, expected_version: "3", name: "Producto Firefox editado", category_id: categoryID }) });
+		return { status: response.status, body: await response.text() };
+	}, { productID: await editedRow.getAttribute("data-product-id"), categoryID: archivedCategoryID });
+	assert.equal(archivedDestinationResponse.status, 400, `archived category destination should be rejected: ${archivedDestinationResponse.body}`);
+	await page.screenshot({ path: path.join(screenshotDirectory, "catalog-product-edited.png"), fullPage: true });
 	await editedRow.getByRole("button", { name: "Archivar" }).click();
 	await page.getByRole("heading", { name: "Producto Firefox editado" }).waitFor({ state: "detached" });
 	await page.getByRole("button", { name: "Archivados" }).click();
@@ -211,12 +294,48 @@ async function main() {
 		true,
 		"the mobile catalog should not overflow horizontally",
 	);
+	const mobileCategoryItem = page.locator(".category-item", { has: page.getByRole("button", { name: "Destino Firefox" }) });
+	assert.equal(await mobileCategoryItem.getByRole("button", { name: "Renombrar" }).isVisible(), true, "category rename control should be reachable on mobile");
+	assert.equal(await mobileCategoryItem.getByRole("button", { name: "Archivar" }).isVisible(), true, "category archive control should be reachable on mobile");
 
 	await search.fill("café");
 	await browserContext.clearCookies({ name: "__Host-pvd_session" });
 	await page.getByRole("button", { name: "Actualizar catálogo" }).click();
 	await page.getByText("La sesión terminó. Vuelve a iniciar sesión para consultar el catálogo.").waitFor({ state: "visible" });
 	await page.screenshot({ path: path.join(screenshotDirectory, "expired-session.png"), fullPage: true });
+	await page.getByLabel("Identificador de acceso").fill(fixture.read_only_credential_id);
+	await page.getByLabel("Contraseña").fill(fixture.read_only_password);
+	await page.getByRole("button", { name: "Iniciar sesión" }).click();
+	await page.getByRole("heading", { name: "Catálogo" }).waitFor({ state: "visible" });
+	await page.getByRole("heading", { name: "Agua de jamaica" }).waitFor({ state: "visible" });
+	assert.equal(await page.getByRole("heading", { name: "Crear categoría" }).count(), 0, "read-only user must not see category creation");
+	assert.equal(await page.getByRole("heading", { name: "Crear producto" }).count(), 0, "read-only user must not see product creation");
+	assert.equal(await page.getByRole("button", { name: "Editar nombre/categoría" }).count(), 0, "read-only user must not see edit controls");
+	assert.equal(await page.getByRole("button", { name: "Archivar" }).count(), 0, "read-only user must not see archive controls");
+	assert.equal(await page.getByRole("button", { name: "Renombrar" }).count(), 0, "read-only user must not see category edit controls");
+	await page.screenshot({ path: path.join(screenshotDirectory, "read-only-catalog.png"), fullPage: true });
+	const readOnlyMutationResults = await page.evaluate(async () => {
+		const session = await fetch("/api/session", { credentials: "same-origin", cache: "no-store" }).then((response) => response.json());
+		const before = await fetch("/api/catalog", { credentials: "same-origin", cache: "no-store" }).then((response) => response.json());
+		const product = before.products[0];
+		const requests = [
+			{ operation: "category.create", idempotency_key: crypto.randomUUID(), name: "No autorizado" },
+			{ operation: "product.update", idempotency_key: crypto.randomUUID(), id: product.id, expected_version: product.version, name: "No autorizado", category_id: product.category_id },
+			{ operation: "product.archive", idempotency_key: crypto.randomUUID(), id: product.id, expected_version: product.version },
+		];
+		const statuses = [];
+		for (const command of requests) {
+			const response = await fetch("/api/catalog/mutations", { method: "POST", credentials: "same-origin", cache: "no-store", headers: { "Content-Type": "application/json", "X-CSRF-Token": session.csrf_token }, body: JSON.stringify(command) });
+			statuses.push(response.status);
+		}
+		const after = await fetch("/api/catalog", { credentials: "same-origin", cache: "no-store" }).then((response) => response.json());
+		return { statuses, before: { categories: before.categories, products: before.products }, after: { categories: after.categories, products: after.products } };
+	});
+	assert.deepEqual(readOnlyMutationResults.statuses, [403, 403, 403], "read-only HTTPS mutations with valid CSRF must be denied by the server");
+	assert.deepEqual(readOnlyMutationResults.after, readOnlyMutationResults.before, "read-only denials must not change catalog data");
+	await page.getByRole("button", { name: "Cerrar sesión" }).click();
+	await page.getByRole("heading", { name: "Iniciar sesión" }).waitFor({ state: "visible" });
+	await page.getByLabel("Identificador de acceso").fill(fixture.credential_id);
 	await page.getByLabel("Contraseña").fill(fixture.password);
 	await page.getByRole("button", { name: "Iniciar sesión" }).click();
 	await page.getByRole("heading", { name: "Catálogo" }).waitFor({ state: "visible" });

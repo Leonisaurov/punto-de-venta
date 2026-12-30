@@ -11,7 +11,7 @@
 		active: boolean;
 		version: string;
 	};
-	type Catalog = { categories: Category[]; products: Product[] };
+	type Catalog = { categories: Category[]; products: Product[]; permissions: string[] };
 	type SessionResponse = { authenticated: true; csrf_token: string };
 	type CSRFResponse = { csrf_token: string };
 	type View = "loading" | "login" | "catalog";
@@ -36,6 +36,11 @@
 	let draftName = $state("");
 	let draftCategory = $state("");
 	let draftPrice = $state("0.00");
+	let editingProductID = $state("");
+	let editingProductName = $state("");
+	let editingProductCategoryID = $state("");
+	let editingCategoryID = $state("");
+	let editingCategoryName = $state("");
 	let pendingIntent = "";
 	let pendingKey = "";
 	function decimalMinor(value: string): string | null {
@@ -83,7 +88,7 @@
 					typeof product.price === "string" &&
 					/^[A-Z]{3}$/.test(String(product.currency)) &&
 					typeof product.active === "boolean",
-			)
+			) && Array.isArray(value.permissions) && value.permissions.every((permission) => typeof permission === "string")
 		);
 	}
 
@@ -145,19 +150,72 @@
 		}
 	}
 
-	async function mutate(operation: string, fields: Record<string, string | number>): Promise<void> {
-		if (busy || !csrfToken) return;
+	async function mutate(operation: string, fields: Record<string, string | number>): Promise<boolean> {
+		if (busy || !csrfToken) return false;
 		busy = true; mutationError = "";
 		try {
 			const intent = JSON.stringify([operation, fields]);
 			if (pendingIntent !== intent) { pendingIntent = intent; pendingKey = crypto.randomUUID(); }
 			const response = await fetch("/api/catalog/mutations", {method:"POST",credentials:"same-origin",cache:"no-store",headers:{"Content-Type":"application/json","X-CSRF-Token":csrfToken},body:JSON.stringify({operation,idempotency_key:pendingKey,...fields})});
-			if (response.status === 401) { await requireLogin(true); return; }
-			if (!response.ok) { mutationError = (await response.text()).trim() || "No se pudo guardar el cambio."; return; }
+			if (response.status === 401) { await requireLogin(true); return false; }
+			if (!response.ok) { mutationError = (await response.text()).trim() || "No se pudo guardar el cambio."; return false; }
 			pendingIntent = ""; pendingKey = "";
-			draftName = ""; draftPrice = "0.00"; await loadCatalog();
-		} catch { mutationError = "No se pudo conectar con la aplicación. El cambio puede no haberse guardado."; }
+			if (operation.endsWith(".create")) { draftName = ""; draftPrice = "0.00"; draftCategory = ""; }
+			await loadCatalog();
+			return true;
+		} catch { mutationError = "No se pudo conectar con la aplicación. El cambio puede no haberse guardado."; return false; }
 		finally { busy = false; }
+	}
+
+	function startProductEdit(product: Product): void {
+		editingProductID = product.id;
+		editingProductName = product.name;
+		editingProductCategoryID = product.category_id;
+		editingCategoryID = "";
+		mutationError = "";
+	}
+
+	function cancelProductEdit(): void {
+		editingProductID = "";
+		editingProductName = "";
+		editingProductCategoryID = "";
+		mutationError = "";
+	}
+
+	async function saveProductEdit(product: Product): Promise<void> {
+		const saved = await mutate("product.update", {
+			id: product.id,
+			expected_version: product.version,
+			name: editingProductName,
+			category_id: editingProductCategoryID,
+		});
+		if (saved) cancelProductEdit();
+	}
+
+	function startCategoryEdit(category: Category): void {
+		editingCategoryID = category.id;
+		editingCategoryName = category.name;
+		editingProductID = "";
+		mutationError = "";
+	}
+
+	function cancelCategoryEdit(): void {
+		editingCategoryID = "";
+		editingCategoryName = "";
+		mutationError = "";
+	}
+
+	async function saveCategoryEdit(category: Category): Promise<void> {
+		const saved = await mutate("category.update", {
+			id: category.id,
+			expected_version: category.version,
+			name: editingCategoryName,
+		});
+		if (saved) cancelCategoryEdit();
+	}
+
+	function can(permission: string): boolean {
+		return catalog?.permissions.includes(permission) ?? false;
 	}
 
 	function setArchived(value: boolean): void { showArchived = value; selectedCategoryID = ""; void loadCatalog(); }
@@ -383,6 +441,7 @@
 				<button class="secondary-button" aria-pressed={showArchived} onclick={() => setArchived(true)} type="button">Archivados</button>
 			</div>
 			{#if mutationError}<p class="error-message" role="alert">{mutationError}</p>{/if}
+			{#if can("catalog.create")}
 			<section class="login-panel" aria-labelledby="create-category-title">
 				<h2 id="create-category-title">Crear categoría</h2>
 				<form onsubmit={(event) => { event.preventDefault(); void mutate("category.create", {name:draftName}); }}>
@@ -399,6 +458,7 @@
 					<button class="primary-button" disabled={busy || showArchived}>Crear producto</button>
 				</form>
 			</section>
+			{/if}
 			{#if logoutError}
 				<p class="error-message" role="alert">{logoutError}</p>
 			{/if}
@@ -407,7 +467,7 @@
 					<h2>Categorías</h2>
 					<div class="category-list" role="group" aria-label="Seleccionar categoría">
 						<button
-							class:selected={selectedCategoryID === ""}
+							class={{ selected: selectedCategoryID === "" }}
 							aria-pressed={selectedCategoryID === ""}
 							type="button"
 							onclick={() => (selectedCategoryID = "")}
@@ -415,18 +475,33 @@
 							Todos los productos
 						</button>
 						{#each catalog?.categories ?? [] as category (category.id)}
-							<button
-								class:selected={selectedCategoryID === category.id}
-								aria-pressed={selectedCategoryID === category.id}
-								type="button"
-								onclick={() => (selectedCategoryID = category.id)}
-							>
-								{category.name}
-							</button>
-							{#if !showArchived}
-								<button type="button" class="secondary-button" onclick={() => { const name = prompt("Nuevo nombre de categoría", category.name); if (name !== null) void mutate("category.update", {id:category.id,expected_version:category.version,name}); }}>Renombrar</button>
-								<button type="button" class="secondary-button" onclick={() => void mutate("category.archive", {id:category.id,expected_version:category.version})}>Archivar</button>
-							{/if}
+							<div class="category-item">
+								<button
+									data-category-id={category.id}
+									class={{ selected: selectedCategoryID === category.id }}
+									aria-pressed={selectedCategoryID === category.id}
+									type="button"
+									onclick={() => (selectedCategoryID = category.id)}
+								>
+									{category.name}
+								</button>
+								{#if !showArchived && can("catalog.edit")}
+									<div class="category-actions">
+										{#if editingCategoryID === category.id}
+											<form class="inline-edit-form" aria-label={`Renombrar categoría ${category.name}`} onsubmit={(event) => { event.preventDefault(); void saveCategoryEdit(category); }}>
+												<label for={`edit-category-${category.id}`}>Nuevo nombre de categoría</label>
+												<input id={`edit-category-${category.id}`} bind:value={editingCategoryName} required maxlength="120" />
+												<div class="form-actions"><button class="primary-button" type="submit" disabled={busy}>Guardar nombre</button><button class="secondary-button" type="button" onclick={cancelCategoryEdit} disabled={busy}>Cancelar</button></div>
+											</form>
+										{:else}
+											<button type="button" class="secondary-button" onclick={() => startCategoryEdit(category)} disabled={busy}>Renombrar</button>
+										{/if}
+										{#if can("catalog.archive")}
+											<button type="button" class="secondary-button" onclick={() => void mutate("category.archive", {id:category.id,expected_version:category.version})} disabled={busy}>Archivar</button>
+										{/if}
+									</div>
+								{/if}
+							</div>
 						{/each}
 					</div>
 				</aside>
@@ -455,15 +530,29 @@
 					{:else}
 						<ul class="product-list" role="list">
 							{#each visibleProducts as product (product.id)}
-								<li class="product-row">
+								<li class="product-row" data-product-id={product.id}>
 									<div class="product-description">
 										<h3>{product.name}</h3>
 										<p>{catalog?.categories.find((category) => category.id === product.category_id)?.name ?? "Sin categoría"}</p>
 									</div>
 									<p class="product-price"><span>{product.currency}</span> {product.price}</p>
-									{#if !showArchived}
-										<button class="secondary-button" type="button" onclick={() => { const name=prompt("Nombre del producto",product.name); if(name!==null) void mutate("product.update",{id:product.id,expected_version:product.version,name,category_id:product.category_id}); }}>Editar nombre/categoría</button>
-										<button class="secondary-button" type="button" onclick={() => void mutate("product.archive",{id:product.id,expected_version:product.version})}>Archivar</button>
+									{#if !showArchived && can("catalog.edit")}
+										{#if editingProductID === product.id}
+											<form class="inline-edit-form product-edit-form" aria-label={`Editar ${product.name}`} onsubmit={(event) => { event.preventDefault(); void saveProductEdit(product); }}>
+												<label for={`edit-product-name-${product.id}`}>Nombre del producto</label>
+												<input id={`edit-product-name-${product.id}`} bind:value={editingProductName} required maxlength="120" />
+												<label for={`edit-product-category-${product.id}`}>Categoría activa</label>
+												<select id={`edit-product-category-${product.id}`} bind:value={editingProductCategoryID} required>
+													{#each catalog?.categories.filter((item) => item.active) ?? [] as category (category.id)}<option value={category.id}>{category.name}</option>{/each}
+													</select>
+												<div class="form-actions"><button class="primary-button" type="submit" disabled={busy}>Guardar cambios</button><button class="secondary-button" type="button" onclick={cancelProductEdit} disabled={busy}>Cancelar</button></div>
+											</form>
+										{:else}
+											<button class="secondary-button" type="button" onclick={() => startProductEdit(product)} disabled={busy}>Editar nombre/categoría</button>
+										{/if}
+									{/if}
+									{#if !showArchived && can("catalog.archive")}
+										<button class="secondary-button" type="button" onclick={() => void mutate("product.archive",{id:product.id,expected_version:product.version})} disabled={busy}>Archivar</button>
 									{/if}
 								</li>
 							{/each}

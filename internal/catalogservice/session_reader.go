@@ -20,8 +20,9 @@ import (
 )
 
 type SessionCatalog struct {
-	Categories []catalog.Category
-	Products   []catalog.Product
+	Categories  []catalog.Category
+	Products    []catalog.Product
+	Permissions []authorization.Permission
 }
 
 type SessionCommand struct {
@@ -335,6 +336,16 @@ func (reader *SessionReader) ReadWithArchived(ctx context.Context, token authent
 		if !decision.Allowed {
 			return ErrForbidden
 		}
+		permissions := []authorization.Permission{authorization.PermissionCatalogRead}
+		for _, permission := range []authorization.Permission{
+			authorization.PermissionCatalogCreate,
+			authorization.PermissionCatalogEdit,
+			authorization.PermissionCatalogArchive,
+		} {
+			if authorization.Evaluate(policy, &principal, permission).Allowed {
+				permissions = append(permissions, permission)
+			}
+		}
 		categories, err := catalog.ListCategories(ctx, tx, includeArchived)
 		if err != nil {
 			return err
@@ -343,7 +354,7 @@ func (reader *SessionReader) ReadWithArchived(ctx context.Context, token authent
 		if err != nil {
 			return err
 		}
-		result = SessionCatalog{Categories: categories, Products: products}
+		result = SessionCatalog{Categories: categories, Products: products, Permissions: permissions}
 		return nil
 	})
 	if err != nil {

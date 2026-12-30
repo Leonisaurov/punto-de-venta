@@ -14,11 +14,13 @@ import (
 )
 
 type browserFixture struct {
-	URL                 string `json:"url"`
-	RootCertificatePath string `json:"root_certificate_path"`
-	ActorID             string `json:"actor_id"`
-	CredentialID        string `json:"credential_id"`
-	Password            string `json:"password"`
+	URL                  string `json:"url"`
+	RootCertificatePath  string `json:"root_certificate_path"`
+	ActorID              string `json:"actor_id"`
+	CredentialID         string `json:"credential_id"`
+	Password             string `json:"password"`
+	ReadOnlyCredentialID string `json:"read_only_credential_id"`
+	ReadOnlyPassword     string `json:"read_only_password"`
 }
 
 func main() {
@@ -53,14 +55,24 @@ func run() (runErr error) {
 	if err != nil {
 		return err
 	}
-	for actorPassword == storagePassphrase {
+	readOnlyPassword, err := newSecret()
+	if err != nil {
+		return err
+	}
+	for actorPassword == storagePassphrase || actorPassword == readOnlyPassword {
 		actorPassword, err = newSecret()
 		if err != nil {
 			return err
 		}
 	}
+	for readOnlyPassword == storagePassphrase || readOnlyPassword == actorPassword {
+		readOnlyPassword, err = newSecret()
+		if err != nil {
+			return err
+		}
+	}
 	if _, err := application.InitializeSynthetic(ctx, app.SyntheticSetup{
-		StoragePassphrase: storagePassphrase, ActorPassword: actorPassword, ConfirmInitialization: true,
+		StoragePassphrase: storagePassphrase, ActorPassword: actorPassword, ReadOnlyTestPassword: readOnlyPassword, ConfirmInitialization: true,
 		ConfirmOwnerEnrollment: func(app.SyntheticInfo) (bool, error) { return true, nil },
 	}); err != nil {
 		return err
@@ -69,6 +81,7 @@ func run() (runErr error) {
 		return json.NewEncoder(os.Stdout).Encode(browserFixture{
 			URL: info.URL, RootCertificatePath: info.RootCertificatePath,
 			ActorID: info.ActorID, CredentialID: info.CredentialID, Password: actorPassword,
+			ReadOnlyCredentialID: info.ReadOnlyCredentialID, ReadOnlyPassword: readOnlyPassword,
 		})
 	})
 }

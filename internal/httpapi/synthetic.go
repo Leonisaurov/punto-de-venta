@@ -59,8 +59,9 @@ type loginRequest struct {
 }
 
 type catalogResponse struct {
-	Categories []categoryResponse `json:"categories"`
-	Products   []productResponse  `json:"products"`
+	Categories  []categoryResponse `json:"categories"`
+	Products    []productResponse  `json:"products"`
+	Permissions []string           `json:"permissions"`
 }
 
 type categoryResponse struct {
@@ -322,8 +323,12 @@ func (handler *syntheticHandler) readCatalog(w http.ResponseWriter, request *htt
 		return
 	}
 	response := catalogResponse{
-		Categories: make([]categoryResponse, 0, len(data.Categories)),
-		Products:   make([]productResponse, 0, len(data.Products)),
+		Categories:  make([]categoryResponse, 0, len(data.Categories)),
+		Products:    make([]productResponse, 0, len(data.Products)),
+		Permissions: make([]string, 0, len(data.Permissions)),
+	}
+	for _, permission := range data.Permissions {
+		response.Permissions = append(response.Permissions, string(permission))
 	}
 	for _, category := range data.Categories {
 		response.Categories = append(response.Categories, categoryResponse{ID: category.ID.String(), Name: category.Name, Active: category.IsActive, Version: strconv.FormatInt(category.Version, 10)})

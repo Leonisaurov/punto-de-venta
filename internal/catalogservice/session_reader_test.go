@@ -187,7 +187,69 @@ func TestSessionReaderUsesLeaseTransactionAndCurrentCatalogPermission(t *testing
 		if zeroResult.Price != "0.00" || zeroResult.Version != "1" {
 			return errors.New("zero price or exact version was not preserved")
 		}
-		if _, err := reader.Mutate(ctx, token, SessionCommand{Operation: "product.archive", Key: "product-archive", ID: zeroResult.ID, ExpectedVersion: 1}); err != nil {
+		targetCategory, err := reader.Mutate(ctx, token, SessionCommand{Operation: "category.create", Key: "category-target", Name: "Destino activo"})
+		if err != nil {
+			return err
+		}
+		var targetCategoryResult struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(targetCategory, &targetCategoryResult); err != nil {
+			return err
+		}
+		archivedCategory, err := reader.Mutate(ctx, token, SessionCommand{Operation: "category.create", Key: "category-destination-archived", Name: "Destino archivado"})
+		if err != nil {
+			return err
+		}
+		var archivedCategoryResult struct {
+			ID string `json:"id"`
+		}
+		if err := json.Unmarshal(archivedCategory, &archivedCategoryResult); err != nil {
+			return err
+		}
+		if _, err := reader.Mutate(ctx, token, SessionCommand{Operation: "category.archive", Key: "category-destination-archive", ID: archivedCategoryResult.ID, ExpectedVersion: 1}); err != nil {
+			return err
+		}
+		if _, err := reader.Mutate(ctx, token, SessionCommand{Operation: "product.create", Key: "product-duplicate-name", Name: "Nombre ocupado", CategoryID: targetCategoryResult.ID, PriceMinor: 250, CurrencyCode: "MXN", CurrencyScale: 2}); err != nil {
+			return err
+		}
+		reassigned, err := reader.Mutate(ctx, token, SessionCommand{Operation: "product.update", Key: "product-reassign", ID: zeroResult.ID, ExpectedVersion: 1, Name: "Artículo gratuito reasignado", CategoryID: targetCategoryResult.ID})
+		if err != nil {
+			return err
+		}
+		var reassignedResult struct {
+			Name       string `json:"name"`
+			CategoryID string `json:"category_id"`
+			Price      string `json:"price"`
+			Version    string `json:"version"`
+		}
+		if err := json.Unmarshal(reassigned, &reassignedResult); err != nil {
+			return err
+		}
+		if reassignedResult.Name != "Artículo gratuito reasignado" || reassignedResult.CategoryID != targetCategoryResult.ID || reassignedResult.Price != "0.00" || reassignedResult.Version != "2" {
+			return errors.New("product edit did not preserve exact price and apply category/name/version")
+		}
+		beforeRejectedCommands, err := sessionMutationRecordCounts(ctx, lease)
+		if err != nil {
+			return err
+		}
+		if _, err := reader.Mutate(ctx, token, SessionCommand{Operation: "product.update", Key: "product-stale-edit", ID: zeroResult.ID, ExpectedVersion: 1, Name: "Versión obsoleta", CategoryID: targetCategoryResult.ID}); !errors.Is(err, ErrVersionConflict) {
+			return errors.New("stale product version was not rejected")
+		}
+		if _, err := reader.Mutate(ctx, token, SessionCommand{Operation: "product.update", Key: "product-duplicate-edit", ID: zeroResult.ID, ExpectedVersion: 2, Name: "Nombre ocupado", CategoryID: targetCategoryResult.ID}); !errors.Is(err, ErrDuplicateName) {
+			return errors.New("duplicate product name in destination category was not rejected")
+		}
+		if _, err := reader.Mutate(ctx, token, SessionCommand{Operation: "product.update", Key: "product-archived-destination", ID: zeroResult.ID, ExpectedVersion: 2, Name: "Artículo gratuito reasignado", CategoryID: archivedCategoryResult.ID}); !errors.Is(err, ErrInvalidState) {
+			return errors.New("archived destination category was not rejected")
+		}
+		afterRejectedCommands, err := sessionMutationRecordCounts(ctx, lease)
+		if err != nil {
+			return err
+		}
+		if beforeRejectedCommands != afterRejectedCommands {
+			return errors.New("rejected product edits left partial domain, audit, outbox, or idempotency records")
+		}
+		if _, err := reader.Mutate(ctx, token, SessionCommand{Operation: "product.archive", Key: "product-archive", ID: zeroResult.ID, ExpectedVersion: 2}); err != nil {
 			return err
 		}
 
@@ -195,9 +257,12 @@ func TestSessionReaderUsesLeaseTransactionAndCurrentCatalogPermission(t *testing
 		if err != nil {
 			return err
 		}
-		if len(result.Categories) != 1 || result.Categories[0].Name != "Bebidas sintéticas" ||
-			len(result.Products) != 1 || result.Products[0].Name != "Agua de jamaica" ||
-			result.Products[0].BasePrice.MinorUnits() != 4750 || result.Products[0].BasePrice.Currency().Code() != "MXN" {
+		activeProducts := make(map[string]int64, len(result.Products))
+		for _, product := range result.Products {
+			activeProducts[product.Name] = product.BasePrice.MinorUnits()
+		}
+		if len(result.Categories) != 2 || len(result.Products) != 2 || activeProducts["Agua de jamaica"] != 4750 || activeProducts["Nombre ocupado"] != 250 ||
+			len(result.Permissions) != 4 || result.Products[0].BasePrice.Currency().Code() != "MXN" {
 			return errors.New("session reader did not return the authorized active catalog and exact price")
 		}
 
@@ -217,9 +282,71 @@ func TestSessionReaderUsesLeaseTransactionAndCurrentCatalogPermission(t *testing
 		if _, err := reader.Read(ctx, token); !errors.Is(err, authentication.ErrSessionInvalid) {
 			return errors.New("revoked session remained valid for a catalog read")
 		}
+		readOnlyActor, err := identity.ParseActorID("00000000000000000000000000000073")
+		if err != nil {
+			return err
+		}
+		const readOnlyRoleID = "00000000000000000000000000000074"
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO roles(role_id,name) VALUES(?, 'synthetic-read-only')`, readOnlyRoleID); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO actors(actor_id,role_id) VALUES(?,?)`, readOnlyActor.String(), readOnlyRoleID); err != nil {
+				return err
+			}
+			_, err := tx.ExecContext(ctx, `INSERT INTO role_permission_grants(role_id,permission_id) VALUES(?,?)`, readOnlyRoleID, string(authorization.PermissionCatalogRead))
+			return err
+		}); err != nil {
+			return err
+		}
+		readOnlyCredential, err := verifier.CreatePasswordCredential(ctx, readOnlyActor, "synthetic read-only password 74")
+		if err != nil {
+			return err
+		}
+		readOnlyToken, err := sessions.Login(ctx, readOnlyCredential, "synthetic read-only password 74", authentication.SessionOptions{AbsoluteLifetime: 8 * time.Hour, InactivityLifetime: 30 * time.Minute})
+		if err != nil {
+			return err
+		}
+		readOnlyCatalog, err := reader.Read(ctx, readOnlyToken)
+		if err != nil || len(readOnlyCatalog.Permissions) != 1 || readOnlyCatalog.Permissions[0] != authorization.PermissionCatalogRead {
+			return errors.New("read-only identity could not read catalog with only catalog.read")
+		}
+		beforeReadOnlyMutations, err := sessionMutationRecordCounts(ctx, lease)
+		if err != nil {
+			return err
+		}
+		for _, command := range []SessionCommand{
+			{Operation: "category.create", Key: "readonly-create", Name: "No autorizado"},
+			{Operation: "product.update", Key: "readonly-edit", ID: productID.String(), ExpectedVersion: 1, Name: "No autorizado", CategoryID: categoryID.String()},
+			{Operation: "product.archive", Key: "readonly-archive", ID: productID.String(), ExpectedVersion: 1},
+		} {
+			if _, err := reader.Mutate(ctx, readOnlyToken, command); !errors.Is(err, ErrForbidden) {
+				return errors.New("catalog.read-only identity was not denied create, edit, and archive")
+			}
+		}
+		afterReadOnlyMutations, err := sessionMutationRecordCounts(ctx, lease)
+		if err != nil {
+			return err
+		}
+		if beforeReadOnlyMutations != afterReadOnlyMutations {
+			return errors.New("read-only mutation denials left domain, audit, outbox, or idempotency records")
+		}
 		return nil
 	})
 	if err != nil {
 		t.Fatalf("resolve session, permissions, and catalog under the Vault lease: %v", err)
 	}
+}
+
+func sessionMutationRecordCounts(ctx context.Context, lease *keycustody.StoreLease) ([5]int64, error) {
+	var counts [5]int64
+	err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+		for index, table := range []string{"categories", "products", "audit_records", "outbox_events", "idempotency_records"} {
+			if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM "+table).Scan(&counts[index]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	return counts, err
 }

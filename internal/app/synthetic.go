@@ -26,18 +26,21 @@ import (
 const syntheticKDFProfile = credential.CandidateOWASP9MiB
 
 type SyntheticSetup struct {
-	StoragePassphrase      string
-	ActorPassword          string
+	StoragePassphrase string
+	ActorPassword     string
+	// ReadOnlyTestPassword is used only by the isolated HTTPS browser fixture.
+	ReadOnlyTestPassword   string
 	ConfirmInitialization  bool
 	ConfirmOwnerEnrollment func(SyntheticInfo) (bool, error)
 }
 
 type SyntheticInfo struct {
-	ActorID             string
-	CredentialID        string
-	RootCertificatePath string
-	RootFingerprint     string
-	URL                 string
+	ActorID              string
+	CredentialID         string
+	ReadOnlyCredentialID string
+	RootCertificatePath  string
+	RootFingerprint      string
+	URL                  string
 }
 
 // InitializeSynthetic creates a fresh encrypted installation below an
@@ -139,6 +142,24 @@ func (application *Application) InitializeSynthetic(ctx context.Context, setup S
 	if err != nil {
 		return SyntheticInfo{}, err
 	}
+	readOnlyCredentialID := credential.CredentialID("")
+	if setup.ReadOnlyTestPassword != "" {
+		readOnlyActorID, err := newSyntheticActorID()
+		if err != nil {
+			return SyntheticInfo{}, err
+		}
+		readOnlyRoleID, err := newSyntheticOpaqueID()
+		if err != nil {
+			return SyntheticInfo{}, err
+		}
+		if err := seedSyntheticReadOnlyIdentity(ctx, vault, readOnlyActorID, readOnlyRoleID); err != nil {
+			return SyntheticInfo{}, err
+		}
+		readOnlyCredentialID, err = createSyntheticCredential(ctx, vault, readOnlyActorID, setup.ReadOnlyTestPassword)
+		if err != nil {
+			return SyntheticInfo{}, err
+		}
+	}
 	if _, err := localtls.Initialize(ctx, vault, localtls.SubjectAltNames{IPAddresses: []string{"127.0.0.1"}}); err != nil {
 		return SyntheticInfo{}, err
 	}
@@ -151,10 +172,11 @@ func (application *Application) InitializeSynthetic(ctx context.Context, setup S
 		return SyntheticInfo{}, err
 	}
 	result = SyntheticInfo{
-		ActorID:             actorID.String(),
-		CredentialID:        credentialID.String(),
-		RootCertificatePath: rootPath,
-		RootFingerprint:     rootCertificate.Fingerprint,
+		ActorID:              actorID.String(),
+		CredentialID:         credentialID.String(),
+		ReadOnlyCredentialID: string(readOnlyCredentialID),
+		RootCertificatePath:  rootPath,
+		RootFingerprint:      rootCertificate.Fingerprint,
 	}
 	confirmed, err := setup.ConfirmOwnerEnrollment(result)
 	if err != nil {
@@ -188,6 +210,21 @@ func (application *Application) InitializeSynthetic(ctx context.Context, setup S
 	application.mu.Unlock()
 	completed = true
 	return result, nil
+}
+
+func seedSyntheticReadOnlyIdentity(ctx context.Context, vault *keycustody.Vault, actorID identity.ActorID, roleID string) error {
+	return vault.WithStoreLease(ctx, func(lease *keycustody.StoreLease) error {
+		return lease.Transaction(ctx, func(tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO roles (role_id, name) VALUES (?, ?)`, roleID, "synthetic-read-only-test"); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO actors (actor_id, role_id) VALUES (?, ?)`, actorID.String(), roleID); err != nil {
+				return err
+			}
+			_, err := tx.ExecContext(ctx, `INSERT INTO role_permission_grants (role_id, permission_id) VALUES (?, ?)`, roleID, string(authorization.PermissionCatalogRead))
+			return err
+		})
+	})
 }
 
 // RunWithReady serves only the initialized synthetic installation over HTTPS.
