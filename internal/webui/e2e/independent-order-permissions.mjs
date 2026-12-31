@@ -203,13 +203,32 @@ async function main() {
  assert.equal(await w.getByLabel("Mesa",{exact:true}).isEnabled(),false);
  assert.equal(await open.isEnabled(),true);
  console.log("PASS table assignment disabled, independent draft editing retained");
- // A real client intent whose POST is aborted is still uncertain to the UI.
- // Revoke its particular grant; the recovery control must not replay it.
- let attempted=0;
- await page.route("**/api/orders/mutations",async route=>{attempted++;await route.abort("failed")});
- await open.click();
- await w.getByText("Hay un cambio pendiente de confirmación.",{exact:false}).waitFor();
- assert.equal(attempted,1);
+	// Commit a real split and drop its response, then revoke edit permission.
+	// The exact split intent must remain durable and must not be replayed.
+	await open.click();
+	await w.getByLabel("Cuenta seleccionada").waitFor();
+	const catalogState=await fixtureRequest(fixture,"/api/catalog",auth);
+	const plainProduct=catalogState.json.products.find(item=>item.active&&item.choice_groups.length===0);
+	assert.ok(plainProduct,"fixture needs a product without mandatory choices");
+	await w.getByLabel("Producto",{exact:true}).selectOption(plainProduct.id);
+	await w.getByLabel("Cantidad").fill("1");
+	await w.getByRole("button",{name:"Añadir línea"}).click();
+	await w.getByText(new RegExp(`1 × ${plainProduct.name}`)).waitFor();
+	await w.getByRole("checkbox",{name:new RegExp(`Dividir ${plainProduct.name} · 1`)}).check();
+	let attempted=0;
+	let splitKey="";
+	await page.route("**/api/orders/mutations",async route=>{
+	 const body=route.request().postDataJSON();
+	 if(body.operation!=="account.draft.split") return route.continue();
+	 attempted++;splitKey=body.idempotency_key;
+	 const headers=await route.request().allHeaders();
+	 const committed=await fixtureRequest(fixture,"/api/orders/mutations",{method:"POST",cookie:headers.cookie,csrf:headers["x-csrf-token"],body});
+	 assert.equal(committed.status,200);
+	 await route.abort("failed");
+	});
+	await w.getByRole("button",{name:"Dividir líneas seleccionadas"}).click();
+	await w.getByText("Hay un cambio pendiente de confirmación.",{exact:false}).waitFor();
+	assert.equal(attempted,1);
  await revokeAndRefresh("orders.draft.edit");
  await w.getByText("No tienes permiso vigente para recuperarlo. Se conserva sin reenviar.",{exact:false}).waitFor();
  assert.equal(await w.getByRole("button",{name:"Recuperar o reintentar"}).count(),0);
@@ -220,8 +239,11 @@ async function main() {
  assert.equal(attempted,1);
  const pendingStill=await page.evaluate(async()=>{const db=await new Promise((resolve,reject)=>{const r=indexedDB.open("punto-de-venta-synthetic-pending-v1",1);r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)});return await new Promise((resolve,reject)=>{const r=db.transaction("commands","readonly").objectStore("commands").get("order");r.onsuccess=()=>{resolve(!!r.result);db.close()};r.onerror=()=>reject(r.error)})});
  assert.equal(pendingStill,true);
+	const pendingBody=await page.evaluate(async()=>{const db=await new Promise((resolve,reject)=>{const r=indexedDB.open("punto-de-venta-synthetic-pending-v1",1);r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)});return await new Promise((resolve,reject)=>{const r=db.transaction("commands","readonly").objectStore("commands").get("order");r.onsuccess=()=>{resolve(r.result?.body);db.close()};r.onerror=()=>reject(r.error)})});
+	assert.equal(pendingBody.operation,"account.draft.split");
+	assert.equal(pendingBody.idempotency_key,splitKey);
  await w.screenshot({path:path.join(screenshotDirectory,"revoked-pending-retained.png")});
- console.log("PASS revoked draft pending retained without replay; POST attempts="+attempted+" accounts=1 durable_pending="+pendingStill);
+	console.log("PASS committed split response lost, current draft permission revoked, original exact key retained without replay; POST attempts="+attempted+" durable_pending="+pendingStill);
 
 
 }

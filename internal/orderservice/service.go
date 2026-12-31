@@ -113,6 +113,7 @@ type AppliedOptionSnapshot struct {
 }
 
 type MutationResult struct {
+	TransferID      catalog.ID         `json:"transfer_id,omitempty"`
 	AccountID       catalog.ID         `json:"account_id"`
 	AccountVersion  int64              `json:"account_version"`
 	TotalMinor      int64              `json:"total_minor,string"`
@@ -125,6 +126,19 @@ type MutationResult struct {
 	RelatedAccounts []Account          `json:"related_accounts,omitempty"`
 	MovedLineIDs    []catalog.ID       `json:"moved_line_ids,omitempty"`
 	MovedLines      []DraftLine        `json:"moved_lines,omitempty"`
+}
+
+type transferAccountState struct {
+	Account Account     `json:"account"`
+	Total   int64       `json:"total_minor,string"`
+	Lines   []DraftLine `json:"lines"`
+}
+
+type transferEventPrevious struct {
+	TransferID  catalog.ID           `json:"transfer_id"`
+	Source      transferAccountState `json:"source"`
+	Destination transferAccountState `json:"destination"`
+	MovedLines  []DraftLine          `json:"moved_lines"`
 }
 
 type SplitAccountCommand struct {
@@ -379,6 +393,7 @@ func (service *Service) SplitDraftLines(ctx context.Context, token authenticatio
 			if err != nil {
 				return MutationResult{}, err
 			}
+			sourceBefore := source
 			if source.TableID != nil {
 				return MutationResult{}, ErrInvalidCommand
 			}
@@ -396,6 +411,7 @@ func (service *Service) SplitDraftLines(ctx context.Context, token authenticatio
 					movedLines = append(movedLines, line)
 				}
 			}
+			movedBefore := append([]DraftLine(nil), movedLines...)
 			for _, id := range lineIDs {
 				var present int
 				if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM order_draft_lines WHERE id=? AND account_id=?`, id, sourceID).Scan(&present); err != nil {
@@ -406,6 +422,10 @@ func (service *Service) SplitDraftLines(ctx context.Context, token authenticatio
 				}
 			}
 			targetID, err := catalog.NewID()
+			if err != nil {
+				return MutationResult{}, ErrIdentifierGeneration
+			}
+			transferID, err := catalog.NewID()
 			if err != nil {
 				return MutationResult{}, ErrIdentifierGeneration
 			}
@@ -431,14 +451,28 @@ func (service *Service) SplitDraftLines(ctx context.Context, token authenticatio
 			if err != nil {
 				return MutationResult{}, err
 			}
-			result := MutationResult{AccountID: sourceID, AccountVersion: source.Version, TotalMinor: sourceTotal, CurrencyCode: source.CurrencyCode, CurrencyScale: source.CurrencyScale, Account: &source, RelatedAccounts: []Account{target}, MovedLineIDs: lineIDs, MovedLines: movedLines}
-			previous := struct {
-				Source           Account `json:"source"`
-				Destination      Account `json:"destination"`
-				SourceTotal      int64   `json:"source_total_minor,string"`
-				DestinationTotal int64   `json:"destination_total_minor,string"`
-			}{Account{ID: sourceID, Status: "open", Version: command.ExpectedSourceVersion, CurrencyCode: source.CurrencyCode, CurrencyScale: source.CurrencyScale, Modality: source.Modality, OpenedBy: source.OpenedBy, OpenedAt: source.OpenedAt}, target, originalTotal, 0}
-			if err := writeRecords(ctx, tx, actor, sourceID, "account", sourceID, "orders.account.draft_split", source.Version, at, previous, result); err != nil {
+			targetTotal, err := accountTotal(ctx, tx, targetID)
+			if err != nil {
+				return MutationResult{}, err
+			}
+			for i := range movedLines {
+				movedLines[i].AccountID = targetID
+			}
+			sourceAfterLines, err := listDraftLines(ctx, tx, sourceID)
+			if err != nil {
+				return MutationResult{}, err
+			}
+			result := MutationResult{TransferID: transferID, AccountID: sourceID, AccountVersion: source.Version, TotalMinor: sourceTotal, CurrencyCode: source.CurrencyCode, CurrencyScale: source.CurrencyScale, Account: &source, RelatedAccounts: []Account{target}, MovedLineIDs: lineIDs, MovedLines: movedLines}
+			previous := transferEventPrevious{
+				TransferID:  transferID,
+				Source:      transferAccountState{Account: sourceBefore, Total: originalTotal, Lines: allLines},
+				Destination: transferAccountState{Account: Account{ID: targetID, Status: "absent", CurrencyCode: target.CurrencyCode, CurrencyScale: target.CurrencyScale, Modality: target.Modality}, Total: 0, Lines: []DraftLine{}},
+				MovedLines:  movedBefore,
+			}
+			if err := writeAccountTransferRecords(ctx, tx, actor, at, previous,
+				transferAccountState{Account: source, Total: sourceTotal, Lines: sourceAfterLines},
+				transferAccountState{Account: target, Total: targetTotal, Lines: movedLines}, result,
+				"orders.account.draft_split", "orders.account.draft_split_received"); err != nil {
 				return MutationResult{}, err
 			}
 			return result, nil
@@ -470,10 +504,12 @@ func (service *Service) JoinDraftAccounts(ctx context.Context, token authenticat
 			if err != nil {
 				return MutationResult{}, err
 			}
+			sourceBefore := source
 			destination, err := readOpenAccount(ctx, tx, destinationID, command.ExpectedDestinationVersion)
 			if err != nil {
 				return MutationResult{}, err
 			}
+			destinationBefore := destination
 			if source.TableID != nil || destination.TableID != nil || source.CurrencyCode != destination.CurrencyCode || source.CurrencyScale != destination.CurrencyScale || source.Modality != destination.Modality {
 				return MutationResult{}, ErrInvalidCommand
 			}
@@ -485,10 +521,19 @@ func (service *Service) JoinDraftAccounts(ctx context.Context, token authenticat
 			if err != nil {
 				return MutationResult{}, err
 			}
+			destinationBeforeLines, err := listDraftLines(ctx, tx, destinationID)
+			if err != nil {
+				return MutationResult{}, err
+			}
+			transferID, err := catalog.NewID()
+			if err != nil {
+				return MutationResult{}, ErrIdentifierGeneration
+			}
 			movedLines, err := listDraftLines(ctx, tx, sourceID)
 			if err != nil {
 				return MutationResult{}, err
 			}
+			movedBefore := append([]DraftLine(nil), movedLines...)
 			lineIDs := make([]catalog.ID, 0, len(movedLines))
 			for _, line := range movedLines {
 				lineIDs = append(lineIDs, line.ID)
@@ -520,14 +565,24 @@ func (service *Service) JoinDraftAccounts(ctx context.Context, token authenticat
 			if err != nil {
 				return MutationResult{}, err
 			}
-			result := MutationResult{AccountID: destinationID, AccountVersion: destination.Version, TotalMinor: total, CurrencyCode: destination.CurrencyCode, CurrencyScale: destination.CurrencyScale, Account: &destination, RelatedAccounts: []Account{source}, MovedLineIDs: lineIDs, MovedLines: movedLines}
-			previous := struct {
-				Source           Account `json:"source"`
-				Destination      Account `json:"destination"`
-				SourceTotal      int64   `json:"source_total_minor,string"`
-				DestinationTotal int64   `json:"destination_total_minor,string"`
-			}{Account{ID: source.ID, Status: "open", Version: command.ExpectedSourceVersion, CurrencyCode: source.CurrencyCode, CurrencyScale: source.CurrencyScale, Modality: source.Modality, OpenedBy: source.OpenedBy, OpenedAt: source.OpenedAt}, Account{ID: destination.ID, Status: "open", Version: command.ExpectedDestinationVersion, CurrencyCode: destination.CurrencyCode, CurrencyScale: destination.CurrencyScale, Modality: destination.Modality, OpenedBy: destination.OpenedBy, OpenedAt: destination.OpenedAt}, sourceTotal, destinationTotal}
-			if err := writeRecords(ctx, tx, actor, destinationID, "account", sourceID, "orders.account.draft_joined", destination.Version, at, previous, result); err != nil {
+			for i := range movedLines {
+				movedLines[i].AccountID = destinationID
+			}
+			destinationAfterLines, err := listDraftLines(ctx, tx, destinationID)
+			if err != nil {
+				return MutationResult{}, err
+			}
+			result := MutationResult{TransferID: transferID, AccountID: destinationID, AccountVersion: destination.Version, TotalMinor: total, CurrencyCode: destination.CurrencyCode, CurrencyScale: destination.CurrencyScale, Account: &destination, RelatedAccounts: []Account{source}, MovedLineIDs: lineIDs, MovedLines: movedLines}
+			previous := transferEventPrevious{
+				TransferID:  transferID,
+				Source:      transferAccountState{Account: sourceBefore, Total: sourceTotal, Lines: movedBefore},
+				Destination: transferAccountState{Account: destinationBefore, Total: destinationTotal, Lines: destinationBeforeLines},
+				MovedLines:  movedBefore,
+			}
+			if err := writeAccountTransferRecords(ctx, tx, actor, at, previous,
+				transferAccountState{Account: source, Total: 0, Lines: []DraftLine{}},
+				transferAccountState{Account: destination, Total: total, Lines: destinationAfterLines}, result,
+				"orders.account.draft_joined", "orders.account.draft_join_received"); err != nil {
 				return MutationResult{}, err
 			}
 			return result, nil
@@ -1384,6 +1439,7 @@ func decodeLegacyDraftLine(raw json.RawMessage) (*DraftLine, error) {
 
 func decodeMutationResult(raw string, result *MutationResult) error {
 	var wire struct {
+		TransferID      catalog.ID      `json:"transfer_id"`
 		AccountID       catalog.ID      `json:"account_id"`
 		AccountVersion  int64           `json:"account_version"`
 		TotalMinor      json.RawMessage `json:"total_minor"`
@@ -1411,7 +1467,7 @@ func decodeMutationResult(raw string, result *MutationResult) error {
 		// v7/v8/v9 OpenAccount idempotency results predate the modality field.
 		wire.Account.Modality = ModalityUnassigned
 	}
-	*result = MutationResult{AccountID: wire.AccountID, AccountVersion: wire.AccountVersion, TotalMinor: total, CurrencyCode: wire.CurrencyCode, CurrencyScale: wire.CurrencyScale, Line: line, Account: wire.Account, Table: wire.Table, RelatedAccounts: wire.RelatedAccounts, MovedLineIDs: wire.MovedLineIDs, MovedLines: wire.MovedLines}
+	*result = MutationResult{TransferID: wire.TransferID, AccountID: wire.AccountID, AccountVersion: wire.AccountVersion, TotalMinor: total, CurrencyCode: wire.CurrencyCode, CurrencyScale: wire.CurrencyScale, Line: line, Account: wire.Account, Table: wire.Table, RelatedAccounts: wire.RelatedAccounts, MovedLineIDs: wire.MovedLineIDs, MovedLines: wire.MovedLines}
 	return nil
 }
 
@@ -1683,6 +1739,33 @@ func writeRecords(ctx context.Context, tx *sql.Tx, actor, accountID catalog.ID, 
 	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO outbox_events(id,event_type,aggregate_type,aggregate_id,aggregate_version,occurred_at,payload_json) VALUES(?,?,?,?,?,?,?)`, outboxID, event, aggregateType, accountID, version, at, string(payload)); err != nil {
 		return persistenceError(ctx)
+	}
+	return nil
+}
+
+// writeAccountTransferRecords emits one immutable event for each account
+// aggregate changed by a transfer. Both payloads carry the same operation ID,
+// complete before/after snapshots and exact moved line history. The caller's
+// transaction makes the pair, audit rows and idempotency response atomic.
+func writeAccountTransferRecords(ctx context.Context, tx *sql.Tx, actor catalog.ID, at string, previous transferEventPrevious, sourceAfter, destinationAfter transferAccountState, result MutationResult, sourceEvent, destinationEvent string) error {
+	for _, entry := range []struct {
+		state transferAccountState
+		event string
+	}{
+		{sourceAfter, sourceEvent},
+		{destinationAfter, destinationEvent},
+	} {
+		account := entry.state.Account
+		eventResult := result
+		eventResult.AccountID = account.ID
+		eventResult.AccountVersion = account.Version
+		eventResult.TotalMinor = entry.state.Total
+		eventResult.CurrencyCode = account.CurrencyCode
+		eventResult.CurrencyScale = account.CurrencyScale
+		eventResult.Account = &account
+		if err := writeRecords(ctx, tx, actor, account.ID, "account", account.ID, entry.event, account.Version, at, previous, eventResult); err != nil {
+			return err
+		}
 	}
 	return nil
 }

@@ -135,8 +135,11 @@ type orderMutationRequest struct {
 		GroupID   string   `json:"group_id"`
 		OptionIDs []string `json:"option_ids"`
 	} `json:"selections,omitempty"`
-	LineID              string `json:"line_id,omitempty"`
-	ExpectedLineVersion string `json:"expected_line_version,omitempty"`
+	LineID                     string   `json:"line_id,omitempty"`
+	ExpectedLineVersion        string   `json:"expected_line_version,omitempty"`
+	LineIDs                    []string `json:"line_ids,omitempty"`
+	DestinationAccountID       string   `json:"destination_account_id,omitempty"`
+	ExpectedDestinationVersion string   `json:"expected_destination_version,omitempty"`
 }
 
 func NewSyntheticHandler(config SyntheticConfig) (http.Handler, error) {
@@ -671,6 +674,21 @@ func (handler *syntheticHandler) mutateOrders(w http.ResponseWriter, request *ht
 		if err == nil {
 			result, err = handler.orders.UpdateDraftLine(ctx, token, orderservice.UpdateDraftLineCommand{Key: input.Key, AccountID: input.AccountID, ExpectedAccountVersion: accountVersion, LineID: input.LineID, ExpectedLineVersion: lineVersion, Quantity: quantity})
 		}
+	case "account.draft.split":
+		var version int64
+		version, err = parsePositiveOrderInt(input.ExpectedAccountVersion)
+		if err == nil {
+			result, err = handler.orders.SplitDraftLines(ctx, token, orderservice.SplitAccountCommand{Key: input.Key, SourceAccountID: input.AccountID, ExpectedSourceVersion: version, LineIDs: input.LineIDs})
+		}
+	case "account.draft.join":
+		var sourceVersion, destinationVersion int64
+		sourceVersion, err = parsePositiveOrderInt(input.ExpectedAccountVersion)
+		if err == nil {
+			destinationVersion, err = parsePositiveOrderInt(input.ExpectedDestinationVersion)
+		}
+		if err == nil {
+			result, err = handler.orders.JoinDraftAccounts(ctx, token, orderservice.JoinAccountsCommand{Key: input.Key, SourceAccountID: input.AccountID, DestinationAccountID: input.DestinationAccountID, ExpectedSourceVersion: sourceVersion, ExpectedDestinationVersion: destinationVersion})
+		}
 	default:
 		http.Error(w, "operación inválida", http.StatusBadRequest)
 		return
@@ -729,11 +747,16 @@ func (handler *syntheticHandler) reconcileOrders(w http.ResponseWriter, request 
 		http.Error(w, "versión inválida", http.StatusBadRequest)
 		return
 	}
+	dv, err := parse(input.ExpectedDestinationVersion)
+	if err != nil {
+		http.Error(w, "versión inválida", http.StatusBadRequest)
+		return
+	}
 	selections := make([]orderservice.ChoiceSelection, 0, len(input.Selections))
 	for _, selection := range input.Selections {
 		selections = append(selections, orderservice.ChoiceSelection{GroupID: selection.GroupID, OptionIDs: selection.OptionIDs})
 	}
-	result, err := handler.orders.ReconcileMutation(request.Context(), token, orderservice.ReconcileCommand{Operation: input.Operation, Key: input.Key, AccountID: input.AccountID, TableID: input.TableID, Modality: input.Modality, Name: input.Name, ExpectedAccountVersion: av, ProductID: input.ProductID, ExpectedProductVersion: pv, Quantity: q, Selections: selections, LineID: input.LineID, ExpectedLineVersion: lv})
+	result, err := handler.orders.ReconcileMutation(request.Context(), token, orderservice.ReconcileCommand{Operation: input.Operation, Key: input.Key, AccountID: input.AccountID, TableID: input.TableID, Modality: input.Modality, Name: input.Name, ExpectedAccountVersion: av, ProductID: input.ProductID, ExpectedProductVersion: pv, Quantity: q, Selections: selections, LineID: input.LineID, ExpectedLineVersion: lv, LineIDs: input.LineIDs, DestinationAccountID: input.DestinationAccountID, ExpectedDestinationVersion: dv})
 	if err != nil {
 		handler.writeOrderError(w, request, err)
 		return
@@ -786,6 +809,8 @@ func (handler *syntheticHandler) writeOrderError(w http.ResponseWriter, request 
 		status, code, message = http.StatusBadRequest, "invalid_choice", "Revisa las opciones vigentes del producto."
 	case errors.Is(err, orderservice.ErrAlreadyConfirmed):
 		status, code, message = http.StatusConflict, "already_confirmed", "La cuenta ya está confirmada."
+	case errors.Is(err, orderservice.ErrAccountJoined):
+		status, code, message = http.StatusConflict, "account_joined", "La cuenta se integró en otra cuenta. Actualiza la vista antes de continuar."
 	case errors.Is(err, orderservice.ErrVersionExhausted):
 		status, code, message = http.StatusConflict, "version_exhausted", "El registro alcanzó el máximo de versiones."
 	case errors.Is(err, orderservice.ErrInsufficientStock):

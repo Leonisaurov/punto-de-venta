@@ -424,7 +424,66 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 	assert.equal(recoveredAfterEdits.json.accounts[0].account.table_id, accountRow.account.table_id ?? recoveredAfterEdits.json.tables.find(item => item.name === "Mesa Firefox").id);
 	assert.equal(recoveredAfterEdits.json.accounts[0].draft_lines[0].line_total_minor, "14250");
 	await page.screenshot({ path: path.join(screenshotDirectory, "orders-account-reconciled.png"), fullPage: true });
-	console.log("PASS: HTTPS Firefox account/table/modality/line flows, responsive screenshots, exact durable intent before POST, dropped committed response recovered by same key in peer tab, single account after reload.");
+	// Transfers remain draft-only and unassigned-table. The split is committed,
+	// but its response is deliberately lost; another open Firefox tab reconciles
+	// the exact same key and does not POST a second mutation.
+	await workspace.getByLabel("Mesa", { exact: true }).selectOption("");
+	const transferLine = workspace.getByRole("checkbox", { name: /Dividir Agua de jamaica · 3/ });
+	await transferLine.check();
+	let splitResponseLost = false;
+	let splitIntent;
+	let splitCommitted;
+	await page.route("**/api/orders/mutations", async route => {
+		const body = route.request().postDataJSON();
+		if (body.operation !== "account.draft.split") return route.continue();
+		splitIntent = body;
+		const headers = await route.request().allHeaders();
+		splitCommitted = await fixtureRequest(fixture, "/api/orders/mutations", { method: "POST", cookie: headers.cookie, csrf: headers["x-csrf-token"], body });
+		assert.equal(splitCommitted.status, 200);
+		splitResponseLost = true;
+		await route.abort("failed");
+	});
+	await workspace.getByRole("button", { name: "Dividir líneas seleccionadas" }).click();
+	await workspace.getByRole("alert").filter({ hasText: "La intención quedó guardada" }).waitFor();
+	await page.unroute("**/api/orders/mutations");
+	assert.equal(splitResponseLost, true);
+	assert.equal(splitIntent.operation, "account.draft.split");
+	const splitDestinationID = splitCommitted.json.related_accounts[0].id;
+	assert.equal(splitCommitted.json.moved_lines[0].account_id, splitDestinationID);
+	const transferPeer = await page.context().newPage();
+	let transferPeerMutationPosts = 0;
+	await transferPeer.route("**/api/orders/mutations", async route => { transferPeerMutationPosts++; await route.continue(); });
+	await transferPeer.goto(fixture.url, { waitUntil: "networkidle" });
+	await transferPeer.getByRole("button", { name: "Cuentas y mesas" }).click();
+	const transferPeerWorkspace = transferPeer.getByRole("region", { name: "Cuentas y mesas" });
+	await transferPeerWorkspace.getByText("Se recuperó el resultado confirmado.").waitFor();
+	assert.equal(transferPeerMutationPosts, 0, "confirmed split recovery must be read-only");
+	const splitState = await transferPeer.evaluate(async () => fetch("/api/orders", { cache: "no-store" }).then(response => response.json()));
+	const splitSource = splitState.accounts.find(item => item.account.id === splitIntent.account_id);
+	const splitDestination = splitState.accounts.find(item => item.account.id === splitDestinationID);
+	assert.equal(splitSource.draft_lines.length, 0);
+	assert.equal(splitDestination.draft_lines.length, 1);
+	assert.equal(splitDestination.draft_lines[0].account_id, splitDestinationID);
+	assert.equal(splitDestination.total_minor, "14250");
+	await transferPeerWorkspace.screenshot({ path: path.join(screenshotDirectory, "orders-transfer-split-recovered.png"), fullPage: true });
+	// Refresh the original tab's IndexedDB view, then join the destination back
+	// using the exact current versions. The snapshots must remain on the line.
+	await workspace.getByRole("button", { name: "Actualizar", exact: true }).click();
+	await workspace.getByLabel("Cuenta seleccionada").selectOption(splitDestinationID);
+	await workspace.getByLabel("Integrar esta cuenta en").selectOption(splitIntent.account_id);
+	await workspace.getByRole("button", { name: "Integrar cuenta" }).click();
+	await workspace.getByText(/3 × Agua de jamaica · MXN 142\.50/).waitFor();
+	const joinedState = await page.evaluate(async () => fetch("/api/orders", { cache: "no-store" }).then(response => response.json()));
+	assert.equal(joinedState.accounts.length, 1);
+	assert.equal(joinedState.accounts[0].account.id, splitIntent.account_id);
+	assert.equal(joinedState.accounts[0].total_minor, "14250");
+	assert.equal(joinedState.accounts[0].draft_lines[0].applied_options.length, 0);
+	const joinedWrite = await fixtureRequest(fixture, "/api/orders/mutations", { ...await fixtureLogin(fixture, fixture.credential_id, fixture.password), method: "POST", body: { operation: "order.draft_line.update", idempotency_key: "firefox-joined-source-denied", account_id: splitDestinationID, expected_account_version: "1", line_id: splitCommitted.json.moved_lines[0].id, expected_line_version: "1", quantity: "2" } });
+	assert.equal(joinedWrite.status, 409);
+	assert.equal(joinedWrite.json.code, "account_joined");
+	await workspace.screenshot({ path: path.join(screenshotDirectory, "orders-transfer-joined.png"), fullPage: true });
+	await transferPeer.close();
+	console.log("PASS: HTTPS Firefox split/join, durable same-key split recovery in peer tab, no duplicate POST, exact line/account snapshots and definitive joined-source 409.");
 }
 
 async function qualifyOrderQuote(fixture,page) {

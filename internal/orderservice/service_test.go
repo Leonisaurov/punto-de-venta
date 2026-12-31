@@ -134,12 +134,13 @@ func (fixture *orderFixture) withServices(t *testing.T, fn func(context.Context,
 				return err
 			}
 		}
-		installationID, err := lease.InstallationID()
-		if err != nil {
-			return err
-		}
 		config := authentication.SyntheticConfig()
-		config.InstallationScope = installationID
+		// Order fixtures have a fresh vault and Session service each time, but
+		// share this process-local limiter key so the authentication registry's
+		// deliberately small 16-installation test bound is not consumed by
+		// sequential tests. Cross-installation identity behavior is covered by
+		// authentication's dedicated tests.
+		config.InstallationScope = "orderservice-synthetic-test"
 		sessions, err := authentication.NewService(verifier, config)
 		if err != nil {
 			return fmt.Errorf("create fixture auth service: %w", err)
@@ -1189,6 +1190,25 @@ func exerciseDraftSplitJoin(ctx context.Context, lease *keycustody.StoreLease, s
 	if err != nil || unchanged.Account.Version != 2 || unchanged.TotalMinor != 4700 || len(unchanged.Lines) != 1 {
 		return fmt.Errorf("outbox rollback changed source=%+v err=%v", unchanged, err)
 	}
+	if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `CREATE TRIGGER split_destination_rollback_outbox BEFORE INSERT ON outbox_events WHEN NEW.event_type='orders.account.draft_split_received' BEGIN SELECT RAISE(ABORT,'synthetic destination outbox failure'); END`)
+		return err
+	}); err != nil {
+		return err
+	}
+	if _, err := service.SplitDraftLines(ctx, tokenA, SplitAccountCommand{Key: "lifecycle-split-dest-rollback", SourceAccountID: draft.ID.String(), ExpectedSourceVersion: 2, LineIDs: []string{lineID.String()}}); !errors.Is(err, ErrPersistence) {
+		return fmt.Errorf("destination outbox failure split error=%v", err)
+	}
+	if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DROP TRIGGER split_destination_rollback_outbox`)
+		return err
+	}); err != nil {
+		return err
+	}
+	unchanged, err = service.ReadAccount(ctx, tokenA, draft.ID.String())
+	if err != nil || unchanged.Account.Version != 2 || unchanged.TotalMinor != 4700 || len(unchanged.Lines) != 1 {
+		return fmt.Errorf("destination outbox rollback changed source=%+v err=%v", unchanged, err)
+	}
 	split, err := service.SplitDraftLines(ctx, tokenA, SplitAccountCommand{Key: "lifecycle-split", SourceAccountID: draft.ID.String(), ExpectedSourceVersion: 2, LineIDs: []string{lineID.String()}})
 	if err != nil {
 		return err
@@ -1201,6 +1221,9 @@ func exerciseDraftSplitJoin(ctx context.Context, lease *keycustody.StoreLease, s
 	if err != nil || moved.TotalMinor != 4700 || len(moved.Lines) != 1 || moved.Lines[0].ID != lineID || moved.Lines[0].UnitPriceMinor != 4700 || len(moved.Lines[0].AppliedOptions) != 1 || moved.Lines[0].AppliedOptions[0].OptionID != group.Options[0].ID {
 		return fmt.Errorf("split line snapshot=%+v err=%v", moved, err)
 	}
+	if _, err := service.SplitDraftLines(ctx, tokenA, SplitAccountCommand{Key: "lifecycle-stale-source-split", SourceAccountID: draft.ID.String(), ExpectedSourceVersion: 2, LineIDs: []string{lineID.String()}}); !errors.Is(err, ErrVersionConflict) {
+		return fmt.Errorf("stale source split error=%v", err)
+	}
 	if _, err := service.JoinDraftAccounts(ctx, tokenB, JoinAccountsCommand{Key: "lifecycle-stale-join", SourceAccountID: separateID.String(), DestinationAccountID: draft.ID.String(), ExpectedSourceVersion: 1, ExpectedDestinationVersion: 999}); !errors.Is(err, ErrVersionConflict) {
 		return fmt.Errorf("stale join error=%v", err)
 	}
@@ -1211,6 +1234,52 @@ func exerciseDraftSplitJoin(ctx context.Context, lease *keycustody.StoreLease, s
 	staleDestination, err := service.ReadAccount(ctx, tokenA, draft.ID.String())
 	if err != nil || staleDestination.TotalMinor != 0 || staleDestination.Account.Version != 3 || len(staleDestination.Lines) != 0 {
 		return fmt.Errorf("stale destination changed account=%+v err=%v", staleDestination, err)
+	}
+	if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `CREATE TRIGGER join_source_rollback_outbox BEFORE INSERT ON outbox_events WHEN NEW.event_type='orders.account.draft_joined' BEGIN SELECT RAISE(ABORT,'synthetic join source outbox failure'); END`)
+		return err
+	}); err != nil {
+		return err
+	}
+	if _, err := service.JoinDraftAccounts(ctx, tokenB, JoinAccountsCommand{Key: "lifecycle-join-source-rollback", SourceAccountID: separateID.String(), DestinationAccountID: draft.ID.String(), ExpectedSourceVersion: 1, ExpectedDestinationVersion: 3}); !errors.Is(err, ErrPersistence) {
+		return fmt.Errorf("source outbox failure join error=%v", err)
+	}
+	if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DROP TRIGGER join_source_rollback_outbox`)
+		return err
+	}); err != nil {
+		return err
+	}
+	stillThere, err = service.ReadAccount(ctx, tokenA, separateID.String())
+	if err != nil || stillThere.Account.Status != "open" || stillThere.Account.Version != 1 || stillThere.TotalMinor != 4700 {
+		return fmt.Errorf("join source outbox rollback changed source=%+v err=%v", stillThere, err)
+	}
+	staleDestination, err = service.ReadAccount(ctx, tokenA, draft.ID.String())
+	if err != nil || staleDestination.Account.Version != 3 || staleDestination.TotalMinor != 0 || len(staleDestination.Lines) != 0 {
+		return fmt.Errorf("join source outbox rollback changed destination=%+v err=%v", staleDestination, err)
+	}
+	if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `CREATE TRIGGER join_destination_rollback_outbox BEFORE INSERT ON outbox_events WHEN NEW.event_type='orders.account.draft_join_received' BEGIN SELECT RAISE(ABORT,'synthetic join destination outbox failure'); END`)
+		return err
+	}); err != nil {
+		return err
+	}
+	if _, err := service.JoinDraftAccounts(ctx, tokenB, JoinAccountsCommand{Key: "lifecycle-join-dest-rollback", SourceAccountID: separateID.String(), DestinationAccountID: draft.ID.String(), ExpectedSourceVersion: 1, ExpectedDestinationVersion: 3}); !errors.Is(err, ErrPersistence) {
+		return fmt.Errorf("destination outbox failure join error=%v", err)
+	}
+	if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DROP TRIGGER join_destination_rollback_outbox`)
+		return err
+	}); err != nil {
+		return err
+	}
+	stillThere, err = service.ReadAccount(ctx, tokenA, separateID.String())
+	if err != nil || stillThere.Account.Status != "open" || stillThere.Account.Version != 1 || stillThere.TotalMinor != 4700 {
+		return fmt.Errorf("join destination outbox rollback changed source=%+v err=%v", stillThere, err)
+	}
+	staleDestination, err = service.ReadAccount(ctx, tokenA, draft.ID.String())
+	if err != nil || staleDestination.Account.Version != 3 || staleDestination.TotalMinor != 0 || len(staleDestination.Lines) != 0 {
+		return fmt.Errorf("join destination outbox rollback changed destination=%+v err=%v", staleDestination, err)
 	}
 	joinedCommand := JoinAccountsCommand{Key: "lifecycle-join", SourceAccountID: separateID.String(), DestinationAccountID: draft.ID.String(), ExpectedSourceVersion: 1, ExpectedDestinationVersion: 3}
 	joined, err := service.JoinDraftAccounts(ctx, tokenB, joinedCommand)
@@ -1245,24 +1314,28 @@ func exerciseDraftSplitJoin(ctx context.Context, lease *keycustody.StoreLease, s
 		if candidate.Account.ID == separateID {
 			return errors.New("joined source appears in active account list")
 		}
-		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
-			var splits, joins, closures int
-			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM outbox_events WHERE event_type='orders.account.draft_split'`).Scan(&splits); err != nil {
+	}
+	if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+		var splits, splitReceipts, joins, joinReceipts, closures int
+		for query, destination := range map[string]*int{
+			`SELECT count(*) FROM outbox_events WHERE event_type='orders.account.draft_split'`:          &splits,
+			`SELECT count(*) FROM outbox_events WHERE event_type='orders.account.draft_split_received'`: &splitReceipts,
+			`SELECT count(*) FROM outbox_events WHERE event_type='orders.account.draft_joined'`:         &joins,
+			`SELECT count(*) FROM outbox_events WHERE event_type='orders.account.draft_join_received'`:  &joinReceipts,
+		} {
+			if err := tx.QueryRowContext(ctx, query).Scan(destination); err != nil {
 				return err
 			}
-			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM outbox_events WHERE event_type='orders.account.draft_joined'`).Scan(&joins); err != nil {
-				return err
-			}
-			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM order_account_closures WHERE source_account_id=?`, separateID).Scan(&closures); err != nil {
-				return err
-			}
-			if splits != 1 || joins != 1 || closures != 1 {
-				return fmt.Errorf("split/join/closure rows=%d/%d/%d", splits, joins, closures)
-			}
-			return nil
-		}); err != nil {
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM order_account_closures WHERE source_account_id=?`, separateID).Scan(&closures); err != nil {
 			return err
 		}
+		if splits != 1 || splitReceipts != 1 || joins != 1 || joinReceipts != 1 || closures != 1 {
+			return fmt.Errorf("split/join/receipts/closure rows=%d/%d/%d/%d/%d", splits, splitReceipts, joins, joinReceipts, closures)
+		}
+		return nil
+	}); err != nil {
+		return err
 	}
 	confirmedAgain, err := service.ReadAccount(ctx, tokenA, confirmed.ID.String())
 	if err != nil || confirmedAgain.TotalMinor != 8400 || !confirmedAgain.Confirmed {
@@ -1275,6 +1348,15 @@ func exerciseDraftSplitJoin(ctx context.Context, lease *keycustody.StoreLease, s
 	}
 	if confirmedAgain.TotalMinor+finalDraft.TotalMinor != 13100 {
 		return fmt.Errorf("combined exact total=%d", confirmedAgain.TotalMinor+finalDraft.TotalMinor)
+	}
+	if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DELETE FROM role_permission_grants WHERE role_id=? AND permission_id=?`, orderTestRoleB, authorization.PermissionOrdersDraftEdit)
+		return err
+	}); err != nil {
+		return err
+	}
+	if _, err := service.JoinDraftAccounts(ctx, tokenB, joinedCommand); !errors.Is(err, ErrForbidden) {
+		return fmt.Errorf("exact replay after permission revocation error=%v", err)
 	}
 	return nil
 }
