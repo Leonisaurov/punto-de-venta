@@ -213,3 +213,66 @@ func TestMoveConfirmedLineKeepsConfirmationAndReservationAndIsAtomic(t *testing.
 		})
 	})
 }
+
+func TestMoveConfirmedLineCanReturnToOriginalAccount(t *testing.T) {
+	fixture := newOrderFixture(t, 125, 0)
+	fixture.withServices(t, func(ctx context.Context, _ *keycustody.StoreLease, service *Service, _ *catalogservice.SessionReader, tokenA, tokenB authentication.SessionToken) error {
+		openConfirmed := func(token authentication.SessionToken, prefix string) (Account, DraftLine, error) {
+			account, err := service.OpenAccount(ctx, token, prefix+"-open")
+			if err != nil {
+				return Account{}, DraftLine{}, err
+			}
+			added, err := service.AddDraftLine(ctx, token, AddDraftLineCommand{Key: prefix + "-line", AccountID: account.ID.String(), ExpectedAccountVersion: 1, ProductID: fixture.productID.String(), ExpectedProductVersion: 1, Quantity: 1})
+			if err != nil {
+				return Account{}, DraftLine{}, err
+			}
+			modality, err := service.SetAccountModality(ctx, token, SetAccountModalityCommand{Key: prefix + "-modality", AccountID: account.ID.String(), ExpectedAccountVersion: added.AccountVersion, Modality: ModalityTakeaway})
+			if err != nil {
+				return Account{}, DraftLine{}, err
+			}
+			if err := service.ConfirmDraft(ctx, token, account.ID.String(), modality.AccountVersion, prefix+"-confirm"); err != nil {
+				return Account{}, DraftLine{}, err
+			}
+			return account, *added.Line, nil
+		}
+		source, line, err := openConfirmed(tokenA, "roundtrip-source")
+		if err != nil {
+			return err
+		}
+		destination, _, err := openConfirmed(tokenB, "roundtrip-destination")
+		if err != nil {
+			return err
+		}
+		sourceState, err := service.ReadAccount(ctx, tokenA, source.ID.String())
+		if err != nil {
+			return err
+		}
+		destinationState, err := service.ReadAccount(ctx, tokenB, destination.ID.String())
+		if err != nil {
+			return err
+		}
+		first, err := service.MoveConfirmedLines(ctx, tokenA, MoveConfirmedLinesCommand{Key: "roundtrip-out", SourceAccountID: source.ID.String(), DestinationAccountID: destination.ID.String(), ExpectedSourceVersion: sourceState.Account.Version, ExpectedDestinationVersion: destinationState.Account.Version, Lines: []ConfirmedLineMove{{LineID: line.ID.String(), ExpectedLineVersion: 1}}})
+		if err != nil {
+			return fmt.Errorf("move out: %w", err)
+		}
+		if len(first.MovedLines) != 1 || first.MovedLines[0].AccountID != destination.ID {
+			return fmt.Errorf("first move result=%+v", first)
+		}
+		destinationState, err = service.ReadAccount(ctx, tokenB, destination.ID.String())
+		if err != nil {
+			return err
+		}
+		sourceState, err = service.ReadAccount(ctx, tokenA, source.ID.String())
+		if err != nil {
+			return err
+		}
+		second, err := service.MoveConfirmedLines(ctx, tokenA, MoveConfirmedLinesCommand{Key: "roundtrip-back", SourceAccountID: destination.ID.String(), DestinationAccountID: source.ID.String(), ExpectedSourceVersion: destinationState.Account.Version, ExpectedDestinationVersion: sourceState.Account.Version, Lines: []ConfirmedLineMove{{LineID: line.ID.String(), ExpectedLineVersion: first.MovedLines[0].Version}}})
+		if err != nil {
+			return fmt.Errorf("move back: %w", err)
+		}
+		if second.AccountID != source.ID || len(second.MovedLines) != 1 || second.MovedLines[0].AccountID != source.ID {
+			return fmt.Errorf("reverse move result=%+v", second)
+		}
+		return nil
+	})
+}
