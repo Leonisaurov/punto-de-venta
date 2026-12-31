@@ -483,7 +483,7 @@ func TestSessionReaderReconcilesOnlyExactAuthorizedPersistedCommand(t *testing.T
 	}
 
 	var credentialID credential.CredentialID
-	var committed json.RawMessage
+	var reconciled json.RawMessage
 	command := SessionCommand{Operation: "product.price.modify", Key: "uncertain-commit-same-key", ID: productID.String(), ExpectedVersion: 1, PriceMinor: 9007199254740993, CurrencyCode: "MXN", CurrencyScale: 2}
 	if err := vault.WithStoreLease(ctx, func(lease *keycustody.StoreLease) error {
 		installation, err := lease.InstallationID()
@@ -521,19 +521,54 @@ func TestSessionReaderReconcilesOnlyExactAuthorizedPersistedCommand(t *testing.T
 		if _, err := reader.Reconcile(ctx, expiredToken, command); !errors.Is(err, authentication.ErrSessionInvalid) {
 			return errors.New("expired current session still reconciled a result")
 		}
-		// Simulate a lost response: the mutation committed, but the caller only
-		// receives the response by querying the same command/key after reconnect.
-		committed, err = reader.Mutate(ctx, token, command)
+		beforeMutation, err := sessionMutationRecordCounts(ctx, lease)
 		if err != nil {
 			return err
 		}
-		if !bytes.Contains(committed, []byte(`"price":"90071992547409.93"`)) {
-			return errors.New("reconciled exact-money response lost integer precision")
+		type mutationResult struct {
+			value json.RawMessage
+			err   error
 		}
-		before, err := sessionMutationRecordCounts(ctx, lease)
-		if err != nil {
-			return err
+		mutationResults := make(chan mutationResult, 2)
+		var mutations sync.WaitGroup
+		for i := 0; i < 2; i++ {
+			mutations.Add(1)
+			go func() {
+				defer mutations.Done()
+				value, err := reader.Mutate(ctx, token, command)
+				mutationResults <- mutationResult{value: value, err: err}
+			}()
 		}
+		mutations.Wait()
+		close(mutationResults)
+		var firstResponse json.RawMessage
+		for outcome := range mutationResults {
+			if outcome.err != nil {
+				return outcome.err
+			}
+			if firstResponse == nil {
+				firstResponse = outcome.value
+			} else if string(firstResponse) != string(outcome.value) {
+				return errors.New("concurrent retries did not return one stored response")
+			}
+		}
+		if !bytes.Contains(firstResponse, []byte(`"price":"90071992547409.93"`)) {
+			return errors.New("exact-money mutation result lost integer precision")
+		}
+		afterMutation, err := sessionMutationRecordCounts(ctx, lease)
+		if err != nil || afterMutation[0] != beforeMutation[0] || afterMutation[1] != beforeMutation[1] ||
+			afterMutation[2] != beforeMutation[2]+1 || afterMutation[3] != beforeMutation[3]+1 || afterMutation[4] != beforeMutation[4]+1 {
+			return errors.New("concurrent same-key attempts created duplicate catalog/audit/outbox/idempotency effects")
+		}
+		// Drop the mutation responses to model the client losing its reply. The
+		// only recovery path exercised below is a read of the same operation/key.
+		firstResponse = nil
+		initialReconciliation, err := reader.Reconcile(ctx, token, command)
+		if err != nil || initialReconciliation.State != ReconciliationConfirmed ||
+			!bytes.Contains(initialReconciliation.Result, []byte(`"price":"90071992547409.93"`)) {
+			return errors.New("lost-response recovery did not return the exact committed integer-price result")
+		}
+		reconciled = append(json.RawMessage(nil), initialReconciliation.Result...)
 		const concurrentReads = 8
 		readResults := make(chan ReconciliationResult, concurrentReads)
 		readErrors := make(chan error, concurrentReads)
@@ -556,12 +591,12 @@ func TestSessionReaderReconcilesOnlyExactAuthorizedPersistedCommand(t *testing.T
 			}
 		}
 		for result := range readResults {
-			if result.State != ReconciliationConfirmed || string(result.Result) != string(committed) {
+			if result.State != ReconciliationConfirmed || string(result.Result) != string(reconciled) {
 				return errors.New("concurrent reconciliation did not return the exact persisted result")
 			}
 		}
 		after, err := sessionMutationRecordCounts(ctx, lease)
-		if err != nil || before != after {
+		if err != nil || afterMutation != after {
 			return errors.New("reconciliation changed catalog, audit, outbox, or idempotency state")
 		}
 		wrongRequest := command
@@ -702,7 +737,7 @@ func TestSessionReaderReconcilesOnlyExactAuthorizedPersistedCommand(t *testing.T
 		if err != nil {
 			return err
 		}
-		if result.State != ReconciliationConfirmed || string(result.Result) != string(committed) {
+		if result.State != ReconciliationConfirmed || string(result.Result) != string(reconciled) {
 			return errors.New("restart/relogin did not recover the exact committed result")
 		}
 		return nil

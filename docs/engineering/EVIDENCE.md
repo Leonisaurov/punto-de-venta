@@ -605,7 +605,7 @@ No actual enrollment HTTP route, browser UI, invitation consume, persistent devi
 
 ### Phase 1C.12 + 1C.11C cancellation follow-up — local evidence (hosted pending)
 
-`SessionReader.Reconcile` reuses the existing encrypted installation's `idempotency_records`. It accepts the original complete `SessionCommand`, validates current session and permission, derives actor scope from the authenticated token and lease, and returns the stored result only when the existing SHA-256 fingerprint matches exactly. Missing and hash/operation-mismatched keys return the same empty `ReconciliationInconclusive` state. It performs no catalog, audit, outbox, or idempotency writes and never invokes the mutation. A fresh session after closing/reopening/unlocking the encrypted Vault and relogging as the same actor recovered the exact previously committed response. Eight concurrent reads returned the same response and left all five domain/audit/outbox/idempotency counts unchanged. A trigger-injected idempotency insert failure rolled back the catalog change and reconciliation stayed inconclusive. Current permission revocation and expired/revoked sessions fail closed; another actor's scope reveals no result. Exact `9007199254740993` minor units remain the decimal string `90071992547409.93`.
+`SessionReader.Reconcile` reuses the existing encrypted installation's `idempotency_records`. It accepts the original complete `SessionCommand`, validates current session and permission, derives actor scope from the authenticated token and lease, and returns the stored result only when the existing SHA-256 fingerprint matches exactly. Missing and hash/operation-mismatched keys return the same empty `ReconciliationInconclusive` state. It performs no catalog, audit, outbox, or idempotency writes and never invokes the mutation. Two simultaneous same-key mutation attempts in the encrypted Vault transaction fixture returned one identical result and produced exactly one audit, outbox and idempotency record. After discarding those responses to model a lost reply, reconciliation returned the stored result. Eight concurrent reconciliation reads also returned that same response and left all five domain/audit/outbox/idempotency counts unchanged. A fresh session after closing/reopening/unlocking the encrypted Vault and relogging as the same actor recovered it again. A trigger-injected idempotency insert failure rolled back the catalog change and reconciliation stayed inconclusive. Current permission revocation and expired/revoked sessions fail closed; another actor's scope reveals no result. Exact `9007199254740993` minor units remain the decimal string `90071992547409.93`.
 
 Approval cancellation follow-up passes: pre-canceled context skips the confirmation callback; cancellation inside it is detected before credential/effect work; the callback receives the exact opaque intent and confirmation for another intent is rejected. `ApprovalRequest.Password` is sensitive caller input and is not logged or serialized by this implementation; no observed disclosure is claimed.
 
@@ -633,4 +633,21 @@ ok   github.com/Leonisaurov/punto-de-venta/internal/catalogservice  5.399s
 ok   github.com/Leonisaurov/punto-de-venta/internal/owner  3.172s
 ```
 
-All results above are local Linux/Go 1.27.5 synthetic-fixture evidence. Full hosted application/race/Firefox and Linux/Windows matrix are pending for the final source SHA. Not tested here: public API/browser persistence, production sessions, physical power-loss durability, device binding, sales/cash or unknown-commit behavior outside current catalog idempotency semantics. Never treat inconclusive as proof of non-commit or retry with a new key.
+The simultaneous-mutation follow-up passed five consecutive race-detector executions:
+
+```text
+$ CGO_ENABLED=1 GOCACHE=/tmp/pdv-gocache GOPATH=/tmp/pdv-gopath /tmp/go/bin/go test -race -p=1 -parallel=1 -timeout=120s ./internal/catalogservice -run '^TestSessionReaderReconcilesOnlyExactAuthorizedPersistedCommand$' -count=5
+ok   github.com/Leonisaurov/punto-de-venta/internal/catalogservice  20.238s
+```
+
+All local results above use Go 1.27.5 and synthetic fixtures. Exact code SHA `bc37adfa2d8d0480cff88e9fd0d972c340606cef` passed [application + race + trusted Firefox run 52929049657](https://github.com/Leonisaurov/punto-de-venta/actions/runs/52929049657) 3/3 and [Linux/Windows platform matrix 52929054693](https://github.com/Leonisaurov/punto-de-venta/actions/runs/52929054693) 5/5. The application run passed full Go suite, the expanded race command, Linux build/smoke, Windows amd64/386 cross-builds, Svelte check/build, and hosted Firefox trusted-CA synthetic login/catalog/logout E2E. Screenshot artifact `phase-1c11a-synthetic-browser-screenshots` was uploaded by that Firefox job. The platform run passed dependency/license locks, frontend and full Go tests on Linux amd64 plus hosted Windows amd64/386. A follow-up stress case now exercises two simultaneous same-key mutations. The previous exact-SHA workflow results qualify the implementation but not this added regression; rerun both existing workflows on the new final SHA before claiming cumulative PASS. Exact race output for the prior code SHA:
+
+```text
+$ go test -race -count=1 -timeout=120s ./internal/authentication ./internal/owner ./internal/enrollment ./internal/catalogservice
+ok   github.com/Leonisaurov/punto-de-venta/internal/authentication  3.757s
+ok   github.com/Leonisaurov/punto-de-venta/internal/owner  27.426s
+ok   github.com/Leonisaurov/punto-de-venta/internal/enrollment  1.017s
+ok   github.com/Leonisaurov/punto-de-venta/internal/catalogservice  25.471s
+```
+
+Not tested: public reconciliation API/browser persistence, production sessions, physical power-loss durability, durable device binding, sales/cash or unknown-commit behavior outside current catalog idempotency semantics. Never treat inconclusive as proof of non-commit or retry with a new key.
