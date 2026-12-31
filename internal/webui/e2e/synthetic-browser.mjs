@@ -289,6 +289,8 @@ async function qualifyStaleEdits(fixture, page) {
 			idempotency_key: crypto.randomUUID(), expected_version: currentCategory.version, name: category.name },
 	});
 	assert.equal(restoredCategory.status, 200, "restore the synthetic category seed after conflict qualification");
+	await page.getByRole("button", { name: "Actualizar catálogo" }).click();
+	await page.getByRole("heading", { name: water.name, exact: true }).waitFor({ state: "visible" });
 	assert.equal((await fixtureRequest(fixture, "/api/logout", { ...concurrent, method: "POST" })).status, 204);
 	console.log("PASS: stale product and category edits return 409, preserve drafts and confirmed exact price.");
 }
@@ -579,7 +581,7 @@ async function main() {
 	await page.getByRole("heading", { name: "Producto independiente" }).waitFor();
 	assert.equal(await page.locator("#new-category").inputValue(), "Segunda categoría pendiente");
 	console.log("PASS: category and product creation drafts are independent.");
-	assert.equal(await page.getByRole("heading", { name: "Agua de jamaica" }).isVisible(), false);
+	assert.equal(await page.getByRole("heading", { name: "Agua de jamaica" }).isVisible(), true, "the conflict regression restores and reloads the original seed product");
 	await page.getByRole("button", { name: "Todos los productos" }).click();
 	const search = page.getByPlaceholder("Ej. Café de olla");
 	await search.fill("producto inexistente");
