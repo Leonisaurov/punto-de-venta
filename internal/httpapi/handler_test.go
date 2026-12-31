@@ -145,6 +145,8 @@ func TestPlaintextDemoDoesNotExposeSyntheticPageOrAuthenticationRoutes(t *testin
 		{method: http.MethodGet, path: "/synthetic.html", status: http.StatusNotFound},
 		{method: http.MethodGet, path: "/api/csrf", status: http.StatusNotFound},
 		{method: http.MethodGet, path: "/api/session", status: http.StatusNotFound},
+		{method: http.MethodGet, path: "/api/sessions", status: http.StatusNotFound},
+		{method: http.MethodPost, path: "/api/sessions/revoke"},
 		{method: http.MethodPost, path: "/api/login"},
 	} {
 		t.Run(test.method+" "+test.path, func(t *testing.T) {

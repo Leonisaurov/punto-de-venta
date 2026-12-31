@@ -277,6 +277,85 @@ func TestSyntheticApplicationSetupHTTPSLoginCatalogAndLogout(t *testing.T) {
 	if response.StatusCode != http.StatusNotFound && response.StatusCode != http.StatusMethodNotAllowed {
 		t.Fatalf("unauthorized catalog mutation route returned status %d", response.StatusCode)
 	}
+	t.Run("own sessions over trusted HTTPS", func(t *testing.T) {
+		otherJar, err := cookiejar.New(nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		otherClient := &http.Client{Transport: client.Transport, Jar: otherJar, Timeout: 5 * time.Second}
+		response, payload := syntheticRequest(t, otherClient, http.MethodGet, running.URL+"/api/sessions", nil, "", "", "")
+		if response.StatusCode != http.StatusUnauthorized {
+			t.Fatalf("unauthenticated list: %d", response.StatusCode)
+		}
+		response, payload = syntheticRequest(t, otherClient, http.MethodPost, running.URL+"/api/login", loginBody, running.URL, csrf.Token, "")
+		var otherSession struct {
+			CSRFToken string `json:"csrf_token"`
+		}
+		if response.StatusCode != http.StatusOK || json.Unmarshal(payload, &otherSession) != nil || otherSession.CSRFToken == "" {
+			t.Fatal("failed second synthetic login")
+		}
+		type sessionView struct {
+			ID      string `json:"id"`
+			Current bool   `json:"current"`
+		}
+		var inventory struct {
+			Sessions []sessionView `json:"sessions"`
+		}
+		response, payload = syntheticRequest(t, client, http.MethodGet, running.URL+"/api/sessions", nil, "", authenticatedSession.CSRFToken, "")
+		if response.StatusCode != http.StatusOK || response.Header.Get("Cache-Control") != "no-store" || json.Unmarshal(payload, &inventory) != nil || len(inventory.Sessions) != 2 || !inventory.Sessions[0].Current || inventory.Sessions[1].Current {
+			t.Fatalf("invalid HTTPS session inventory status=%d", response.StatusCode)
+		}
+		for _, jar := range []*cookiejar.Jar{jar, otherJar} {
+			for _, cookie := range jar.Cookies(target) {
+				if bytes.Contains(payload, []byte(cookie.Value)) {
+					t.Fatal("bearer exposed in inventory")
+				}
+			}
+		}
+		if bytes.Contains(payload, []byte(authenticatedSession.CSRFToken)) || bytes.Contains(payload, []byte(otherSession.CSRFToken)) || bytes.Contains(payload, []byte(info.CredentialID)) {
+			t.Fatal("credential or synchronizer exposed in inventory")
+		}
+		response, _ = syntheticRequest(t, client, http.MethodGet, running.URL+"/api/sessions", nil, "", otherSession.CSRFToken, "")
+		if response.StatusCode != http.StatusForbidden {
+			t.Fatalf("stale CSRF list: %d", response.StatusCode)
+		}
+		targetBody, _ := json.Marshal(map[string]string{"id": inventory.Sessions[1].ID})
+		currentBody, _ := json.Marshal(map[string]string{"id": inventory.Sessions[0].ID})
+		for _, probe := range []struct {
+			name, origin, csrf string
+			body               []byte
+			want               int
+		}{
+			{"wrong origin", "https://attacker.invalid", authenticatedSession.CSRFToken, targetBody, http.StatusForbidden},
+			{"wrong csrf", running.URL, otherSession.CSRFToken, targetBody, http.StatusForbidden},
+			{"current session", running.URL, authenticatedSession.CSRFToken, currentBody, http.StatusConflict},
+			{"injected actor", running.URL, authenticatedSession.CSRFToken, []byte(`{"actor_id":"forged","id":"aaaaaaaaaaaaaaaaaaaaaa"}`), http.StatusBadRequest},
+		} {
+			response, _ := syntheticRequest(t, client, http.MethodPost, running.URL+"/api/sessions/revoke", probe.body, probe.origin, probe.csrf, "")
+			if response.StatusCode != probe.want {
+				t.Fatalf("%s: %d want %d", probe.name, response.StatusCode, probe.want)
+			}
+		}
+		response, _ = syntheticRequest(t, otherClient, http.MethodGet, running.URL+"/api/session", nil, "", "", "")
+		if response.StatusCode != http.StatusOK {
+			t.Fatal("other session revoked by a denied request")
+		}
+		for range 2 {
+			response, _ = syntheticRequest(t, client, http.MethodPost, running.URL+"/api/sessions/revoke", targetBody, running.URL, authenticatedSession.CSRFToken, "")
+			if response.StatusCode != http.StatusNoContent {
+				t.Fatalf("revoke: %d", response.StatusCode)
+			}
+		}
+		response, _ = syntheticRequest(t, otherClient, http.MethodGet, running.URL+"/api/session", nil, "", "", "")
+		if response.StatusCode != http.StatusUnauthorized {
+			t.Fatal("selected session remained active")
+		}
+		response, _ = syntheticRequest(t, client, http.MethodGet, running.URL+"/api/session", nil, "", "", "")
+		if response.StatusCode != http.StatusOK {
+			t.Fatal("caller lost its session")
+		}
+		t.Log("PASS: HTTPS inventory and revocation; forged origin, stale CSRF and caller deletion denied; selected cookie invalidated, caller preserved.")
+	})
 	response, _ = syntheticRequest(t, client, http.MethodPost, running.URL+"/api/logout", nil, running.URL, "", "")
 	if response.StatusCode != http.StatusForbidden || len(jar.Cookies(target)) != 1 {
 		t.Fatalf("logout without CSRF token status/cookies = %d/%d", response.StatusCode, len(jar.Cookies(target)))

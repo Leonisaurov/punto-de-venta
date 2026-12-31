@@ -120,6 +120,8 @@ func NewSyntheticHandler(config SyntheticConfig) (http.Handler, error) {
 	mux.HandleFunc("GET /api/csrf", handler.getCSRF)
 	mux.HandleFunc("POST /api/login", handler.login)
 	mux.HandleFunc("GET /api/session", handler.sessionStatus)
+	mux.HandleFunc("GET /api/sessions", handler.listOwnSessions)
+	mux.HandleFunc("POST /api/sessions/revoke", handler.revokeOwnSession)
 	mux.HandleFunc("POST /api/logout", handler.logout)
 	mux.HandleFunc("GET /api/catalog", handler.readCatalog)
 	mux.HandleFunc("POST /api/catalog/mutations", handler.mutateCatalog)
@@ -260,6 +262,78 @@ func (handler *syntheticHandler) sessionStatus(w http.ResponseWriter, request *h
 		permissions = append(permissions, string(permission))
 	}
 	writeSyntheticJSON(w, http.StatusOK, map[string]any{"authenticated": true, "csrf_token": csrfToken, "permissions": permissions})
+}
+
+// Self-service session management is synthetic-only. No actor or installation
+// selector is accepted from the client; the live authenticated binding owns it.
+func (handler *syntheticHandler) listOwnSessions(w http.ResponseWriter, request *http.Request) {
+	if !emptyRequestBody(request) || request.URL.RawQuery != "" {
+		http.Error(w, "solicitud inválida", http.StatusBadRequest)
+		return
+	}
+	token, ok := readSessionCookie(request)
+	if !ok {
+		handler.writeSessionError(w, request, authentication.ErrSessionInvalid)
+		return
+	}
+	var views []authentication.OwnSession
+	err := handler.transactions.Transaction(request.Context(), func(tx *sql.Tx) error {
+		var err error
+		views, err = handler.sessions.ListOwnSessions(request.Context(), tx, token, singleHeaderValue(request, "X-CSRF-Token"))
+		return err
+	})
+	if errors.Is(err, authentication.ErrCSRFInvalid) {
+		http.Error(w, "solicitud no permitida", http.StatusForbidden)
+		return
+	}
+	if err != nil {
+		handler.writeSessionError(w, request, err)
+		return
+	}
+	writeSyntheticJSON(w, http.StatusOK, map[string]any{"sessions": views})
+}
+
+func (handler *syntheticHandler) revokeOwnSession(w http.ResponseWriter, request *http.Request) {
+	if !handler.verifyOrigin(request) {
+		http.Error(w, "solicitud no permitida", http.StatusForbidden)
+		return
+	}
+	token, ok := readSessionCookie(request)
+	if !ok {
+		handler.writeSessionError(w, request, authentication.ErrSessionInvalid)
+		return
+	}
+	mediaType, _, err := mime.ParseMediaType(request.Header.Get("Content-Type"))
+	if err != nil || mediaType != "application/json" || request.URL.RawQuery != "" {
+		http.Error(w, "solicitud inválida", http.StatusBadRequest)
+		return
+	}
+	request.Body = http.MaxBytesReader(w, request.Body, 1024)
+	decoder := json.NewDecoder(request.Body)
+	decoder.DisallowUnknownFields()
+	var input struct {
+		ID string `json:"id"`
+	}
+	var extra any
+	if decoder.Decode(&input) != nil || !errors.Is(decoder.Decode(&extra), io.EOF) {
+		http.Error(w, "solicitud inválida", http.StatusBadRequest)
+		return
+	}
+	err = handler.transactions.Transaction(request.Context(), func(tx *sql.Tx) error {
+		return handler.sessions.RevokeOtherOwnSession(request.Context(), tx, token, singleHeaderValue(request, "X-CSRF-Token"), input.ID)
+	})
+	switch {
+	case errors.Is(err, authentication.ErrCSRFInvalid):
+		http.Error(w, "solicitud no permitida", http.StatusForbidden)
+	case errors.Is(err, authentication.ErrInvalidManagementID):
+		http.Error(w, "solicitud inválida", http.StatusBadRequest)
+	case errors.Is(err, authentication.ErrCurrentSession):
+		http.Error(w, "Usa Cerrar sesión para esta sesión.", http.StatusConflict)
+	case err != nil:
+		handler.writeSessionError(w, request, err)
+	default:
+		w.WriteHeader(http.StatusNoContent)
+	}
 }
 
 func (handler *syntheticHandler) logout(w http.ResponseWriter, request *http.Request) {

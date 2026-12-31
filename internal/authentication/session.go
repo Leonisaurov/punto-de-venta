@@ -43,6 +43,7 @@ type AuthenticatedIdentity struct {
 }
 
 type sessionRecord struct {
+	managementID string
 	actorID      identity.ActorID
 	credentialID credential.CredentialID
 	generation   int64
@@ -97,8 +98,15 @@ func (service *Service) issueSession(ctx context.Context, verified credential.Ve
 	csrfToken := base64.RawURLEncoding.EncodeToString(csrfBytes[:])
 	clear(csrfBytes[:])
 
+	var managementBytes [16]byte
+	if _, err := rand.Read(managementBytes[:]); err != nil {
+		return "", ErrAuthenticationBusy
+	}
+	managementID := base64.RawURLEncoding.EncodeToString(managementBytes[:])
+	clear(managementBytes[:])
 	now := service.config.Now().UTC()
 	record := sessionRecord{
+		managementID: managementID,
 		actorID:      verified.ActorID(),
 		credentialID: verified.CredentialID(),
 		generation:   verified.Generation(),
@@ -120,11 +128,17 @@ func (service *Service) issueSession(ctx context.Context, verified credential.Ve
 		return "", err
 	}
 	service.removeExpiredLocked(now)
+	if _, exists := service.sessions[digest]; exists {
+		return "", ErrAuthenticationBusy
+	}
 	if len(service.sessions) >= service.config.MaxSessions {
 		return "", ErrSessionCapacity
 	}
 	actorSessions := 0
 	for _, current := range service.sessions {
+		if current.managementID == record.managementID {
+			return "", ErrAuthenticationBusy
+		}
 		if current.actorID == record.actorID {
 			actorSessions++
 		}
@@ -386,7 +400,7 @@ func sessionExpired(record sessionRecord, now time.Time) bool {
 }
 
 func sameSessionBinding(left, right sessionRecord) bool {
-	return left.actorID == right.actorID && left.credentialID == right.credentialID &&
+	return left.managementID == right.managementID && left.actorID == right.actorID && left.credentialID == right.credentialID &&
 		left.generation == right.generation && left.createdAt.Equal(right.createdAt) &&
 		left.expiresAt.Equal(right.expiresAt) && left.inactivity == right.inactivity &&
 		left.installation == right.installation && left.shiftScope == right.shiftScope && left.csrfToken == right.csrfToken
