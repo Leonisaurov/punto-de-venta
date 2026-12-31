@@ -620,6 +620,7 @@ func (reader *SessionReader) read(ctx context.Context, token authentication.Sess
 			authorization.PermissionOrdersDraftEdit,
 			authorization.PermissionOrdersTableAssign,
 			authorization.PermissionOrdersTableManage,
+			authorization.PermissionOrdersConfirmedLineMove,
 		} {
 			if authorization.Evaluate(policy, &principal, permission).Allowed {
 				permissions = append(permissions, permission)

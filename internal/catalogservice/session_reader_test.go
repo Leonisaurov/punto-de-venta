@@ -124,6 +124,23 @@ func TestSessionReaderUsesLeaseTransactionAndCurrentCatalogPermission(t *testing
 				return err
 			}
 		}
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `INSERT INTO role_permission_grants(role_id,permission_id) VALUES(?,?)`, roleID, string(authorization.PermissionOrdersConfirmedLineMove))
+			return err
+		}); err != nil {
+			return err
+		}
+		access, err := reader.Inspect(ctx, token, false, false)
+		if err != nil {
+			return err
+		}
+		foundMovePermission := false
+		for _, permission := range access.Permissions {
+			foundMovePermission = foundMovePermission || permission == authorization.PermissionOrdersConfirmedLineMove
+		}
+		if !foundMovePermission {
+			return errors.New("explicit confirmed-line move grant was omitted from the session permission snapshot")
+		}
 		created, err := reader.Mutate(ctx, token, SessionCommand{Operation: "category.create", Key: "category-intent-1", Name: "Comida nueva"})
 		if err != nil {
 			return err
@@ -432,7 +449,7 @@ func TestSessionReaderUsesLeaseTransactionAndCurrentCatalogPermission(t *testing
 			activeProducts[product.Name] = product.BasePrice.MinorUnits()
 		}
 		if len(result.Categories) != 2 || len(result.Products) != 2 || activeProducts["Agua de jamaica"] != 4750 || activeProducts["Nombre ocupado"] != 250 ||
-			len(result.Permissions) != 4 || result.Products[0].BasePrice.Currency().Code() != "MXN" {
+			len(result.Permissions) != 5 || result.Products[0].BasePrice.Currency().Code() != "MXN" {
 			return errors.New("session reader did not return the authorized active catalog and exact price")
 		}
 
