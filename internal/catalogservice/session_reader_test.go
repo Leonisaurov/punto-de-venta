@@ -431,6 +431,171 @@ func TestSessionReaderUsesLeaseTransactionAndCurrentCatalogPermission(t *testing
 	}
 }
 
+func TestSessionReaderReplaysFirstV8FingerprintAfterV8ToV9Migration(t *testing.T) {
+	ctx := context.Background()
+	const unlock = "synthetic first-v8 migration unlock phrase"
+	path := filepath.Join(t.TempDir(), "first-v8-catalog-installation")
+	vault, _, err := keycustody.Initialize(ctx, path, unlock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	actor, err := identity.ParseActorID("00000000000000000000000000000091")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const role = "00000000000000000000000000000092"
+	category, err := catalog.NewID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	product, err := catalog.NewID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cur, _ := money.NewCurrency("MXN", 2)
+	price, _ := money.New(4750, cur)
+	if err := vault.WithStore(func(store *storage.Store) error {
+		return store.Transaction(ctx, func(tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO roles(role_id,name,is_enabled) VALUES(?,?,1)`, role, "synthetic v8 role"); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO actors(actor_id,role_id,is_enabled) VALUES(?,?,1)`, actor, role); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO role_permission_grants(role_id,permission_id) VALUES(?,?)`, role, string(authorization.PermissionCatalogPriceModify)); err != nil {
+				return err
+			}
+			if err := catalog.InsertCategory(ctx, tx, catalog.Category{ID: category, Name: "v8 category", IsActive: true, Version: 1}); err != nil {
+				return err
+			}
+			return catalog.InsertProduct(ctx, tx, catalog.Product{ID: product, Name: "v8 product", CategoryID: category, BasePrice: price, IsActive: true, Version: 1})
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var oldSession *authentication.Service
+	var credentialID credential.CredentialID
+	var command SessionCommand
+	var saved []byte
+	if err := vault.WithStoreLease(ctx, func(lease *keycustody.StoreLease) error {
+		installationID, err := lease.InstallationID()
+		if err != nil {
+			return err
+		}
+		verifier, err := credential.NewLeaseVerifier(lease, credential.CandidateOWASP9MiB, 1, 0)
+		if err != nil {
+			return err
+		}
+		credentialID, err = verifier.CreatePasswordCredential(ctx, actor, "synthetic v8 operator password")
+		if err != nil {
+			return err
+		}
+		config := authentication.SyntheticConfig()
+		config.InstallationScope = installationID
+		oldSession, err = authentication.NewService(verifier, config)
+		if err != nil {
+			return err
+		}
+		token, err := oldSession.Login(ctx, credentialID, "synthetic v8 operator password", authentication.SessionOptions{AbsoluteLifetime: 8 * time.Hour, InactivityLifetime: 30 * time.Minute})
+		if err != nil {
+			return err
+		}
+		reader, err := NewSessionReader(lease, oldSession)
+		if err != nil {
+			return err
+		}
+		command = SessionCommand{Operation: "product.price.modify", Key: "v8-price-commit", ID: product.String(), ExpectedVersion: 1, PriceMinor: 9100, CurrencyCode: "MXN", CurrencyScale: 2}
+		saved, err = reader.Mutate(ctx, token, command)
+		if err != nil {
+			return err
+		}
+		oldHashes, err := sessionCommandHashes(command)
+		if err != nil {
+			return err
+		}
+		return lease.Transaction(ctx, func(tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `UPDATE idempotency_records SET request_hash=? WHERE scope=? AND idempotency_key=?`, oldHashes[1][:], actorScope(catalog.ID(actor.String())), command.Key); err != nil {
+				return err
+			}
+			for _, statement := range []string{`DROP TABLE inventory_reservations`, `DROP TABLE order_confirmation_lines`, `DROP TABLE order_confirmations`, `DROP TABLE product_inventory_state`, `PRAGMA user_version=8`} {
+				if _, err := tx.ExecContext(ctx, statement); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+	}); err != nil {
+		t.Fatalf("seed first-v8 idempotency row: %v", err)
+	}
+	oldSession.Close()
+	if err := vault.Close(); err != nil {
+		t.Fatal(err)
+	}
+	vault, err = keycustody.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer vault.Close()
+	if err := vault.UnlockOwner(ctx, unlock); err != nil {
+		t.Fatal(err)
+	}
+	err = vault.WithStoreLease(ctx, func(lease *keycustody.StoreLease) error {
+		installationID, err := lease.InstallationID()
+		if err != nil {
+			return err
+		}
+		verifier, err := credential.NewLeaseVerifier(lease, credential.CandidateOWASP9MiB, 1, 0)
+		if err != nil {
+			return err
+		}
+		config := authentication.SyntheticConfig()
+		config.InstallationScope = installationID
+		sessions, err := authentication.NewService(verifier, config)
+		if err != nil {
+			return err
+		}
+		defer sessions.Close()
+		token, err := sessions.Login(ctx, credentialID, "synthetic v8 operator password", authentication.SessionOptions{AbsoluteLifetime: 8 * time.Hour, InactivityLifetime: 30 * time.Minute})
+		if err != nil {
+			return err
+		}
+		reader, err := NewSessionReader(lease, sessions)
+		if err != nil {
+			return err
+		}
+		var version int
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error { return tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version) }); err != nil || version != 9 {
+			return fmt.Errorf("migrated schema version=%d err=%v", version, err)
+		}
+		reconciled, err := reader.Reconcile(ctx, token, command)
+		if err != nil || reconciled.State != ReconciliationConfirmed || !bytes.Equal(reconciled.Result, saved) {
+			return fmt.Errorf("v8 migration reconcile state=%v err=%v", reconciled.State, err)
+		}
+		replayed, err := reader.Mutate(ctx, token, command)
+		if err != nil || !bytes.Equal(replayed, saved) {
+			return fmt.Errorf("v8 migration exact replay err=%v", err)
+		}
+		changed := command
+		changed.PriceMinor++
+		if _, err := reader.Mutate(ctx, token, changed); !errors.Is(err, ErrIdempotencyConflict) {
+			return fmt.Errorf("changed v8 replay error=%v", err)
+		}
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `DELETE FROM role_permission_grants WHERE role_id=? AND permission_id=?`, role, string(authorization.PermissionCatalogPriceModify))
+			return err
+		}); err != nil {
+			return err
+		}
+		if result, err := reader.Reconcile(ctx, token, command); !errors.Is(err, ErrForbidden) || result.State != ReconciliationInconclusive {
+			return fmt.Errorf("revoked permission reconciliation state=%v err=%v", result.State, err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("reopen, migrate and reconcile first-v8 encrypted database: %v", err)
+	}
+}
+
 func sessionMutationRecordCounts(ctx context.Context, lease *keycustody.StoreLease) ([5]int64, error) {
 	var counts [5]int64
 	err := lease.Transaction(ctx, func(tx *sql.Tx) error {
