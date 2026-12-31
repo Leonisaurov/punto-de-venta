@@ -653,7 +653,7 @@ ok   github.com/Leonisaurov/punto-de-venta/internal/catalogservice  31.572s
 Not tested: public reconciliation API/browser persistence, production sessions, physical power-loss durability, durable device binding, sales/cash or unknown-commit behavior outside current catalog idempotency semantics. Never treat inconclusive as proof of non-commit or retry with a new key.
 
 
-### Phase 2 synthetic draft account service — local qualification (hosted pending)
+### Phase 2 synthetic draft account service — exact-SHA hosted qualification
 
 Schema v7 adds open accounts without table/modality fields and retained draft-line records. The internal service validates current session and explicit `orders.read` / `orders.draft.edit` grants under a lease transaction. Product name/version and price are captured from the live active catalog; all totals use exact integer minor units and checked overflow. Account and line versions expose stale edits. Existing installation-local `idempotency_records` are reused under `orders/v1/actor/<id>`; domain state, audit, durable outbox and replay result share a transaction. The same-key concurrent test produced one line; authorization is checked before replay. Audit retains before/after line-edit snapshots. The outbox has no publisher or kitchen consumer.
 
@@ -683,4 +683,21 @@ ok   github.com/Leonisaurov/punto-de-venta/internal/authentication  3.738s
 ok   github.com/Leonisaurov/punto-de-venta/internal/catalogservice  33.350s
 ```
 
-Coverage includes two authorized fictional operators racing an add against a quantity edit (one explicit stale conflict; refreshed retry preserves both intents), concurrent same-key replay and changed-intent conflict, price change preserving earlier lines, $0, quantity and account-total overflow, current-permission denial before replay, separate actor/installation key scopes, reopen/relogin, v6-to-v7 migration and failed-migration rollback, and injected rollback at line/domain, audit, outbox and idempotency writes. The account-level total in the fixture remains exact minor units. Hosted full Go, race, frontend, Linux, Windows amd64/386 and trusted-CA Firefox regression runs are pending.
+Coverage includes two authorized fictional operators racing an add against a quantity edit (one explicit stale conflict; refreshed retry preserves both intents), concurrent same-key replay and changed-intent conflict, price change preserving earlier lines, $0, quantity and account-total overflow, current-permission denial before replay, separate actor/installation key scopes, reopen/relogin, v6-to-v7 migration and failed-migration rollback, and injected rollback at line/domain, audit, outbox and idempotency writes. The account-level total in the fixture remains exact minor units. Hosted exact-SHA results for code `96398fb1f26c8a3fa95baf3de5e8719a3d4a20b7`:
+
+- [Application/race/Firefox run 52933486445](https://github.com/Leonisaurov/punto-de-venta/actions/runs/52933486445): 3/3 jobs passed (`frontend-lock`, `qualify`, `browser-e2e`). The Go suite, Linux build/smoke, Windows amd64/386 cross-builds and trusted-CA Firefox regression flow passed.
+- [Storage/platform run 52933491710](https://github.com/Leonisaurov/punto-de-venta/actions/runs/52933491710): 5/5 passed (`dependency-lock`, `frontend`, Linux amd64, Windows 2025 amd64 and 386).
+- The hosted race command included `internal/orderservice` and passed. Exact output from the run:
+
+```text
+$ go test -race -count=1 -timeout=120s ./internal/authentication ./internal/owner ./internal/enrollment ./internal/catalogservice ./internal/orderservice
+ok   github.com/Leonisaurov/punto-de-venta/internal/authentication  3.900s
+ok   github.com/Leonisaurov/punto-de-venta/internal/owner  31.256s
+ok   github.com/Leonisaurov/punto-de-venta/internal/enrollment  1.014s
+ok   github.com/Leonisaurov/punto-de-venta/internal/catalogservice  30.160s
+ok   github.com/Leonisaurov/punto-de-venta/internal/orderservice  12.920s
+```
+
+Firefox reported PASS for cumulative trusted-HTTPS login/catalog/logout, session revocation/expiry, mobile view, stale product/category conflict and separate creation drafts. This is regression coverage, not an account/order browser flow: no public route or UI exists. Artifact `phase-1c11a-synthetic-browser-screenshots` (ID `18316188224`, 2,975,777 bytes, SHA-256 `73f1a587732072712a3fbdaf9382e0a95603ca1c00868a266add209eb6c5cf42`) was uploaded. `gh run download 52933486445 --dir /tmp/pdv-artifacts-52933486445` returned HTTP 403 Forbidden, so this session did not inspect or locally preserve those screenshots. They were not generated for the account service itself.
+
+Public `develop` remained `e4f86fb88534b29c030242f2df8bd95c6237f668`; this branch remains unmerged. No release or real-data qualification is implied.
