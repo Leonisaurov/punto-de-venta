@@ -524,6 +524,15 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 	assert.equal(confirmedAccounts.length, 2, "browser-only fixture must seed two confirmed accounts");
 	const confirmedSource = confirmedAccounts[0];
 	const confirmedDestination = confirmedAccounts[1];
+	// The fixture grant was added after this browser session was issued. Re-login
+	// so the UI receives the current permission snapshot before selecting lines.
+	await page.getByRole("button", { name: "Cerrar sesión" }).click();
+	await page.getByRole("heading", { name: "Iniciar sesión" }).waitFor();
+	await page.getByLabel("Identificador de acceso").fill(fixture.credential_id);
+	await page.getByLabel("Contraseña").fill(fixture.password);
+	await loginButton.click();
+	await page.getByRole("heading", { name: "Catálogo" }).waitFor();
+	await page.getByRole("button", { name: "Cuentas y mesas" }).click();
 	await workspace.getByRole("button", { name: "Actualizar", exact: true }).click();
 	await workspace.getByLabel("Cuenta seleccionada").selectOption(confirmedSource.account.id);
 	await workspace.getByRole("checkbox", { name: /Mover línea confirmada Movimiento confirmado sintético/ }).check();
