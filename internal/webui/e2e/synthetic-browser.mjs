@@ -271,6 +271,24 @@ async function qualifyStaleEdits(fixture, page) {
 	await refreshed.getByRole("button", { name: "Empezar con la versión actual" }).click();
 	await refreshed.getByRole("button", { name: "Cancelar", exact: true }).click();
 	await refreshed.screenshot({ path: path.join(screenshotDirectory, "stale-category-conflict.png") });
+
+	// Restore the shared fixture records so the following catalog qualification
+	// starts from its documented seed values. This is an authenticated test
+	// mutation and retains exact price while advancing the optimistic versions.
+	catalog = await fixtureRequest(fixture, "/api/catalog", concurrent);
+	const currentWater = catalog.json.products.find(item => item.id === water.id);
+	const restoredProduct = await fixtureRequest(fixture, "/api/catalog/mutations", {
+		...concurrent, method: "POST", body: { operation: "product.update", id: water.id,
+			idempotency_key: crypto.randomUUID(), expected_version: currentWater.version,
+			name: water.name, category_id: water.category_id },
+	});
+	assert.equal(restoredProduct.status, 200, "restore the synthetic product seed after conflict qualification");
+	const currentCategory = catalog.json.categories.find(item => item.id === category.id);
+	const restoredCategory = await fixtureRequest(fixture, "/api/catalog/mutations", {
+		...concurrent, method: "POST", body: { operation: "category.update", id: category.id,
+			idempotency_key: crypto.randomUUID(), expected_version: currentCategory.version, name: category.name },
+	});
+	assert.equal(restoredCategory.status, 200, "restore the synthetic category seed after conflict qualification");
 	assert.equal((await fixtureRequest(fixture, "/api/logout", { ...concurrent, method: "POST" })).status, 204);
 	console.log("PASS: stale product and category edits return 409, preserve drafts and confirmed exact price.");
 }
