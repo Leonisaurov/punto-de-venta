@@ -183,7 +183,7 @@ func TestDraftAccountsKeepVersionsPriceSnapshotsAndConcurrentOperatorChanges(t *
 			return err
 		}
 		savedAccount = account
-		if account.Status != "open" || account.Version != 1 || account.OpenedBy.String() != orderTestActorA || account.CurrencyCode != "MXN" {
+		if account.Status != "open" || account.Version != 1 || account.OpenedBy.String() != orderTestActorA || account.CurrencyCode != "MXN" || account.Modality != ModalityUnassigned {
 			return fmt.Errorf("account opening snapshot = %+v", account)
 		}
 		view, err := service.ReadAccount(ctx, tokenB, account.ID.String())
@@ -747,7 +747,7 @@ func TestV7IdempotencyResultsSurviveV8MigrationAndReconcileReadOnly(t *testing.T
 			if err != nil {
 				return err
 			}
-			for _, statement := range []string{`DROP TABLE inventory_reservations`, `DROP TABLE order_confirmation_lines`, `DROP TABLE order_confirmations`, `DROP TABLE product_inventory_state`, `DROP TABLE product_choice_options`, `DROP TABLE product_choice_groups`, `ALTER TABLE order_draft_lines DROP COLUMN applied_options_json`, `PRAGMA user_version=7`} {
+			for _, statement := range []string{`DROP TABLE inventory_reservations`, `DROP TABLE order_confirmation_lines`, `DROP TABLE order_confirmations`, `DROP TABLE product_inventory_state`, `DROP TABLE product_choice_options`, `DROP TABLE product_choice_groups`, `ALTER TABLE order_draft_lines DROP COLUMN applied_options_json`, `ALTER TABLE order_accounts DROP COLUMN modality_code`, `PRAGMA user_version=7`} {
 				if _, err := tx.ExecContext(ctx, statement); err != nil {
 					return err
 				}
@@ -772,11 +772,11 @@ func TestV7IdempotencyResultsSurviveV8MigrationAndReconcileReadOnly(t *testing.T
 	fixture.withServices(t, func(ctx context.Context, lease *keycustody.StoreLease, service *Service, _ *catalogservice.SessionReader, tokenA, _ authentication.SessionToken) error {
 		var version int
 		err := lease.Transaction(ctx, func(tx *sql.Tx) error { return tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version) })
-		if err != nil || version != 9 {
+		if err != nil || version != 10 {
 			return fmt.Errorf("schema after v7->v8 migration=%d err=%v", version, err)
 		}
 		account, err := service.OpenAccount(ctx, tokenA, "audit-v7-open")
-		if err != nil || account.ID != accountID {
+		if err != nil || account.ID != accountID || account.Modality != ModalityUnassigned {
 			return fmt.Errorf("legacy account exact replay=%+v err=%v", account, err)
 		}
 		v7Add := legacyAdd
@@ -1096,17 +1096,20 @@ func TestConfirmDraftReservesTrackedInventoryAndSnapshotsUntrackedLines(t *testi
 		if err := service.ConfigureProductInventory(ctx, token, "inventory-config", string(fixture.productID), 0, true, 3); err != nil {
 			return err
 		}
-		if err := service.ConfirmDraft(ctx, token, string(account.ID), 3, "confirm-key"); err != nil {
+		if _, err := service.SetAccountModality(ctx, token, SetAccountModalityCommand{Key: "confirm-modality", AccountID: account.ID.String(), ExpectedAccountVersion: 3, Modality: ModalityDineIn}); err != nil {
 			return err
 		}
-		if err := service.ConfirmDraft(ctx, token, string(account.ID), 3, "confirm-key"); err != nil {
+		if err := service.ConfirmDraft(ctx, token, string(account.ID), 4, "confirm-key"); err != nil {
+			return err
+		}
+		if err := service.ConfirmDraft(ctx, token, string(account.ID), 4, "confirm-key"); err != nil {
 			return fmt.Errorf("exact replay: %w", err)
 		}
-		if err := service.ConfirmDraft(ctx, token, string(account.ID), 3, "confirm-another-key"); !errors.Is(err, ErrAlreadyConfirmed) {
+		if err := service.ConfirmDraft(ctx, token, string(account.ID), 4, "confirm-another-key"); !errors.Is(err, ErrAlreadyConfirmed) {
 			return fmt.Errorf("new confirmation key error=%v", err)
 		}
 		view, err := service.ReadAccount(ctx, token, string(account.ID))
-		if err != nil || view.Account.Status != "confirmed" || view.Account.Version != 4 || view.TotalMinor != 250 {
+		if err != nil || view.Account.Status != "confirmed" || view.Account.Version != 5 || view.TotalMinor != 250 || view.Account.Modality != ModalityDineIn {
 			return fmt.Errorf("confirmed view=%+v err=%v", view, err)
 		}
 		var onHand, reserved, reservations, snapshots int64
@@ -1141,7 +1144,10 @@ func TestConfirmDraftInsufficientStockRollsBackAllConfirmationEffects(t *testing
 		if err := service.ConfigureProductInventory(ctx, token, "stock-config", string(fixture.productID), 0, true, 1); err != nil {
 			return err
 		}
-		if err := service.ConfirmDraft(ctx, token, string(account.ID), 2, "stock-confirm"); !errors.Is(err, ErrInsufficientStock) {
+		if _, err := service.SetAccountModality(ctx, token, SetAccountModalityCommand{Key: "stock-modality", AccountID: account.ID.String(), ExpectedAccountVersion: 2, Modality: ModalityTakeaway}); err != nil {
+			return err
+		}
+		if err := service.ConfirmDraft(ctx, token, string(account.ID), 3, "stock-confirm"); !errors.Is(err, ErrInsufficientStock) {
 			return fmt.Errorf("confirm error=%v", err)
 		}
 		var confirmations, snapshots, reservations, confirmRows int64
@@ -1196,25 +1202,277 @@ func TestConfirmDraftConcurrentLastUnitReservesExactlyOnce(t *testing.T) {
 			account catalog.ID
 			key     string
 		}{{tokenA, accountA.ID, "race-confirm-a"}, {tokenB, accountB.ID, "race-confirm-b"}} {
+			if _, err := service.SetAccountModality(ctx, item.token, SetAccountModalityCommand{Key: item.key + "-modality", AccountID: item.account.String(), ExpectedAccountVersion: 2, Modality: ModalityDineIn}); err != nil {
+				return err
+			}
 			item := item
-			go func() { <-start; results <- service.ConfirmDraft(ctx, item.token, item.account.String(), 2, item.key) }()
+			go func() { <-start; results <- service.ConfirmDraft(ctx, item.token, item.account.String(), 3, item.key) }()
 		}
 		close(start)
 		first, second := <-results, <-results
 		if !((first == nil && errors.Is(second, ErrInsufficientStock)) || (second == nil && errors.Is(first, ErrInsufficientStock))) {
 			return fmt.Errorf("concurrent confirmation results = %v, %v", first, second)
 		}
-		var reserved, confirmed int64
+		var reserved, confirmed, reservedEvents int64
 		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
 			if err := tx.QueryRowContext(ctx, `SELECT reserved_units FROM product_inventory_state WHERE product_id=?`, fixture.productID).Scan(&reserved); err != nil {
 				return err
 			}
-			return tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM order_confirmations`).Scan(&confirmed)
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM order_confirmations`).Scan(&confirmed); err != nil {
+				return err
+			}
+			return tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM outbox_events WHERE event_type='inventory.product.reserved' AND aggregate_id=?`, fixture.productID).Scan(&reservedEvents)
 		}); err != nil {
 			return err
 		}
-		if reserved != 1 || confirmed != 1 {
-			return fmt.Errorf("reserved=%d confirmed=%d", reserved, confirmed)
+		if reserved != 1 || confirmed != 1 || reservedEvents != 1 {
+			return fmt.Errorf("reserved=%d confirmed=%d reservation events=%d", reserved, confirmed, reservedEvents)
+		}
+		return nil
+	})
+}
+
+func TestInventoryOutboxUsesIndependentAggregateAndExactReservationEvents(t *testing.T) {
+	fixture := newOrderFixture(t, 125, 0)
+	fixture.withServices(t, func(ctx context.Context, lease *keycustody.StoreLease, service *Service, catalogReader *catalogservice.SessionReader, token, _ authentication.SessionToken) error {
+		if err := service.ConfigureProductInventory(ctx, token, "event-stock-v1", fixture.productID.String(), 0, true, 5); err != nil {
+			return err
+		}
+		if err := service.ConfigureProductInventory(ctx, token, "event-stock-v2", fixture.productID.String(), 1, true, 6); err != nil {
+			return err
+		}
+		if _, err := catalogReader.Mutate(ctx, token, catalogservice.SessionCommand{Operation: "product.price.modify", Key: "event-price-v2", ID: fixture.productID.String(), ExpectedVersion: 1, PriceMinor: 550, CurrencyCode: "MXN", CurrencyScale: 2}); err != nil {
+			return err
+		}
+		account, err := service.OpenAccount(ctx, token, "event-account")
+		if err != nil {
+			return err
+		}
+		if _, err := service.AddDraftLine(ctx, token, AddDraftLineCommand{Key: "event-add", AccountID: account.ID.String(), ExpectedAccountVersion: 1, ProductID: fixture.productID.String(), ExpectedProductVersion: 2, Quantity: 2}); err != nil {
+			return err
+		}
+		if err := service.ConfirmDraft(ctx, token, account.ID.String(), 2, "event-confirm-without-modality"); !errors.Is(err, ErrInvalidCommand) {
+			return fmt.Errorf("confirmation without explicit modality error=%v", err)
+		}
+		if _, err := service.SetAccountModality(ctx, token, SetAccountModalityCommand{Key: "event-invalid-modality", AccountID: account.ID.String(), ExpectedAccountVersion: 2, Modality: "table-7"}); !errors.Is(err, ErrInvalidCommand) {
+			return fmt.Errorf("client-invented modality error=%v", err)
+		}
+		if _, err := service.SetAccountModality(ctx, token, SetAccountModalityCommand{Key: "event-modality", AccountID: account.ID.String(), ExpectedAccountVersion: 2, Modality: ModalityDineIn}); err != nil {
+			return err
+		}
+		if err := service.ConfirmDraft(ctx, token, account.ID.String(), 3, "event-confirm"); err != nil {
+			return err
+		}
+		if err := service.ConfirmDraft(ctx, token, account.ID.String(), 3, "event-confirm"); err != nil {
+			return fmt.Errorf("exact replay: %w", err)
+		}
+		var inventoryEvents []struct {
+			typ     string
+			version int64
+			payload string
+		}
+		var reserveAudits int64
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			rows, err := tx.QueryContext(ctx, `SELECT event_type,aggregate_version,payload_json FROM outbox_events WHERE aggregate_type='product_inventory' AND aggregate_id=? ORDER BY aggregate_version`, fixture.productID)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var row struct {
+					typ     string
+					version int64
+					payload string
+				}
+				if err := rows.Scan(&row.typ, &row.version, &row.payload); err != nil {
+					return err
+				}
+				inventoryEvents = append(inventoryEvents, row)
+			}
+			if err := rows.Err(); err != nil {
+				return err
+			}
+			return tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM audit_records WHERE action='inventory.product.reserved' AND entity_id=?`, fixture.productID).Scan(&reserveAudits)
+		}); err != nil {
+			return err
+		}
+		wantTypes := []string{"inventory.product.configured", "inventory.product.configured", "inventory.product.reserved"}
+		if len(inventoryEvents) != len(wantTypes) || reserveAudits != 1 {
+			return fmt.Errorf("inventory events=%+v reserve audits=%d", inventoryEvents, reserveAudits)
+		}
+		for i, event := range inventoryEvents {
+			if event.typ != wantTypes[i] || event.version != int64(i+1) {
+				return fmt.Errorf("event %d = %+v", i, event)
+			}
+		}
+		var reserved int64
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			return tx.QueryRowContext(ctx, `SELECT reserved_units FROM product_inventory_state WHERE product_id=?`, fixture.productID).Scan(&reserved)
+		}); err != nil {
+			return err
+		}
+		if reserved != 2 {
+			return fmt.Errorf("reserved=%d after replay", reserved)
+		}
+		var payload inventoryReservationEvent
+		if err := json.Unmarshal([]byte(inventoryEvents[2].payload), &payload); err != nil {
+			return err
+		}
+		if payload.ProductID != fixture.productID || payload.AccountID != account.ID || payload.LineID == "" || payload.Quantity != 2 || payload.Before.Version != 2 || payload.After.Version != 3 || payload.Before.ReservedUnits != 0 || payload.After.ReservedUnits != 2 {
+			return fmt.Errorf("reservation event lacks exact product/line/transaction transition: %+v", payload)
+		}
+		var confirmedModality string
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			return tx.QueryRowContext(ctx, `SELECT modality_code FROM order_confirmations WHERE account_id=?`, account.ID).Scan(&confirmedModality)
+		}); err != nil {
+			return err
+		}
+		if confirmedModality != ModalityDineIn {
+			return fmt.Errorf("confirmed modality snapshot=%q", confirmedModality)
+		}
+
+		// Multiple lines for one product each advance the same independent
+		// inventory aggregate and carry their own immutable line identity.
+		secondAccount, err := service.OpenAccount(ctx, token, "multi-reserve-open")
+		if err != nil {
+			return err
+		}
+		for i, quantity := range []int64{1, 2} {
+			if _, err := service.AddDraftLine(ctx, token, AddDraftLineCommand{Key: fmt.Sprintf("multi-reserve-add-%d", i), AccountID: secondAccount.ID.String(), ExpectedAccountVersion: int64(i + 1), ProductID: fixture.productID.String(), ExpectedProductVersion: 2, Quantity: quantity}); err != nil {
+				return err
+			}
+		}
+		if _, err := service.SetAccountModality(ctx, token, SetAccountModalityCommand{Key: "multi-modality", AccountID: secondAccount.ID.String(), ExpectedAccountVersion: 3, Modality: ModalityCounter}); err != nil {
+			return err
+		}
+		if err := service.ConfirmDraft(ctx, token, secondAccount.ID.String(), 4, "multi-reserve-confirm"); err != nil {
+			return err
+		}
+		var reserveVersions, reserveQuantities []int64
+		var reserveLines []catalog.ID
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			rows, err := tx.QueryContext(ctx, `SELECT aggregate_version,payload_json FROM outbox_events WHERE event_type='inventory.product.reserved' AND aggregate_id=? ORDER BY aggregate_version`, fixture.productID)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var version int64
+				var raw string
+				if err := rows.Scan(&version, &raw); err != nil {
+					return err
+				}
+				var event inventoryReservationEvent
+				if err := json.Unmarshal([]byte(raw), &event); err != nil {
+					return err
+				}
+				reserveVersions = append(reserveVersions, version)
+				reserveQuantities = append(reserveQuantities, event.Quantity)
+				reserveLines = append(reserveLines, event.LineID)
+			}
+			return rows.Err()
+		}); err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(reserveVersions, []int64{3, 4, 5}) || !reflect.DeepEqual(reserveQuantities, []int64{2, 1, 2}) || len(reserveLines) != 3 || reserveLines[1] == reserveLines[2] {
+			return fmt.Errorf("per-line reservation events versions=%v quantities=%v lines=%v", reserveVersions, reserveQuantities, reserveLines)
+		}
+
+		// Failures at either durable record boundary roll the whole confirmation
+		// back, including the inventory version, reservation and idempotency row.
+		rollbackAccount, err := service.OpenAccount(ctx, token, "reserve-rollback-open")
+		if err != nil {
+			return err
+		}
+		if _, err := service.AddDraftLine(ctx, token, AddDraftLineCommand{Key: "reserve-rollback-add", AccountID: rollbackAccount.ID.String(), ExpectedAccountVersion: 1, ProductID: fixture.productID.String(), ExpectedProductVersion: 2, Quantity: 1}); err != nil {
+			return err
+		}
+		if _, err := service.SetAccountModality(ctx, token, SetAccountModalityCommand{Key: "rollback-modality", AccountID: rollbackAccount.ID.String(), ExpectedAccountVersion: 2, Modality: ModalityDineIn}); err != nil {
+			return err
+		}
+		for _, item := range []struct{ name, create, drop string }{
+			{"audit", `CREATE TRIGGER fail_reservation_audit BEFORE INSERT ON audit_records WHEN NEW.action='inventory.product.reserved' BEGIN SELECT RAISE(ABORT,'synthetic reservation audit failure'); END`, `DROP TRIGGER fail_reservation_audit`},
+			{"outbox", `CREATE TRIGGER fail_reservation_outbox BEFORE INSERT ON outbox_events WHEN NEW.event_type='inventory.product.reserved' BEGIN SELECT RAISE(ABORT,'synthetic reservation outbox failure'); END`, `DROP TRIGGER fail_reservation_outbox`},
+		} {
+			if err := lease.Transaction(ctx, func(tx *sql.Tx) error { _, err := tx.ExecContext(ctx, item.create); return err }); err != nil {
+				return err
+			}
+			key := "reserve-rollback-" + item.name
+			if err := service.ConfirmDraft(ctx, token, rollbackAccount.ID.String(), 3, key); !errors.Is(err, ErrPersistence) {
+				return fmt.Errorf("%s failure confirmation error=%v", item.name, err)
+			}
+			if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+				var reserved, version, confirmations, snapshots, reservations, idem int64
+				if err := tx.QueryRowContext(ctx, `SELECT reserved_units,version FROM product_inventory_state WHERE product_id=?`, fixture.productID).Scan(&reserved, &version); err != nil {
+					return err
+				}
+				if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM order_confirmations WHERE account_id=?`, rollbackAccount.ID).Scan(&confirmations); err != nil {
+					return err
+				}
+				if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM order_confirmation_lines WHERE confirmation_account_id=?`, rollbackAccount.ID).Scan(&snapshots); err != nil {
+					return err
+				}
+				if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM inventory_reservations WHERE confirmation_account_id=?`, rollbackAccount.ID).Scan(&reservations); err != nil {
+					return err
+				}
+				if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM idempotency_records WHERE idempotency_key=?`, key).Scan(&idem); err != nil {
+					return err
+				}
+				if reserved != 5 || version != 5 || confirmations+snapshots+reservations+idem != 0 {
+					return fmt.Errorf("partial %s rollback reserve/version=%d/%d rows=%d/%d/%d/%d", item.name, reserved, version, confirmations, snapshots, reservations, idem)
+				}
+				return nil
+			}); err != nil {
+				return err
+			}
+			if err := lease.Transaction(ctx, func(tx *sql.Tx) error { _, err := tx.ExecContext(ctx, item.drop); return err }); err != nil {
+				return err
+			}
+		}
+
+		// Existing v9 rows retain aggregate_type=product. New code starts a
+		// product_inventory stream at the exact current-state checkpoint.
+		legacyAccount, err := service.OpenAccount(ctx, token, "legacy-inventory-open")
+		if err != nil {
+			return err
+		}
+		if _, err := service.AddDraftLine(ctx, token, AddDraftLineCommand{Key: "legacy-inventory-add", AccountID: legacyAccount.ID.String(), ExpectedAccountVersion: 1, ProductID: fixture.freeID.String(), ExpectedProductVersion: 1, Quantity: 1}); err != nil {
+			return err
+		}
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO product_inventory_state(product_id,is_tracked,on_hand_units,reserved_units,version,updated_by,updated_at) VALUES(?,1,4,0,2,?,?)`, fixture.freeID, orderTestActorA, time.Now().UTC().Format(time.RFC3339Nano)); err != nil {
+				return err
+			}
+			for version := int64(1); version <= 2; version++ {
+				id, err := catalog.NewID()
+				if err != nil {
+					return err
+				}
+				if _, err := tx.ExecContext(ctx, `INSERT INTO outbox_events(id,event_type,aggregate_type,aggregate_id,aggregate_version,occurred_at,payload_json) VALUES(?,?,?,?,?,?,?)`, id, "inventory.product.configured", "product", fixture.freeID, version, time.Now().UTC().Format(time.RFC3339Nano), `{"legacy_v9":true}`); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		if _, err := service.SetAccountModality(ctx, token, SetAccountModalityCommand{Key: "legacy-modality", AccountID: legacyAccount.ID.String(), ExpectedAccountVersion: 2, Modality: ModalityTakeaway}); err != nil {
+			return err
+		}
+		if err := service.ConfirmDraft(ctx, token, legacyAccount.ID.String(), 3, "legacy-inventory-confirm"); err != nil {
+			return err
+		}
+		var checkpoint, legacyRows int64
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM outbox_events WHERE aggregate_type='product_inventory' AND aggregate_id=? AND event_type='inventory.product.stream_checkpoint' AND aggregate_version=2`, fixture.freeID).Scan(&checkpoint); err != nil {
+				return err
+			}
+			return tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM outbox_events WHERE aggregate_type='product' AND aggregate_id=? AND event_type='inventory.product.configured'`, fixture.freeID).Scan(&legacyRows)
+		}); err != nil {
+			return err
+		}
+		if checkpoint != 1 || legacyRows != 2 {
+			return fmt.Errorf("legacy event compatibility checkpoint=%d untouched_v9_events=%d", checkpoint, legacyRows)
 		}
 		return nil
 	})

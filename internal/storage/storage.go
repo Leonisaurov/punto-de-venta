@@ -15,7 +15,7 @@ import (
 
 const (
 	databaseKeySize      = 32
-	currentSchemaVersion = 9
+	currentSchemaVersion = 10
 )
 
 var (
@@ -350,6 +350,9 @@ func migrate(ctx context.Context, db *sql.DB, allowUninitialized bool) error {
 		case 8:
 			statements = schemaV9Migration
 			nextVersion = 9
+		case 9:
+			statements = schemaV10Migration
+			nextVersion = 10
 		default:
 			return ErrUnsupportedSchema
 		}
@@ -673,6 +676,14 @@ var schemaV9Migration = []string{
 	`CREATE TRIGGER inventory_reservations_no_delete BEFORE DELETE ON inventory_reservations
 		BEGIN SELECT RAISE(ABORT, 'inventory reservation is retained'); END`,
 	`CREATE INDEX inventory_reservations_product ON inventory_reservations(product_id,confirmation_account_id)`,
+}
+
+// schemaV10Migration adds an explicit account modality and preserves the
+// modality selected at confirmation. Legacy rows remain unassigned until an
+// open account receives an explicit server-side transition.
+var schemaV10Migration = []string{
+	`ALTER TABLE order_accounts ADD COLUMN modality_code TEXT NOT NULL DEFAULT 'unassigned' CHECK (modality_code IN ('unassigned','dine_in','takeaway','counter','delivery','preorder'))`,
+	`ALTER TABLE order_confirmations ADD COLUMN modality_code TEXT NOT NULL DEFAULT 'unassigned' CHECK (modality_code IN ('unassigned','dine_in','takeaway','counter','delivery','preorder'))`,
 }
 
 func applyMigration(ctx context.Context, db *sql.DB, statements []string, nextVersion int) error {

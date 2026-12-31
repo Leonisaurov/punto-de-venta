@@ -59,8 +59,27 @@ type Account struct {
 	Version       int64      `json:"version"`
 	CurrencyCode  string     `json:"currency_code"`
 	CurrencyScale uint8      `json:"currency_scale"`
+	Modality      string     `json:"modality"`
 	OpenedBy      catalog.ID `json:"opened_by"`
 	OpenedAt      string     `json:"opened_at"`
+}
+
+// Account modalities are explicit operational intent. A table assignment is
+// deliberately separate and never infers or changes this value.
+const (
+	ModalityUnassigned = "unassigned"
+	ModalityDineIn     = "dine_in"
+	ModalityTakeaway   = "takeaway"
+	ModalityCounter    = "counter"
+	ModalityDelivery   = "delivery"
+	ModalityPreorder   = "preorder"
+)
+
+type SetAccountModalityCommand struct {
+	Key                    string
+	AccountID              string
+	ExpectedAccountVersion int64
+	Modality               string
 }
 
 type DraftLine struct {
@@ -210,7 +229,7 @@ func (service *Service) OpenAccount(ctx context.Context, token authentication.Se
 			if err != nil {
 				return MutationResult{}, ErrIdentifierGeneration
 			}
-			account := Account{ID: id, Status: "open", Version: 1, CurrencyCode: service.currency.Code(), CurrencyScale: service.currency.Scale(), OpenedBy: actor, OpenedAt: at}
+			account := Account{ID: id, Status: "open", Version: 1, CurrencyCode: service.currency.Code(), CurrencyScale: service.currency.Scale(), Modality: ModalityUnassigned, OpenedBy: actor, OpenedAt: at}
 			if _, err := tx.ExecContext(ctx, `INSERT INTO order_accounts(id,status,version,currency_code,currency_scale,opened_by,opened_at) VALUES(?,?,?,?,?,?,?)`, id, account.Status, account.Version, account.CurrencyCode, account.CurrencyScale, actor, at); err != nil {
 				return MutationResult{}, persistenceError(ctx)
 			}
@@ -227,6 +246,49 @@ func (service *Service) OpenAccount(ctx context.Context, token authentication.Se
 		return Account{}, ErrPersistence
 	}
 	return *result.Account, nil
+}
+
+// SetAccountModality records an explicit modality choice on an open account.
+// It is independent of table assignment and uses account concurrency and the
+// existing idempotency/audit/outbox transaction.
+func (service *Service) SetAccountModality(ctx context.Context, token authentication.SessionToken, command SetAccountModalityCommand) (MutationResult, error) {
+	accountID, err := parseID(command.AccountID)
+	if err != nil || !validKey(command.Key) || command.ExpectedAccountVersion <= 0 || !validAccountModality(command.Modality) || command.Modality == ModalityUnassigned {
+		return MutationResult{}, ErrInvalidCommand
+	}
+	intent := struct {
+		Key             string     `json:"key"`
+		AccountID       catalog.ID `json:"account_id"`
+		ExpectedVersion int64      `json:"expected_version"`
+		Modality        string     `json:"modality"`
+	}{command.Key, accountID, command.ExpectedAccountVersion, command.Modality}
+	return service.execute(ctx, token, authorization.PermissionOrdersDraftEdit, "account.modality.set", command.Key, intent,
+		func(ctx context.Context, tx *sql.Tx, actor catalog.ID, at string) (MutationResult, error) {
+			account, err := readOpenAccount(ctx, tx, accountID, command.ExpectedAccountVersion)
+			if err != nil {
+				return MutationResult{}, err
+			}
+			previous := account.Modality
+			if _, err := tx.ExecContext(ctx, `UPDATE order_accounts SET modality_code=?,version=version+1 WHERE id=? AND status='open' AND version=?`, command.Modality, accountID, command.ExpectedAccountVersion); err != nil {
+				return MutationResult{}, persistenceError(ctx)
+			}
+			account.Modality = command.Modality
+			account.Version++
+			result := MutationResult{AccountID: accountID, AccountVersion: account.Version, Account: &account, CurrencyCode: account.CurrencyCode, CurrencyScale: account.CurrencyScale}
+			if err := writeRecords(ctx, tx, actor, accountID, "account", accountID, "orders.account.modality_set", account.Version, at, previous, result); err != nil {
+				return MutationResult{}, err
+			}
+			return result, nil
+		})
+}
+
+func validAccountModality(value string) bool {
+	switch value {
+	case ModalityUnassigned, ModalityDineIn, ModalityTakeaway, ModalityCounter, ModalityDelivery, ModalityPreorder:
+		return true
+	default:
+		return false
+	}
 }
 
 func (service *Service) AddDraftLine(ctx context.Context, token authentication.SessionToken, command AddDraftLineCommand) (MutationResult, error) {
@@ -424,6 +486,9 @@ func (service *Service) ConfirmDraft(ctx context.Context, token authentication.S
 			if len(lines) == 0 {
 				return MutationResult{}, ErrInvalidCommand
 			}
+			if account.Modality == ModalityUnassigned {
+				return MutationResult{}, ErrInvalidCommand
+			}
 			var total int64
 			for _, line := range lines {
 				total, err = add(total, line.LineTotalMinor)
@@ -435,7 +500,7 @@ func (service *Service) ConfirmDraft(ctx context.Context, token authentication.S
 			if err != nil {
 				return MutationResult{}, err
 			}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO order_confirmations(account_id,confirmed_by,confirmed_at,account_version,total_minor,currency_code,currency_scale) VALUES(?,?,?,?,?,?,?)`, accountID, actor, at, nextVersion, total, account.CurrencyCode, account.CurrencyScale); err != nil {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO order_confirmations(account_id,confirmed_by,confirmed_at,account_version,total_minor,currency_code,currency_scale,modality_code) VALUES(?,?,?,?,?,?,?,?)`, accountID, actor, at, nextVersion, total, account.CurrencyCode, account.CurrencyScale, account.Modality); err != nil {
 				return MutationResult{}, persistenceError(ctx)
 			}
 			for _, line := range lines {
@@ -461,6 +526,10 @@ func (service *Service) ConfirmDraft(ctx context.Context, token authentication.S
 				if inventoryVersion == math.MaxInt64 {
 					return MutationResult{}, ErrVersionExhausted
 				}
+				before := InventorySnapshot{Tracked: true, OnHandUnits: onHand, ReservedUnits: reserved, Version: inventoryVersion}
+				if err := ensureInventoryEventBaseline(ctx, tx, actor, line.ProductID, before, at); err != nil {
+					return MutationResult{}, err
+				}
 				changed, err := tx.ExecContext(ctx, `UPDATE product_inventory_state SET reserved_units=reserved_units+?,version=version+1 WHERE product_id=? AND is_tracked=1 AND version=? AND on_hand_units-reserved_units>=?`, line.Quantity, line.ProductID, inventoryVersion, line.Quantity)
 				if err != nil {
 					return MutationResult{}, persistenceError(ctx)
@@ -471,6 +540,10 @@ func (service *Service) ConfirmDraft(ctx context.Context, token authentication.S
 				}
 				if _, err := tx.ExecContext(ctx, `INSERT INTO inventory_reservations(confirmation_account_id,line_id,product_id,quantity,created_at) VALUES(?,?,?,?,?)`, accountID, line.ID, line.ProductID, line.Quantity, at); err != nil {
 					return MutationResult{}, persistenceError(ctx)
+				}
+				after := InventorySnapshot{Tracked: true, OnHandUnits: onHand, ReservedUnits: reserved + line.Quantity, Version: inventoryVersion + 1}
+				if err := writeInventoryReservationRecords(ctx, tx, actor, accountID, line, before, after, at); err != nil {
+					return MutationResult{}, err
 				}
 			}
 			result := MutationResult{AccountID: accountID, AccountVersion: nextVersion, TotalMinor: total, CurrencyCode: account.CurrencyCode, CurrencyScale: account.CurrencyScale}
@@ -520,6 +593,9 @@ func (service *Service) ConfigureProductInventory(ctx context.Context, token aut
 				previous = &InventorySnapshot{Tracked: currentlyTracked == 1, OnHandUnits: currentOnHand, ReservedUnits: reserved, Version: version}
 				if version != expectedVersion {
 					return MutationResult{}, ErrVersionConflict
+				}
+				if err := ensureInventoryEventBaseline(ctx, tx, actor, productID, *previous, at); err != nil {
+					return MutationResult{}, err
 				}
 				if !tracked && reserved > 0 {
 					return MutationResult{}, ErrInventoryReserved
@@ -804,6 +880,10 @@ func decodeMutationResult(raw string, result *MutationResult) error {
 	if err != nil {
 		return err
 	}
+	if wire.Account != nil && wire.Account.Modality == "" {
+		// v7/v8/v9 OpenAccount idempotency results predate the modality field.
+		wire.Account.Modality = ModalityUnassigned
+	}
 	*result = MutationResult{AccountID: wire.AccountID, AccountVersion: wire.AccountVersion, TotalMinor: total, CurrencyCode: wire.CurrencyCode, CurrencyScale: wire.CurrencyScale, Line: line, Account: wire.Account}
 	return nil
 }
@@ -830,7 +910,7 @@ func readOpenAccount(ctx context.Context, tx *sql.Tx, id catalog.ID, expected in
 
 func readAccount(ctx context.Context, tx *sql.Tx, id catalog.ID) (Account, error) {
 	var account Account
-	err := tx.QueryRowContext(ctx, `SELECT id,CASE WHEN EXISTS(SELECT 1 FROM order_confirmations c WHERE c.account_id=order_accounts.id) THEN 'confirmed' ELSE status END,version,currency_code,currency_scale,opened_by,opened_at FROM order_accounts WHERE id=?`, id).Scan(&account.ID, &account.Status, &account.Version, &account.CurrencyCode, &account.CurrencyScale, &account.OpenedBy, &account.OpenedAt)
+	err := tx.QueryRowContext(ctx, `SELECT id,CASE WHEN EXISTS(SELECT 1 FROM order_confirmations c WHERE c.account_id=order_accounts.id) THEN 'confirmed' ELSE status END,version,currency_code,currency_scale,modality_code,opened_by,opened_at FROM order_accounts WHERE id=?`, id).Scan(&account.ID, &account.Status, &account.Version, &account.CurrencyCode, &account.CurrencyScale, &account.Modality, &account.OpenedBy, &account.OpenedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Account{}, ErrNotFound
 	}
@@ -1045,9 +1125,66 @@ func writeRecords(ctx context.Context, tx *sql.Tx, actor, accountID catalog.ID, 
 	}
 	aggregateType := "account"
 	if entityType == "product_inventory" {
-		aggregateType = "product"
+		aggregateType = "product_inventory"
 	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO outbox_events(id,event_type,aggregate_type,aggregate_id,aggregate_version,occurred_at,payload_json) VALUES(?,?,?,?,?,?,?)`, outboxID, event, aggregateType, accountID, version, at, string(payload)); err != nil {
+		return persistenceError(ctx)
+	}
+	return nil
+}
+
+// ensureInventoryEventBaseline starts the canonical product_inventory outbox
+// sequence at the current v9 state when only legacy aggregate_type=product
+// inventory-config events exist. Historical outbox rows are immutable and are
+// intentionally not relabeled or rewritten.
+func ensureInventoryEventBaseline(ctx context.Context, tx *sql.Tx, actor, productID catalog.ID, current InventorySnapshot, at string) error {
+	var count int64
+	var last sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*),MAX(aggregate_version) FROM outbox_events WHERE aggregate_type='product_inventory' AND aggregate_id=?`, productID).Scan(&count, &last); err != nil {
+		return persistenceError(ctx)
+	}
+	if count != 0 {
+		if !last.Valid || last.Int64 != current.Version {
+			return ErrPersistence
+		}
+		return nil
+	}
+	checkpoint := MutationResult{AccountID: productID, AccountVersion: current.Version, Inventory: &current}
+	return writeRecords(ctx, tx, actor, productID, "product_inventory", productID, "inventory.product.stream_checkpoint", current.Version, at, nil, checkpoint)
+}
+
+type inventoryReservationEvent struct {
+	ActorID   catalog.ID        `json:"actor_id"`
+	AccountID catalog.ID        `json:"account_id"`
+	LineID    catalog.ID        `json:"line_id"`
+	ProductID catalog.ID        `json:"product_id"`
+	Quantity  int64             `json:"quantity"`
+	Before    InventorySnapshot `json:"before"`
+	After     InventorySnapshot `json:"after"`
+}
+
+func writeInventoryReservationRecords(ctx context.Context, tx *sql.Tx, actor, accountID catalog.ID, line DraftLine, before, after InventorySnapshot, at string) error {
+	record := inventoryReservationEvent{ActorID: actor, AccountID: accountID, LineID: line.ID, ProductID: line.ProductID, Quantity: line.Quantity, Before: before, After: after}
+	details, err := json.Marshal(record)
+	if err != nil {
+		return ErrPersistence
+	}
+	auditID, err := catalog.NewID()
+	if err != nil {
+		return ErrIdentifierGeneration
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO audit_records(id,actor_id,action,entity_type,entity_id,occurred_at,details_json) VALUES(?,?,?,?,?,?,?)`, auditID, actor, "inventory.product.reserved", "product_inventory", line.ProductID, at, string(details)); err != nil {
+		return persistenceError(ctx)
+	}
+	outboxID, err := catalog.NewID()
+	if err != nil {
+		return ErrIdentifierGeneration
+	}
+	payload, err := json.Marshal(record)
+	if err != nil {
+		return ErrPersistence
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO outbox_events(id,event_type,aggregate_type,aggregate_id,aggregate_version,occurred_at,payload_json) VALUES(?,?,?,?,?,?,?)`, outboxID, "inventory.product.reserved", "product_inventory", line.ProductID, after.Version, at, string(payload)); err != nil {
 		return persistenceError(ctx)
 	}
 	return nil
