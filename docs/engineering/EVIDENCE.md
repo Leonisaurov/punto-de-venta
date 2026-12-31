@@ -603,7 +603,7 @@ ok   github.com/Leonisaurov/punto-de-venta/internal/enrollment  1.019s
 
 No actual enrollment HTTP route, browser UI, invitation consume, persistent device binding, durable owner mutation or production authority was added. Firefox qualification is cumulative preservation evidence, not proof of attended primary-computer approval.
 
-### Phase 1C.12 + 1C.11C cancellation follow-up — local evidence (hosted pending)
+### Phase 1C.12 + 1C.11C cancellation follow-up — exact-SHA hosted qualification
 
 `SessionReader.Reconcile` reuses the existing encrypted installation's `idempotency_records`. It accepts the original complete `SessionCommand`, validates current session and permission, derives actor scope from the authenticated token and lease, and returns the stored result only when the existing SHA-256 fingerprint matches exactly. Missing and hash/operation-mismatched keys return the same empty `ReconciliationInconclusive` state. It performs no catalog, audit, outbox, or idempotency writes and never invokes the mutation. Two simultaneous same-key mutation attempts in the encrypted Vault transaction fixture returned one identical result and produced exactly one audit, outbox and idempotency record. After discarding those responses to model a lost reply, reconciliation returned the stored result. Eight concurrent reconciliation reads also returned that same response and left all five domain/audit/outbox/idempotency counts unchanged. A fresh session after closing/reopening/unlocking the encrypted Vault and relogging as the same actor recovered it again. A trigger-injected idempotency insert failure rolled back the catalog change and reconciliation stayed inconclusive. Current permission revocation and expired/revoked sessions fail closed; another actor's scope reveals no result. Exact `9007199254740993` minor units remain the decimal string `90071992547409.93`.
 
@@ -640,14 +640,14 @@ $ CGO_ENABLED=1 GOCACHE=/tmp/pdv-gocache GOPATH=/tmp/pdv-gopath /tmp/go/bin/go t
 ok   github.com/Leonisaurov/punto-de-venta/internal/catalogservice  20.238s
 ```
 
-All local results above use Go 1.27.5 and synthetic fixtures. Exact code SHA `bc37adfa2d8d0480cff88e9fd0d972c340606cef` passed [application + race + trusted Firefox run 52929049657](https://github.com/Leonisaurov/punto-de-venta/actions/runs/52929049657) 3/3 and [Linux/Windows platform matrix 52929054693](https://github.com/Leonisaurov/punto-de-venta/actions/runs/52929054693) 5/5. The application run passed full Go suite, the expanded race command, Linux build/smoke, Windows amd64/386 cross-builds, Svelte check/build, and hosted Firefox trusted-CA synthetic login/catalog/logout E2E. Screenshot artifact `phase-1c11a-synthetic-browser-screenshots` was uploaded by that Firefox job. The platform run passed dependency/license locks, frontend and full Go tests on Linux amd64 plus hosted Windows amd64/386. A follow-up stress case now exercises two simultaneous same-key mutations. The previous exact-SHA workflow results qualify the implementation but not this added regression; rerun both existing workflows on the new final SHA before claiming cumulative PASS. Exact race output for the prior code SHA:
+Exact code SHA `dee5c7dfda1deea8471ce92d032bec95ecc36b3d` passed [application + race + trusted Firefox run 52930085879](https://github.com/Leonisaurov/punto-de-venta/actions/runs/52930085879) 3/3 and [Linux/Windows platform matrix 52930090463](https://github.com/Leonisaurov/punto-de-venta/actions/runs/52930090463) 5/5. The application run passed full Go suite, expanded race, Linux build/smoke, Windows amd64/386 cross-builds, Svelte check/build, and hosted Firefox trusted-CA synthetic login/catalog/logout E2E. Firefox passed the stale product/category conflict, draft preservation, and identity/session/revocation regressions. The screenshot artifact `phase-1c11a-synthetic-browser-screenshots` (artifact ID `18314838727`, 2,976,258 bytes) was uploaded by that Firefox job: [artifact](https://github.com/Leonisaurov/punto-de-venta/actions/runs/52930085879/artifacts/18314838727). The platform run passed dependency/license locks, frontend and full Go tests on Linux amd64 plus hosted Windows amd64/386. Public `develop` remains `e4f86fb88534b29c030242f2df8bd95c6237f668`; branch unmerged. Exact race output for the final code SHA:
 
 ```text
 $ go test -race -count=1 -timeout=120s ./internal/authentication ./internal/owner ./internal/enrollment ./internal/catalogservice
-ok   github.com/Leonisaurov/punto-de-venta/internal/authentication  3.757s
-ok   github.com/Leonisaurov/punto-de-venta/internal/owner  27.426s
-ok   github.com/Leonisaurov/punto-de-venta/internal/enrollment  1.017s
-ok   github.com/Leonisaurov/punto-de-venta/internal/catalogservice  25.471s
+ok   github.com/Leonisaurov/punto-de-venta/internal/authentication  4.150s
+ok   github.com/Leonisaurov/punto-de-venta/internal/owner  34.511s
+ok   github.com/Leonisaurov/punto-de-venta/internal/enrollment  1.019s
+ok   github.com/Leonisaurov/punto-de-venta/internal/catalogservice  31.572s
 ```
 
 Not tested: public reconciliation API/browser persistence, production sessions, physical power-loss durability, durable device binding, sales/cash or unknown-commit behavior outside current catalog idempotency semantics. Never treat inconclusive as proof of non-commit or retry with a new key.
