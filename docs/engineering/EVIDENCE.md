@@ -428,3 +428,33 @@ Synthetic Firefox flow passed: trusted HTTPS, login, authorized catalog, respons
 ```
 
 Guard exit 0: frontend check peak RSS 433.0 MiB, build 230.4 MiB, final Firefox 246.1 MiB, Go 245.9 MiB. Excerpts, paths and boilerplate omitted. 28 actual screenshots, including `own-sessions-desktop.png`, `own-sessions-mobile.png`, `own-sessions-confirm.png`, `own-sessions-revoked.png`, `own-sessions-read-only.png`, shift-ended and prior catalog regressions preserved in private handoff. Read-only session view has only current session and no revoke action. Browser client cleans stale session state on shift invalidation while dialog is open. Native Windows/Linux matrix and hosted Firefox exact-source gates are still NOT TESTED; existing workflows require explicit dispatch for feature branch. Real device identity and production security untouched.
+
+### Phase 1C.10 candidate — server-bounded shorter session (2026-12-31 UTC)
+
+Source `cd04d4bf9b8aa0e17bd4d82988f9f07bccbe9884`, cumulative 1C.8/1C.9/1C.10. Chrome Modern Web Guidance forms consulted. Go 1.27.5, synthetic loopback HTTPS, Firefox 162.0.1 via Playwright 1.66.1 with trusted temporary CA. Guard one worker, no privileged changes. Actual console excerpt:
+
+```bash
+$ go test -p=1 -parallel=1 -timeout=30s ./internal/httpapi -run TestRestrictSessionPolicy -count=1 -v
+--- PASS: TestRestrictSessionPolicy (0.00s)
+PASS
+ok  github.com/Leonisaurov/punto-de-venta/internal/httpapi  0.004s
+$ npm run check
+svelte-check found 0 errors and 0 warnings
+$ npm run build
+vite v8.4.2 building client environment for production...
+✓ 125 modules transformed.
+✓ built in 1.34s
+$ go test -p=1 -parallel=1 -timeout=60s -tags browserfixture ./internal/authentication ./internal/app ./internal/httpapi ./internal/catalogservice -count=1
+ok  github.com/Leonisaurov/punto-de-venta/internal/authentication  1.629s
+ok  github.com/Leonisaurov/punto-de-venta/internal/app  2.426s
+ok  github.com/Leonisaurov/punto-de-venta/internal/httpapi  0.006s
+ok  github.com/Leonisaurov/punto-de-venta/internal/catalogservice  6.296s
+$ node e2e/synthetic-browser.mjs
+PASS: server maxima, malformed or extended limits denied, browser-selected shorter cookie and idle expiry, isolated default session preserved, defaults restored.
+PASS: Firefox own-session inventory, mobile fit, safe confirm focus, Escape and cancel no-op, selected revoke, other actor preserved.
+PASS: two sessions in ended shift rejected, former CSRF mutation denied, other shift preserved, open Firefox cleared draft, session inventory and confirmation.
+PASS: idle expiry, delayed response, identity isolation, offline recovery, simulated visibility, cookie switch, reload/back, permission and credential revocation.
+Synthetic Firefox flow passed: trusted HTTPS, login, authorized catalog, responsive view, logout.
+```
+
+Guard exits 0: focused test 200.3 MiB sampled peak; frontend 436.9/230.0 MiB; build 292.5 MiB; Firefox 258.5 MiB; Go regression 237.1 MiB. 31 authentic screenshots privately saved, including `session-limits-desktop.png`, `session-limits-mobile.png`, `short-session-expired.png` and previous regressions. Synthetic five-minute clock advancement is a fixture-only action, not a real five-minute wait. Actual browser selected max age 3600, idle 300; malformed and excessive limits rejected, no cookie issued, other actor unaffected, default controls restored. The earlier absolute expiry regression remains, not a new physical timing qualification. No schema, dependency, production policy, or hosted platform changes. Hosted exact-SHA CI and real devices NOT TESTED.

@@ -291,3 +291,7 @@ Use an independent random non-bearer selector scoped by the currently authentica
 ## Phase 1C.9B candidate — responsive own-session interface
 
 Extend the existing synthetic catalog shell rather than adding a separate identity or management authority. Use a native modal confirmation (safe Cancel initial focus, Escape, no synthetic focus trap), responsive cards, local-language date formatting and the common epoch-based invalidation path. The current session has no revoke action; other-session cancellation does not send a mutation. Only explicit confirmation submits the server-bound selector. A read-only catalog user can manage their own session; this grants no catalog writes. No device fingerprint or private data, new dependency, production session administration or persistent identity configuration.
+
+## Phase 1C.10 candidate — user session lifetime restriction
+
+The existing server policy is the maximum, not client-editable configuration. Permit an optional pair of integer-second limits only for this login; reject malformed and excessive quantities before issuance, preserve current binding and CSRF, and match cookie Max-Age to selected absolute lifetime. Do not persist the preference or modify any other session. A collapsed native form group displays safe options; no change to real-data access, session authority, role administration or enrollment.
