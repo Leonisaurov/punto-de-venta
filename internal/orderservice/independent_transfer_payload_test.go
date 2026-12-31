@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"testing"
 
 	"github.com/Leonisaurov/punto-de-venta/internal/authentication"
@@ -113,8 +114,9 @@ func accountEventPayloads(ctx context.Context, lease *keycustody.StoreLease, acc
 
 func assertTransferPayload(ctx context.Context, lease *keycustody.StoreLease, event string, currentID, counterpartyID, transferID catalog.ID, currentTotal, counterpartyTotal int64, lines int) error {
 	return lease.Transaction(ctx, func(tx *sql.Tx) error {
-		var raw string
-		if err := tx.QueryRowContext(ctx, `SELECT payload_json FROM outbox_events WHERE event_type=? AND aggregate_id=?`, event, currentID).Scan(&raw); err != nil {
+		var raw, auditRaw string
+		var aggregateVersion int64
+		if err := tx.QueryRowContext(ctx, `SELECT o.aggregate_version,o.payload_json,a.details_json FROM outbox_events o JOIN audit_records a ON a.action=o.event_type AND a.entity_type=o.aggregate_type AND a.entity_id=o.aggregate_id AND a.occurred_at=o.occurred_at WHERE o.event_type=? AND o.aggregate_id=?`, event, currentID).Scan(&aggregateVersion, &raw, &auditRaw); err != nil {
 			return err
 		}
 		var payload struct {
@@ -124,10 +126,20 @@ func assertTransferPayload(ctx context.Context, lease *keycustody.StoreLease, ev
 		if err := json.Unmarshal([]byte(raw), &payload); err != nil {
 			return err
 		}
+		var audit struct {
+			Previous transferEventPrevious `json:"previous"`
+			Result   MutationResult        `json:"result"`
+		}
+		if err := json.Unmarshal([]byte(auditRaw), &audit); err != nil {
+			return err
+		}
+		if !reflect.DeepEqual(payload.Previous, audit.Previous) || !reflect.DeepEqual(payload.Result, audit.Result) {
+			return fmt.Errorf("%s audit and outbox snapshots differ", event)
+		}
 		if payload.Result.TransferID != transferID || payload.Previous.TransferID != transferID {
 			return fmt.Errorf("%s has inconsistent transfer correlation", event)
 		}
-		if payload.Result.AccountID != currentID || payload.Result.Account == nil || payload.Result.Account.ID != currentID || len(payload.Result.RelatedAccounts) != 1 || payload.Result.RelatedAccounts[0].ID != counterpartyID {
+		if aggregateVersion != payload.Result.AccountVersion || payload.Result.AccountID != currentID || payload.Result.Account == nil || payload.Result.Account.ID != currentID || len(payload.Result.RelatedAccounts) != 1 || payload.Result.RelatedAccounts[0].ID != counterpartyID {
 			return fmt.Errorf("%s result current/counterparty identities are inconsistent", event)
 		}
 		if len(payload.Result.MovedLines) != lines || len(payload.Previous.MovedLines) != lines || len(payload.Previous.MovedLinesAfter) != lines {
@@ -142,6 +154,9 @@ func assertTransferPayload(ctx context.Context, lease *keycustody.StoreLease, ev
 			if payload.Previous.SourceAfter.Account.ID != currentID || payload.Previous.DestinationAfter.Account.ID != counterpartyID {
 				return fmt.Errorf("%s source/destination after snapshot IDs disagree", event)
 			}
+			if len(payload.Previous.Source.Lines)+len(payload.Previous.Destination.Lines) != lines {
+				return fmt.Errorf("%s source/destination before line snapshots are incomplete", event)
+			}
 			if payload.Previous.SourceAfter.Total != currentTotal || payload.Previous.DestinationAfter.Total != counterpartyTotal {
 				return fmt.Errorf("%s source/destination after totals disagree", event)
 			}
@@ -151,6 +166,9 @@ func assertTransferPayload(ctx context.Context, lease *keycustody.StoreLease, ev
 		} else if payload.Previous.Destination.Account.ID == currentID {
 			if payload.Previous.DestinationAfter.Account.ID != currentID || payload.Previous.SourceAfter.Account.ID != counterpartyID {
 				return fmt.Errorf("%s destination/source after snapshot IDs disagree", event)
+			}
+			if len(payload.Previous.Source.Lines)+len(payload.Previous.Destination.Lines) != lines {
+				return fmt.Errorf("%s source/destination before line snapshots are incomplete", event)
 			}
 			if payload.Previous.DestinationAfter.Total != currentTotal || payload.Previous.SourceAfter.Total != counterpartyTotal {
 				return fmt.Errorf("%s destination/source after totals disagree", event)

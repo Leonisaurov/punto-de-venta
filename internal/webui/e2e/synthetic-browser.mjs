@@ -597,13 +597,16 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 	await workspace.getByRole("alert").filter({ hasText: "La intención quedó guardada" }).waitFor();
 	await page.unroute("**/api/orders/mutations");
 	fixtureProcess.stdin.write("orders.confirmed_line.move\n");
-	let revokedStatus = 200;
+	let revokedSession;
 	for (let attempt = 0; attempt < 50; attempt++) {
-		revokedStatus = (await fixtureRequest(fixture, "/api/orders", { cookie: revokedMoveHeaders.cookie, csrf: revokedMoveHeaders["x-csrf-token"] })).status;
-		if (revokedStatus === 403) break;
+		revokedSession = await fixtureRequest(fixture, "/api/session", { cookie: revokedMoveHeaders.cookie, csrf: revokedMoveHeaders["x-csrf-token"] });
+		if (revokedSession.status === 200 && !revokedSession.json.permissions.includes("orders.confirmed_line.move")) break;
 		await page.waitForTimeout(100);
 	}
-	assert.equal(revokedStatus, 403, "fixture permission must be revoked before recovery");
+	assert.equal(revokedSession?.status, 200, "existing session should remain readable after a grant is removed");
+	assert.equal(revokedSession.json.permissions.includes("orders.confirmed_line.move"), false, "existing session must observe removal of the specific move permission");
+	const revokedReplay = await fixtureRequest(fixture, "/api/orders/mutations", { method: "POST", cookie: revokedMoveHeaders.cookie, csrf: revokedMoveHeaders["x-csrf-token"], body: revokedMoveBody });
+	assert.equal(revokedReplay.status, 403, "current permission must be checked before replaying the committed move");
 	const revokedPeer = await page.context().newPage();
 	let revokedPeerMutationPosts = 0;
 	await revokedPeer.route("**/api/orders/mutations", async route => { revokedPeerMutationPosts++; await route.continue(); });
