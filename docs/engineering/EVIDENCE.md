@@ -783,4 +783,54 @@ ok   github.com/Leonisaurov/punto-de-venta/internal/catalogservice  38.030s
 ok   github.com/Leonisaurov/punto-de-venta/internal/orderservice  37.615s
 ```
 
-Firefox remained cumulative trusted-HTTPS login/catalog/logout and prior session/catalog regression coverage; there is no order route or UI. Uploaded artifact `phase-1c11a-synthetic-browser-screenshots` ID `18319473210`, 2,970,149 bytes, SHA-256 `ece45743fad82ded0ee3e608105e9c09424f4c840aab98b8ecee006983016e4b`, not expired when checked. It does not evidence an account/order browser flow. `ConfirmDraft` remains blocked until the reviewed INV-02 atomic reservation contract exists. No stock, kitchen, production, real-data or release qualification is implied.
+Firefox remained cumulative trusted-HTTPS login/catalog/logout and prior session/catalog regression coverage; there is no order route or UI. Uploaded artifact `phase-1c11a-synthetic-browser-screenshots` ID `18319473210`, 2,970,149 bytes, SHA-256 `ece45743fad82ded0ee3e608105e9c09424f4c840aab98b8ecee006983016e4b`, not expired when checked. It does not evidence an account/order browser flow. This historical checkpoint is superseded by the Phase 2B result below.
+
+## Phase 2B / INV-02 bounded synthetic confirmation — 2026-12-31
+
+Final exact source SHA `2a32397c220788035a74ebe941247037883749fc` is on `codex/phase-1c11a-invitations`, pushed normally. `develop` remains `e4f86fb88534b29c030242f2df8bd95c6237f668`. The two existing hosted workflows were dispatched once for this exact final ref/SHA: [application/race/Firefox run 52944496913](https://github.com/Leonisaurov/punto-de-venta/actions/runs/52944496913), 3/3 jobs PASS, and [Linux/Windows/storage run 52944506561](https://github.com/Leonisaurov/punto-de-venta/actions/runs/52944506561), 5/5 jobs PASS. The app workflow ran Svelte/TypeScript/build, full Go tests, authentication/owner/enrollment/catalog/order race tests, Linux smoke/build, Windows amd64/386 cross-builds, and isolated Firefox with a trusted temporary CA. Artifact `phase-1c11a-synthetic-browser-screenshots` ID `18322305868` (2,975,020 bytes; not expired at check) is cumulative session/catalog UI evidence only; there is no account UI or screenshot.
+
+Local Linux amd64 commands used official Go 1.27.5 from `/tmp/go` and a task-local GOPATH/build cache:
+
+```text
+$ GOPATH=/tmp/pdv-gopath GOMODCACHE=/tmp/pdv-gopath/pkg/mod GOCACHE=/tmp/pdv-gocache /tmp/go/bin/go test ./...
+ok   github.com/Leonisaurov/punto-de-venta/cmd/punto
+ok   github.com/Leonisaurov/punto-de-venta/internal/app
+ok   github.com/Leonisaurov/punto-de-venta/internal/authentication
+ok   github.com/Leonisaurov/punto-de-venta/internal/authorization
+ok   github.com/Leonisaurov/punto-de-venta/internal/catalog
+ok   github.com/Leonisaurov/punto-de-venta/internal/catalogservice
+ok   github.com/Leonisaurov/punto-de-venta/internal/credential
+ok   github.com/Leonisaurov/punto-de-venta/internal/enrollment
+ok   github.com/Leonisaurov/punto-de-venta/internal/httpapi
+ok   github.com/Leonisaurov/punto-de-venta/internal/identity
+ok   github.com/Leonisaurov/punto-de-venta/internal/keycustody
+ok   github.com/Leonisaurov/punto-de-venta/internal/keyenvelope
+ok   github.com/Leonisaurov/punto-de-venta/internal/localtls
+ok   github.com/Leonisaurov/punto-de-venta/internal/money
+ok   github.com/Leonisaurov/punto-de-venta/internal/orderservice
+ok   github.com/Leonisaurov/punto-de-venta/internal/owner
+ok   github.com/Leonisaurov/punto-de-venta/internal/server
+ok   github.com/Leonisaurov/punto-de-venta/internal/storage
+(exit status 0; backup/webui/ci helper report no test files)
+
+$ GOPATH=/tmp/pdv-gopath GOMODCACHE=/tmp/pdv-gopath/pkg/mod GOCACHE=/tmp/pdv-gocache /tmp/go/bin/go test -race ./internal/orderservice ./internal/catalogservice ./internal/authorization
+ok   github.com/Leonisaurov/punto-de-venta/internal/orderservice  37.438s
+ok   github.com/Leonisaurov/punto-de-venta/internal/catalogservice  38.024s
+ok   github.com/Leonisaurov/punto-de-venta/internal/authorization  1.015s
+
+$ GOPATH=/tmp/pdv-gopath GOMODCACHE=/tmp/pdv-gopath/pkg/mod GOCACHE=/tmp/pdv-gocache /tmp/go/bin/go vet ./internal/orderservice ./internal/catalogservice ./internal/storage ./internal/authorization
+(exit status 0)
+
+$ git diff --check
+(exit status 0)
+```
+
+Focused tests PASS: `TestV7IdempotencyResultsSurviveV8MigrationAndReconcileReadOnly`, `TestSessionReaderUsesLeaseTransactionAndCurrentCatalogPermission`, `TestSessionReaderReplaysFirstV8FingerprintAfterV8ToV9Migration`, `TestConfirmDraftReservesTrackedInventoryAndSnapshotsUntrackedLines`, `TestConfirmDraftInsufficientStockRollsBackAllConfirmationEffects`, and `TestConfirmDraftConcurrentLastUnitReservesExactlyOnce`. They cover v7 encrypted reopen/migration and exact replay, an encrypted schema-v8→v9 reopen/migration with first-v8 null choice hash recovery, current-auth replay, track/untracked snapshots, last-unit contention and insufficient-stock rollback. No browser flow, delivery/cancellation, physical stock movement, payment, fiscal behavior or production path was tested.
+
+```text
+$ GOPATH=/tmp/pdv-gopath GOMODCACHE=/tmp/pdv-gopath/pkg/mod GOCACHE=/tmp/pdv-gocache /tmp/go/bin/go test ./internal/catalogservice -run TestSessionReaderReplaysFirstV8FingerprintAfterV8ToV9Migration -count=1 -v
+=== RUN   TestSessionReaderReplaysFirstV8FingerprintAfterV8ToV9Migration
+--- PASS: TestSessionReaderReplaysFirstV8FingerprintAfterV8ToV9Migration (0.96s)
+PASS
+ok   github.com/Leonisaurov/punto-de-venta/internal/catalogservice  0.967s
+```
