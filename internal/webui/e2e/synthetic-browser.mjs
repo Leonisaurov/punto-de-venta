@@ -15,6 +15,29 @@ const fixtureProcess = spawn(fixtureBinary, [], { stdio: ["pipe", "pipe", "inher
 let browserContext;
 let profileDirectory;
 
+async function launchTrustedFirefoxContext(fixture) {
+	const profile = mkdtempSync(path.join(os.tmpdir(), "pvd-firefox-profile-"));
+	execFileSync("certutil", ["-N", "-d", `sql:${profile}`, "--empty-password"], { stdio: "ignore" });
+	execFileSync("certutil", ["-A", "-d", `sql:${profile}`, "-n", "Punto de Venta synthetic CA", "-t", "C,,", "-i", fixture.root_certificate_path], { stdio: "ignore" });
+	try {
+		const context = await firefox.launchPersistentContext(profile, {
+			headless: true,
+			ignoreHTTPSErrors: false,
+			viewport: { width: 1440, height: 900 },
+			firefoxUserPrefs: {
+				"signon.rememberSignons": false,
+				"signon.autofillForms": false,
+				"browser.shell.checkDefaultBrowser": false,
+				"toolkit.telemetry.reportingpolicy.firstRun": false,
+			},
+		});
+		return { context, profile };
+	} catch (error) {
+		rmSync(profile, { recursive: true, force: true });
+		throw error;
+	}
+}
+
 function waitForFixture(processHandle) {
 	return new Promise((resolve, reject) => {
 		let output = "";
@@ -628,7 +651,15 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 	console.log("PASS: HTTPS Firefox split/join, durable same-key split recovery in peer tab, no duplicate POST, exact line/account snapshots and definitive joined-source 409.");
 }
 
-async function qualifyOrderQuote(fixture,page) {
+async function qualifyOrderQuote(fixture) {
+ const { context: quoteContext, profile: quoteProfile } = await launchTrustedFirefoxContext(fixture);
+ const page = quoteContext.pages()[0] ?? await quoteContext.newPage();
+ await page.goto(fixture.url,{waitUntil:"networkidle"});
+ await page.getByLabel("Identificador de acceso").fill(fixture.credential_id);
+ await page.getByLabel("Contraseña").fill(fixture.password);
+ await page.getByRole("button",{name:"Iniciar sesión"}).click();
+ await page.getByRole("heading",{name:"Catálogo"}).waitFor();
+ await page.getByRole("button",{name:"Cuentas y mesas"}).click();
  const a=await fixtureLogin(fixture,fixture.credential_id,fixture.password);
  try {
   fixtureProcess.stdin.write("seed-paid-default\n");
@@ -685,7 +716,11 @@ async function qualifyOrderQuote(fixture,page) {
   const restore=await fixtureRequest(fixture,"/api/catalog/mutations",{...a,method:"POST",body:{operation:"product.price.modify",idempotency_key:crypto.randomUUID(),id:product.id,expected_version:"3",price_minor:"4200",currency_code:"MXN",currency_scale:2}});
   assert.equal(restore.status,200);
   console.log("PASS: paid default visible (4700); explicit empty (4200); exact persisted lines; stale quote sends zero; updated quote (4800); responsive Firefox");
- } finally { await fixtureRequest(fixture,"/api/logout",{...a,method:"POST"}); }
+ } finally {
+  await fixtureRequest(fixture,"/api/logout",{...a,method:"POST"});
+  await quoteContext.close();
+  rmSync(quoteProfile,{recursive:true,force:true});
+ }
 }
 
 async function main() {
@@ -697,36 +732,10 @@ async function main() {
 	assert.ok(fixture.read_only_password.length >= 15);
 	assert.ok(fixture.root_certificate_path);
 
-	profileDirectory = mkdtempSync(path.join(os.tmpdir(), "pvd-firefox-profile-"));
-	execFileSync("certutil", ["-N", "-d", `sql:${profileDirectory}`, "--empty-password"], { stdio: "ignore" });
-	execFileSync(
-		"certutil",
-		[
-			"-A",
-			"-d",
-			`sql:${profileDirectory}`,
-			"-n",
-			"Punto de Venta synthetic CA",
-			"-t",
-			"C,,",
-			"-i",
-			fixture.root_certificate_path,
-		],
-		{ stdio: "ignore" },
-	);
-
 	mkdirSync(screenshotDirectory, { recursive: true });
-	browserContext = await firefox.launchPersistentContext(profileDirectory, {
-		headless: true,
-		ignoreHTTPSErrors: false,
-		viewport: { width: 1440, height: 900 },
-		firefoxUserPrefs: {
-			"signon.rememberSignons": false,
-			"signon.autofillForms": false,
-			"browser.shell.checkDefaultBrowser": false,
-			"toolkit.telemetry.reportingpolicy.firstRun": false,
-		},
-	});
+	const trustedProfile = await launchTrustedFirefoxContext(fixture);
+	profileDirectory = trustedProfile.profile;
+	browserContext = trustedProfile.context;
 	const page = browserContext.pages()[0] ?? (await browserContext.newPage());
 	const pageErrors = [];
 	const cacheFailures = [];
@@ -828,7 +837,7 @@ async function main() {
 	await qualifyOwnSessions(fixture, page);
 	await qualifySelectiveShiftEnd(fixture, page, loginButton);
 	await qualifyOrdersWorkspace(fixture, page, loginButton);
- await qualifyOrderQuote(fixture,page);
+	await qualifyOrderQuote(fixture);
  await page.getByRole("button",{name:"Volver al catálogo"}).click();
  await page.getByRole("heading",{name:"Crear categoría"}).waitFor();
 	await page.screenshot({ path: path.join(screenshotDirectory, "desktop-catalog.png"), fullPage: true });
