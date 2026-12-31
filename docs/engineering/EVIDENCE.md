@@ -520,3 +520,24 @@ ok      github.com/Leonisaurov/punto-de-venta/internal/enrollment  0.013s
 ```
 
 Recovery test passed; 12 commits restored, clean checkout. CI configuration-only source `ad3a989527e350055d5e85007844efbb73149c22`: PyYAML 6.0.3 BaseLoader parsed both YAMLs; assertions verified both workflow_dispatch triggers, exact targeted race step, enrollment push/PR paths, 3 native matrix targets and go test ./... coverage. `git diff --check` passed. Actual runner execution and race detector remain NOT TESTED. Prior Go/Firefox source evidence remains unchanged; no application/UI change or additional job. Native agent must dispatch both workflows on exact recovered feature-ref SHA before qualifying this cumulative candidate. Preserve the one-day Firefox artifact promptly.
+
+### Phase 1C.11A cumulative hosted qualification (2026-12-31 UTC)
+
+Exact recovered bundle tip `32ae56803e40de3337106751703ac088b2cafe68`, direct descendant of `b97f0edba7666f1224200b9143ad99c2069130b1`. Bundle `punto-de-venta-1c11a-ci-ready-elise.bundle` from private Library; Library ID `libfile_e1152af499848191baea11078241a79d`, SHA-256 `3ecfa2e066557ed4588dbc6f3162fa26c3289d7ae9b5acea9037a001869697dd`. `git bundle verify` passed and reported exactly the expected prerequisite. `git merge-base --is-ancestor b97f0ed 32ae568` exited 0. Cumulative feature branch published normally, no force. Remote branch tip verified `32ae568`; remote develop remains `e4f86fb88534b29c030242f2df8bd95c6237f668`.
+
+```text
+$ git bundle verify /workspace/pdv-recovery/punto-de-venta-1c11a-ci-ready-elise.bundle
+The bundle contains this ref:
+32ae56803e40de3337106751703ac088b2cafe68 HEAD
+The bundle requires this ref:
+b97f0edba7666f1224200b9143ad99c2069130b1
+$ sha256sum /workspace/pdv-recovery/punto-de-venta-1c11a-ci-ready-elise.bundle
+3ecfa2e066557ed4588dbc6f3162fa26c3289d7ae9b5acea9037a001869697dd
+$ git ls-remote origin refs/heads/codex/phase-1c11a-invitations refs/heads/develop
+32ae56803e40de3337106751703ac088b2cafe68 refs/heads/codex/phase-1c11a-invitations
+e4f86fb88534b29c030242f2df8bd95c6237f668 refs/heads/develop
+```
+
+Both existing workflows dispatched once using `workflow_dispatch` and report this exact head SHA. [Application workflow 3/3](https://github.com/Leonisaurov/punto-de-venta/actions/runs/52919681710): `npm run check` found 0 errors/warnings, build embedded frontend, `go test ./...`, invitation race `go test -race -count=1 -timeout=90s ./internal/enrollment` exited 0 (`ok github.com/Leonisaurov/punto-de-venta/internal/enrollment 1.010s`), Linux build and Windows amd64/386 cross-build, and `python3 tools/ci-smoke-demo.py "$RUNNER_TEMP/punto-linux-amd64"` → `Standalone demo smoke test passed: embedded UI/assets, API, 404/405, loopback and SIGTERM shutdown.` Linux executable 22639356 bytes; Windows amd64 22921728 and 386 22477824. Firefox used its actual hosted runner, temporary trusted NSS CA profile, and `node e2e/synthetic-browser.mjs` → `Synthetic Firefox flow passed: trusted HTTPS, login, authorized catalog, responsive view, logout.`
+
+[Native platform workflow 5/5](https://github.com/Leonisaurov/punto-de-venta/actions/runs/52919685629): dependency and license lock, frontend, complete Go tests on hosted Linux amd64, Windows 2025 amd64 and 386. All jobs succeeded. Native suite includes enrollment and its nine invitation tests. Invitation UI/QR was intentionally not introduced. The [31-image Firefox artifact](https://github.com/Leonisaurov/punto-de-venta/actions/runs/52919681710/artifacts/18310813014) was downloaded before expiry, its ZIP SHA-256 matched `e1982379086c9b50df385ed19d0d02c795a50d55472108def3a4dc34f128eece`, and screenshots were inspected. It contains earlier catalog/session-limit/own-session/shift-expiry screens; no invitation UI image is claimed. The invitation lifecycle is isolated in Go tests. No physical device, attended enrollment confirmation, device binding, production authority, LAN or release qualification.
