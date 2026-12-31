@@ -497,7 +497,7 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 	assert.ok(otherAccount?.draft_lines.length > 0);
 	await workspace.getByLabel("Cuenta seleccionada").selectOption(otherAccount.account.id);
 	assert.equal(await workspace.getByRole("button", { name: "Dividir líneas seleccionadas" }).isDisabled(), true, "selection from another account may not enable split");
-	assert.equal(await workspace.getByRole("checkbox", { name: /Dividir/ }).isChecked(), false, "foreign selected line is not shown as selected");
+	assert.equal(await workspace.locator('input[type="checkbox"]').evaluateAll(items => items.every(item => !item.checked)), true, "no transfer line from another account remains selected");
 	await workspace.getByLabel("Mesa", { exact: true }).selectOption(table.json.tables.find(item => item.name === "Mesa Firefox").id);
 	await page.getByText("Cambio guardado.", { exact: true }).waitFor();
 	await workspace.getByText(/Mesa Firefox · active · 1 cuentas/).waitFor();
