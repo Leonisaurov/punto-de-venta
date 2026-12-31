@@ -77,7 +77,7 @@ type SessionCommand struct {
 	PriceMinor      int64
 	CurrencyCode    string
 	CurrencyScale   uint8
-	ChoiceGroups    []ChoiceGroupInput
+	ChoiceGroups    []ChoiceGroupInput `json:",omitempty"`
 }
 
 // ReconciliationState describes only what the authoritative idempotency
@@ -124,12 +124,14 @@ func (reader *SessionReader) Mutate(ctx context.Context, token authentication.Se
 		if err != nil {
 			return err
 		}
-		permission, ok := sessionCommandPermission(command.Operation)
+		permissions, ok := sessionCommandPermissions(command.Operation)
 		if !ok {
 			return ErrInvalidCommand
 		}
-		if decision := authorization.Evaluate(policy, &principal, permission); !decision.Allowed {
-			return fmt.Errorf("%w: operation=%s permission=%s reason=%s", ErrForbidden, command.Operation, permission, decision.Reason)
+		for _, permission := range permissions {
+			if decision := authorization.Evaluate(policy, &principal, permission); !decision.Allowed {
+				return fmt.Errorf("%w: operation=%s permission=%s reason=%s", ErrForbidden, command.Operation, permission, decision.Reason)
+			}
 		}
 		actor, err := catalog.ParseID(string(principal.UserID()))
 		if err != nil {
@@ -194,12 +196,14 @@ func (reader *SessionReader) Reconcile(ctx context.Context, token authentication
 		if err != nil {
 			return err
 		}
-		permission, ok := sessionCommandPermission(command.Operation)
+		permissions, ok := sessionCommandPermissions(command.Operation)
 		if !ok {
 			return ErrInvalidCommand
 		}
-		if !authorization.Evaluate(policy, &principal, permission).Allowed {
-			return ErrForbidden
+		for _, permission := range permissions {
+			if !authorization.Evaluate(policy, &principal, permission).Allowed {
+				return ErrForbidden
+			}
 		}
 		actor, err := catalog.ParseID(string(principal.UserID()))
 		if err != nil {
@@ -226,20 +230,23 @@ func (reader *SessionReader) Reconcile(ctx context.Context, token authentication
 	return result, nil
 }
 
-func sessionCommandPermission(operation string) (authorization.Permission, bool) {
+func sessionCommandPermissions(operation string) ([]authorization.Permission, bool) {
 	switch operation {
 	case "category.create", "product.create":
-		return authorization.PermissionCatalogCreate, true
+		return []authorization.Permission{authorization.PermissionCatalogCreate}, true
 	case "category.update", "product.update":
-		return authorization.PermissionCatalogEdit, true
+		return []authorization.Permission{authorization.PermissionCatalogEdit}, true
 	case "product.choices.replace":
-		return authorization.PermissionCatalogEdit, true
+		// Every replacement can change the effective unit price, including
+		// removing a group/default or changing its bounds. Require both gates
+		// for every replacement before checking replay or reconciliation.
+		return []authorization.Permission{authorization.PermissionCatalogEdit, authorization.PermissionCatalogPriceModify}, true
 	case "product.price.modify":
-		return authorization.PermissionCatalogPriceModify, true
+		return []authorization.Permission{authorization.PermissionCatalogPriceModify}, true
 	case "category.archive", "product.archive":
-		return authorization.PermissionCatalogArchive, true
+		return []authorization.Permission{authorization.PermissionCatalogArchive}, true
 	default:
-		return "", false
+		return nil, false
 	}
 }
 

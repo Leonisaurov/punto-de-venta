@@ -1,6 +1,7 @@
 package orderservice
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -610,6 +611,233 @@ func hasAppliedOption(line DraftLine, name string) bool {
 		}
 	}
 	return false
+}
+
+func TestExplicitEmptyChoiceDoesNotReapplyDefault(t *testing.T) {
+	fixture := newOrderFixture(t, 125, 0)
+	fixture.withServices(t, func(ctx context.Context, _ *keycustody.StoreLease, service *Service, catalogReader *catalogservice.SessionReader, tokenA, _ authentication.SessionToken) error {
+		account, err := service.OpenAccount(ctx, tokenA, "explicit-empty-account")
+		if err != nil {
+			return err
+		}
+		_, err = catalogReader.Mutate(ctx, tokenA, catalogservice.SessionCommand{Operation: "product.choices.replace", Key: "explicit-empty-rules", ID: fixture.productID.String(), ExpectedVersion: 1, ChoiceGroups: []catalogservice.ChoiceGroupInput{{Name: "Extra opcional", MinSelections: 0, MaxSelections: 1, Options: []catalogservice.ChoiceOptionInput{{Name: "Extra", PriceDeltaMinor: 200, Default: true}}}, {Name: "Obligatorio", MinSelections: 1, MaxSelections: 1, Options: []catalogservice.ChoiceOptionInput{{Name: "Uno", Default: true}}}}})
+		if err != nil {
+			return err
+		}
+		state, err := catalogReader.Read(ctx, tokenA)
+		if err != nil {
+			return err
+		}
+		var optional, required catalogservice.ChoiceGroup
+		for _, group := range state.ChoiceGroups {
+			if group.ProductID == fixture.productID {
+				if group.Name == "Extra opcional" {
+					optional = group
+				}
+				if group.Name == "Obligatorio" {
+					required = group
+				}
+			}
+		}
+		if optional.ID == "" || required.ID == "" {
+			return errors.New("choice fixture groups missing")
+		}
+		// Omitted optional group applies its default, while an explicitly
+		// empty selection means the operator chose none and must suppress it.
+		defaulted, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "explicit-empty-default", AccountID: account.ID.String(), ExpectedAccountVersion: 1, ProductID: fixture.productID.String(), ExpectedProductVersion: 2, Quantity: 1, Selections: []ChoiceSelection{{GroupID: required.ID.String(), OptionIDs: []string{required.Options[0].ID.String()}}}})
+		if err != nil || defaulted.Line.UnitPriceMinor != 325 || len(defaulted.Line.AppliedOptions) != 2 {
+			return fmt.Errorf("omitted optional group should apply default: result=%+v err=%v", defaulted, err)
+		}
+		// Duplicate explicit-empty group entries remain invalid.
+		if _, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "explicit-empty-duplicate", AccountID: account.ID.String(), ExpectedAccountVersion: 2, ProductID: fixture.productID.String(), ExpectedProductVersion: 2, Quantity: 1, Selections: []ChoiceSelection{{GroupID: optional.ID.String()}, {GroupID: optional.ID.String()}}}); !errors.Is(err, ErrInvalidChoice) {
+			return fmt.Errorf("duplicate empty group error=%v", err)
+		}
+		if _, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "explicit-empty-required", AccountID: account.ID.String(), ExpectedAccountVersion: 2, ProductID: fixture.productID.String(), ExpectedProductVersion: 2, Quantity: 1, Selections: []ChoiceSelection{{GroupID: required.ID.String()}}}); !errors.Is(err, ErrChoiceRequired) {
+			return fmt.Errorf("explicitly empty required group error=%v", err)
+		}
+		withoutExtra, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "explicit-empty-no-default", AccountID: account.ID.String(), ExpectedAccountVersion: 2, ProductID: fixture.productID.String(), ExpectedProductVersion: 2, Quantity: 1, Selections: []ChoiceSelection{{GroupID: optional.ID.String(), OptionIDs: []string{}}, {GroupID: required.ID.String(), OptionIDs: []string{required.Options[0].ID.String()}}}})
+		if err != nil || withoutExtra.Line.UnitPriceMinor != 125 || len(withoutExtra.Line.AppliedOptions) != 1 {
+			return fmt.Errorf("explicit empty optional group reapplied its default: result=%+v err=%v", withoutExtra, err)
+		}
+		return nil
+	})
+}
+
+func TestChoiceReplacementRequiresCurrentCatalogAndPricePermissions(t *testing.T) {
+	fixture := newOrderFixture(t, 125, 0)
+	fixture.withServices(t, func(ctx context.Context, lease *keycustody.StoreLease, _ *Service, catalogReader *catalogservice.SessionReader, tokenA, _ authentication.SessionToken) error {
+		command := catalogservice.SessionCommand{Operation: "product.choices.replace", Key: "choice-dual-permission", ID: fixture.productID.String(), ExpectedVersion: 1, ChoiceGroups: []catalogservice.ChoiceGroupInput{{Name: "Default con precio", MinSelections: 1, MaxSelections: 1, Options: []catalogservice.ChoiceOptionInput{{Name: "Más", PriceDeltaMinor: 200, Default: true}}}}}
+		if _, err := catalogReader.Mutate(ctx, tokenA, command); err != nil {
+			return fmt.Errorf("both permissions should authorize rule replacement: %w", err)
+		}
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `DELETE FROM role_permission_grants WHERE role_id=? AND permission_id=?`, orderTestRoleA, string(authorization.PermissionCatalogPriceModify))
+			return err
+		}); err != nil {
+			return err
+		}
+		command.ExpectedVersion = 2
+		command.Key = "choice-denied-fresh"
+		if _, err := catalogReader.Mutate(ctx, tokenA, command); !errors.Is(err, catalogservice.ErrForbidden) {
+			return fmt.Errorf("choice replacement bypassed price permission after revocation: %v", err)
+		}
+		if result, err := catalogReader.Reconcile(ctx, tokenA, catalogservice.SessionCommand{Operation: "product.choices.replace", Key: "choice-dual-permission", ID: fixture.productID.String(), ExpectedVersion: 1, ChoiceGroups: []catalogservice.ChoiceGroupInput{{Name: "Default con precio", MinSelections: 1, MaxSelections: 1, Options: []catalogservice.ChoiceOptionInput{{Name: "Más", PriceDeltaMinor: 200, Default: true}}}}}); !errors.Is(err, catalogservice.ErrForbidden) || result.State != catalogservice.ReconciliationInconclusive {
+			return fmt.Errorf("replay reconciliation bypassed current price permission: state=%v err=%v", result.State, err)
+		}
+		if _, err := catalogReader.Mutate(ctx, tokenA, catalogservice.SessionCommand{Operation: "product.choices.replace", Key: "choice-dual-permission", ID: fixture.productID.String(), ExpectedVersion: 1, ChoiceGroups: []catalogservice.ChoiceGroupInput{{Name: "Default con precio", MinSelections: 1, MaxSelections: 1, Options: []catalogservice.ChoiceOptionInput{{Name: "Más", PriceDeltaMinor: 200, Default: true}}}}}); !errors.Is(err, catalogservice.ErrForbidden) {
+			return fmt.Errorf("exact replay bypassed current price permission: %v", err)
+		}
+		return nil
+	})
+}
+
+func TestV7IdempotencyResultsSurviveV8MigrationAndReconcileReadOnly(t *testing.T) {
+	fixture := newOrderFixture(t, 550, 0)
+	var accountID catalog.ID
+	var legacyAdd AddDraftLineCommand
+	fixture.withServices(t, func(ctx context.Context, lease *keycustody.StoreLease, service *Service, _ *catalogservice.SessionReader, tokenA, _ authentication.SessionToken) error {
+		account, err := service.OpenAccount(ctx, tokenA, "audit-v7-open")
+		if err != nil {
+			return err
+		}
+		accountID = account.ID
+		legacyAdd = AddDraftLineCommand{Key: "audit-v7-line", AccountID: account.ID.String(), ExpectedAccountVersion: 1, ProductID: fixture.productID.String(), ExpectedProductVersion: 1, Quantity: 2}
+		added, err := service.AddDraftLine(ctx, tokenA, legacyAdd)
+		if err != nil {
+			return err
+		}
+		if added.TotalMinor != 1100 || added.Line.UnitPriceMinor != 550 {
+			return fmt.Errorf("seed v7 committed result=%+v", added)
+		}
+		// Model the exact v7 response encoding: integer JSON numbers, not v8
+		// decimal strings. The authenticated encrypted Vault is then closed.
+		legacyResponse := map[string]any{"account_id": added.AccountID, "account_version": added.AccountVersion, "total_minor": added.TotalMinor, "currency_code": added.CurrencyCode, "currency_scale": added.CurrencyScale, "line": map[string]any{"id": added.Line.ID, "account_id": added.Line.AccountID, "product_id": added.Line.ProductID, "product_version": added.Line.ProductVersion, "product_name": added.Line.ProductName, "quantity": added.Line.Quantity, "unit_price_minor": added.Line.UnitPriceMinor, "currency_code": added.Line.CurrencyCode, "currency_scale": added.Line.CurrencyScale, "line_total_minor": added.Line.LineTotalMinor, "version": added.Line.Version, "created_by": added.Line.CreatedBy, "updated_by": added.Line.UpdatedBy, "created_at": added.Line.CreatedAt, "updated_at": added.Line.UpdatedAt}}
+		response, err := json.Marshal(legacyResponse)
+		if err != nil {
+			return err
+		}
+		legacyOpenResponse, err := json.Marshal(map[string]any{"account_id": account.ID, "account_version": account.Version, "total_minor": int64(0), "currency_code": account.CurrencyCode, "currency_scale": account.CurrencyScale, "account": map[string]any{"id": account.ID, "status": account.Status, "version": account.Version, "currency_code": account.CurrencyCode, "currency_scale": account.CurrencyScale, "opened_by": account.OpenedBy, "opened_at": account.OpenedAt}})
+		if err != nil {
+			return err
+		}
+		legacyHash := legacyAddDraftLineHash(legacyAdd)
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `UPDATE idempotency_records SET response_json=? WHERE scope=? AND idempotency_key=?`, string(legacyOpenResponse), accountScopePrefix+orderTestActorA, "audit-v7-open"); err != nil {
+				return err
+			}
+			_, err := tx.ExecContext(ctx, `UPDATE idempotency_records SET request_hash=?,response_json=? WHERE scope=? AND idempotency_key=?`, legacyHash[:], string(response), accountScopePrefix+orderTestActorA, legacyAdd.Key)
+			if err != nil {
+				return err
+			}
+			for _, statement := range []string{`DROP TABLE product_choice_options`, `DROP TABLE product_choice_groups`, `ALTER TABLE order_draft_lines DROP COLUMN applied_options_json`, `PRAGMA user_version=7`} {
+				if _, err := tx.ExecContext(ctx, statement); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		return nil
+	})
+	if err := fixture.vault.Close(); err != nil {
+		t.Fatal(err)
+	}
+	openedVault, err := keycustody.Open(fixture.path)
+	if err != nil {
+		t.Fatalf("reopen encrypted v7 vault: %v", err)
+	}
+	fixture.vault = openedVault
+	if err := fixture.vault.UnlockOwner(context.Background(), orderTestPhrase); err != nil {
+		t.Fatalf("unlock migrated synthetic v7 vault: %v", err)
+	}
+	fixture.withServices(t, func(ctx context.Context, lease *keycustody.StoreLease, service *Service, _ *catalogservice.SessionReader, tokenA, _ authentication.SessionToken) error {
+		var version int
+		err := lease.Transaction(ctx, func(tx *sql.Tx) error { return tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version) })
+		if err != nil || version != 8 {
+			return fmt.Errorf("schema after v7->v8 migration=%d err=%v", version, err)
+		}
+		account, err := service.OpenAccount(ctx, tokenA, "audit-v7-open")
+		if err != nil || account.ID != accountID {
+			return fmt.Errorf("legacy account exact replay=%+v err=%v", account, err)
+		}
+		reconciled, err := service.Reconcile(ctx, tokenA, legacyAdd)
+		if err != nil || !reconciled.Confirmed {
+			return fmt.Errorf("legacy add reconciliation=%+v err=%v", reconciled, err)
+		}
+		replayed, err := service.AddDraftLine(ctx, tokenA, legacyAdd)
+		if err != nil || replayed.AccountID != accountID || replayed.TotalMinor != 1100 || replayed.Line == nil || replayed.Line.UnitPriceMinor != 550 || replayed.Line.LineTotalMinor != 1100 {
+			return fmt.Errorf("legacy exact add replay=%+v err=%v", replayed, err)
+		}
+		changed := legacyAdd
+		changed.Quantity = 3
+		if _, err := service.AddDraftLine(ctx, tokenA, changed); !errors.Is(err, ErrIdempotencyConflict) {
+			return fmt.Errorf("same legacy key/different intent error=%v", err)
+		}
+		missing := legacyAdd
+		missing.Key = "audit-v7-missing"
+		missing.ExpectedAccountVersion = 2
+		countsBefore := int64(0)
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			return tx.QueryRowContext(ctx, `SELECT count(*) FROM idempotency_records WHERE idempotency_key=?`, missing.Key).Scan(&countsBefore)
+		}); err != nil {
+			return err
+		}
+		absent, err := service.Reconcile(ctx, tokenA, missing)
+		if err != nil || absent.Confirmed || countsBefore != 0 {
+			return fmt.Errorf("missing legacy reconciliation=%+v records=%d err=%v", absent, countsBefore, err)
+		}
+		// A new command after an inconclusive lookup writes only the current
+		// versioned fingerprint; legacy compatibility is read-only.
+		newCommand := missing
+		newCommand.ExpectedProductVersion = 1
+		newCommand.Quantity = 1
+		if _, err := service.AddDraftLine(ctx, tokenA, newCommand); err != nil {
+			return fmt.Errorf("current command after absent legacy lookup: %w", err)
+		}
+		currentHash, err := requestHash("order.draft_line.add", newCommand.Key, struct {
+			Key                    string            `json:"key"`
+			AccountID              catalog.ID        `json:"account_id"`
+			ExpectedAccountVersion int64             `json:"expected_account_version"`
+			ProductID              catalog.ID        `json:"product_id"`
+			ExpectedProductVersion int64             `json:"expected_product_version"`
+			Quantity               int64             `json:"quantity"`
+			Selections             []ChoiceSelection `json:"selections"`
+		}{newCommand.Key, accountID, 2, fixture.productID, 1, 1, nil})
+		if err != nil {
+			return err
+		}
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			var stored []byte
+			if err := tx.QueryRowContext(ctx, `SELECT request_hash FROM idempotency_records WHERE scope=? AND idempotency_key=?`, accountScopePrefix+orderTestActorA, newCommand.Key).Scan(&stored); err != nil {
+				return err
+			}
+			if !bytes.Equal(stored, currentHash[:]) {
+				return errors.New("new command wrote a legacy instead of current fingerprint")
+			}
+			var total int64
+			var lines int64
+			if err := tx.QueryRowContext(ctx, `SELECT sum(line_total_minor),count(*) FROM order_draft_lines WHERE account_id=?`, accountID).Scan(&total, &lines); err != nil {
+				return err
+			}
+			if total != 1650 || lines != 2 {
+				return fmt.Errorf("migration/replay duplicated or changed domain state: total=%d lines=%d", total, lines)
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM role_permission_grants WHERE role_id=? AND permission_id=?`, orderTestRoleA, string(authorization.PermissionOrdersDraftEdit)); err != nil {
+				return err
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		if result, err := service.Reconcile(ctx, tokenA, legacyAdd); !errors.Is(err, ErrForbidden) || result.Confirmed {
+			return fmt.Errorf("revoked permission allowed legacy result reconciliation: %+v err=%v", result, err)
+		}
+		if _, err := service.AddDraftLine(ctx, tokenA, legacyAdd); !errors.Is(err, ErrForbidden) {
+			return fmt.Errorf("revoked permission allowed legacy exact replay: %v", err)
+		}
+		return nil
+	})
 }
 
 func TestProductChoiceAdjustmentsRejectNegativePriceAndOverflow(t *testing.T) {

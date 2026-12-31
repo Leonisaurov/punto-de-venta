@@ -11,6 +11,7 @@ import (
 	"errors"
 	"math"
 	"math/big"
+	"strconv"
 	"strings"
 	"time"
 
@@ -305,7 +306,7 @@ func (service *Service) AddDraftLine(ctx context.Context, token authentication.S
 				return MutationResult{}, err
 			}
 			return result, nil
-		})
+		}, legacyAddDraftLineHash(command))
 }
 
 func (service *Service) UpdateDraftLine(ctx context.Context, token authentication.SessionToken, command UpdateDraftLineCommand) (MutationResult, error) {
@@ -387,29 +388,24 @@ func (service *Service) UpdateDraftLine(ctx context.Context, token authenticatio
 		})
 }
 
-// ConfirmDraft is deliberately closed in this slice. Phase 2A must resolve
-// required variants/defaults and INV-02 requires atomic reservation policy
-// before a draft can become executable or visible to a kitchen station.
+// ConfirmDraft is deliberately closed in this slice. Bounded choice rules are
+// captured on draft lines, but INV-02 still requires an atomic inventory
+// reservation policy before a draft can become executable or reach a kitchen.
 func (service *Service) ConfirmDraft(context.Context, authentication.SessionToken, string, int64, string) error {
 	return ErrConfirmationBlocked
 }
 
-func (service *Service) execute(ctx context.Context, token authentication.SessionToken, permission authorization.Permission, operation, key string, intent any, apply func(context.Context, *sql.Tx, catalog.ID, string) (MutationResult, error)) (MutationResult, error) {
+func (service *Service) execute(ctx context.Context, token authentication.SessionToken, permission authorization.Permission, operation, key string, intent any, apply func(context.Context, *sql.Tx, catalog.ID, string) (MutationResult, error), legacyHashes ...[32]byte) (MutationResult, error) {
 	if service == nil || service.lease == nil || service.sessions == nil || ctx == nil {
 		return MutationResult{}, ErrInvalidService
 	}
 	if !validKey(key) || apply == nil {
 		return MutationResult{}, ErrInvalidCommand
 	}
-	encoded, err := json.Marshal(struct {
-		Operation string `json:"operation"`
-		Key       string `json:"key"`
-		Intent    any    `json:"intent"`
-	}{operation, key, intent})
+	hash, err := requestHash(operation, key, intent)
 	if err != nil {
 		return MutationResult{}, ErrInvalidCommand
 	}
-	hash := sha256.Sum256(encoded)
 	var result MutationResult
 	err = service.lease.Transaction(ctx, func(tx *sql.Tx) error {
 		authenticated, err := service.sessions.Validate(ctx, tx, token)
@@ -432,10 +428,14 @@ func (service *Service) execute(ctx context.Context, token authentication.Sessio
 		var saved string
 		err = tx.QueryRowContext(ctx, `SELECT request_hash,response_json FROM idempotency_records WHERE scope=? AND idempotency_key=?`, scope, key).Scan(&previous, &saved)
 		if err == nil {
-			if !bytes.Equal(previous, hash[:]) {
+			matches := bytes.Equal(previous, hash[:])
+			for _, legacyHash := range legacyHashes {
+				matches = matches || bytes.Equal(previous, legacyHash[:])
+			}
+			if !matches {
 				return ErrIdempotencyConflict
 			}
-			if !json.Valid([]byte(saved)) || json.Unmarshal([]byte(saved), &result) != nil {
+			if decodeMutationResult(saved, &result) != nil {
 				return ErrPersistence
 			}
 			return nil
@@ -461,6 +461,189 @@ func (service *Service) execute(ctx context.Context, token authentication.Sessio
 		return MutationResult{}, err
 	}
 	return result, nil
+}
+
+// ReconciliationResult reports only a persisted exact result. Legacy hashes
+// are read-compatible for v7 records, but they are never written by this code.
+type ReconciliationResult struct {
+	Confirmed bool
+	Result    json.RawMessage
+}
+
+// Reconcile is a read-only recovery path for an exact add command. It checks
+// current authentication and permission before current or v7 fingerprints.
+func (service *Service) Reconcile(ctx context.Context, token authentication.SessionToken, command AddDraftLineCommand) (ReconciliationResult, error) {
+	if service == nil || service.lease == nil || service.sessions == nil || ctx == nil {
+		return ReconciliationResult{}, ErrInvalidService
+	}
+	accountID, err := parseID(command.AccountID)
+	if err != nil || !validKey(command.Key) || command.ExpectedAccountVersion <= 0 || command.ExpectedProductVersion <= 0 || command.Quantity <= 0 {
+		return ReconciliationResult{}, ErrInvalidCommand
+	}
+	productID, err := parseID(command.ProductID)
+	if err != nil {
+		return ReconciliationResult{}, ErrInvalidCommand
+	}
+	intent := struct {
+		Key                    string            `json:"key"`
+		AccountID              catalog.ID        `json:"account_id"`
+		ExpectedAccountVersion int64             `json:"expected_account_version"`
+		ProductID              catalog.ID        `json:"product_id"`
+		ExpectedProductVersion int64             `json:"expected_product_version"`
+		Quantity               int64             `json:"quantity"`
+		Selections             []ChoiceSelection `json:"selections"`
+	}{command.Key, accountID, command.ExpectedAccountVersion, productID, command.ExpectedProductVersion, command.Quantity, command.Selections}
+	currentHash, err := requestHash("order.draft_line.add", command.Key, intent)
+	if err != nil {
+		return ReconciliationResult{}, ErrInvalidCommand
+	}
+	legacyHash := legacyAddDraftLineHash(command)
+	result := ReconciliationResult{}
+	err = service.lease.Transaction(ctx, func(tx *sql.Tx) error {
+		authenticated, err := service.sessions.Validate(ctx, tx, token)
+		if err != nil {
+			return err
+		}
+		principal, policy, err := identity.ResolveForInstallation(ctx, tx, authenticated.ActorID, service.lease, nil)
+		if err != nil {
+			return persistenceError(ctx)
+		}
+		if !authorization.Evaluate(policy, &principal, authorization.PermissionOrdersDraftEdit).Allowed {
+			return ErrForbidden
+		}
+		actor, err := catalog.ParseID(string(principal.UserID()))
+		if err != nil {
+			return ErrForbidden
+		}
+		var savedHash []byte
+		var saved string
+		err = tx.QueryRowContext(ctx, `SELECT request_hash,response_json FROM idempotency_records WHERE scope=? AND idempotency_key=?`, accountScopePrefix+actor.String(), command.Key).Scan(&savedHash, &saved)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && !bytes.Equal(savedHash, currentHash[:]) && !bytes.Equal(savedHash, legacyHash[:])) {
+			return nil
+		}
+		if err != nil {
+			return persistenceError(ctx)
+		}
+		if !json.Valid([]byte(saved)) {
+			return ErrPersistence
+		}
+		result = ReconciliationResult{Confirmed: true, Result: json.RawMessage(append([]byte(nil), saved...))}
+		return nil
+	})
+	if err != nil {
+		return ReconciliationResult{}, err
+	}
+	return result, nil
+}
+
+func requestHash(operation, key string, intent any) ([32]byte, error) {
+	encoded, err := json.Marshal(struct {
+		Operation string `json:"operation"`
+		Key       string `json:"key"`
+		Intent    any    `json:"intent"`
+	}{operation, key, intent})
+	if err != nil {
+		return [32]byte{}, err
+	}
+	return sha256.Sum256(encoded), nil
+}
+
+func legacyAddDraftLineHash(command AddDraftLineCommand) [32]byte {
+	// v7 had no choices field. A non-empty v8 selection can never be the
+	// exact intent of a legacy record.
+	if len(command.Selections) != 0 {
+		return [32]byte{}
+	}
+	accountID, _ := parseID(command.AccountID)
+	productID, _ := parseID(command.ProductID)
+	intent := struct {
+		Key                    string     `json:"key"`
+		AccountID              catalog.ID `json:"account_id"`
+		ExpectedAccountVersion int64      `json:"expected_account_version"`
+		ProductID              catalog.ID `json:"product_id"`
+		Quantity               int64      `json:"quantity"`
+	}{command.Key, accountID, command.ExpectedAccountVersion, productID, command.Quantity}
+	hash, _ := requestHash("order.draft_line.add", command.Key, intent)
+	return hash
+}
+
+func decodeExactInt64(raw json.RawMessage) (int64, error) {
+	if len(raw) == 0 {
+		return 0, errors.New("missing integer")
+	}
+	if raw[0] == '"' {
+		var text string
+		if err := json.Unmarshal(raw, &text); err != nil {
+			return 0, err
+		}
+		return strconv.ParseInt(text, 10, 64)
+	}
+	value, ok := new(big.Int).SetString(string(raw), 10)
+	if !ok || !value.IsInt64() {
+		return 0, errors.New("invalid exact integer")
+	}
+	return value.Int64(), nil
+}
+
+func decodeLegacyDraftLine(raw json.RawMessage) (*DraftLine, error) {
+	if len(raw) == 0 || string(raw) == "null" {
+		return nil, nil
+	}
+	var wire struct {
+		ID             catalog.ID              `json:"id"`
+		AccountID      catalog.ID              `json:"account_id"`
+		ProductID      catalog.ID              `json:"product_id"`
+		ProductVersion int64                   `json:"product_version"`
+		ProductName    string                  `json:"product_name"`
+		Quantity       int64                   `json:"quantity"`
+		UnitPriceMinor json.RawMessage         `json:"unit_price_minor"`
+		CurrencyCode   string                  `json:"currency_code"`
+		CurrencyScale  uint8                   `json:"currency_scale"`
+		LineTotalMinor json.RawMessage         `json:"line_total_minor"`
+		AppliedOptions []AppliedOptionSnapshot `json:"applied_options"`
+		Version        int64                   `json:"version"`
+		CreatedBy      catalog.ID              `json:"created_by"`
+		UpdatedBy      catalog.ID              `json:"updated_by"`
+		CreatedAt      string                  `json:"created_at"`
+		UpdatedAt      string                  `json:"updated_at"`
+	}
+	if err := json.Unmarshal(raw, &wire); err != nil {
+		return nil, err
+	}
+	unit, err := decodeExactInt64(wire.UnitPriceMinor)
+	if err != nil {
+		return nil, err
+	}
+	total, err := decodeExactInt64(wire.LineTotalMinor)
+	if err != nil {
+		return nil, err
+	}
+	return &DraftLine{ID: wire.ID, AccountID: wire.AccountID, ProductID: wire.ProductID, ProductVersion: wire.ProductVersion, ProductName: wire.ProductName, Quantity: wire.Quantity, UnitPriceMinor: unit, CurrencyCode: wire.CurrencyCode, CurrencyScale: wire.CurrencyScale, LineTotalMinor: total, AppliedOptions: wire.AppliedOptions, Version: wire.Version, CreatedBy: wire.CreatedBy, UpdatedBy: wire.UpdatedBy, CreatedAt: wire.CreatedAt, UpdatedAt: wire.UpdatedAt}, nil
+}
+
+func decodeMutationResult(raw string, result *MutationResult) error {
+	var wire struct {
+		AccountID      catalog.ID      `json:"account_id"`
+		AccountVersion int64           `json:"account_version"`
+		TotalMinor     json.RawMessage `json:"total_minor"`
+		CurrencyCode   string          `json:"currency_code"`
+		CurrencyScale  uint8           `json:"currency_scale"`
+		Line           json.RawMessage `json:"line"`
+		Account        *Account        `json:"account"`
+	}
+	if err := json.Unmarshal([]byte(raw), &wire); err != nil {
+		return err
+	}
+	total, err := decodeExactInt64(wire.TotalMinor)
+	if err != nil {
+		return err
+	}
+	line, err := decodeLegacyDraftLine(wire.Line)
+	if err != nil {
+		return err
+	}
+	*result = MutationResult{AccountID: wire.AccountID, AccountVersion: wire.AccountVersion, TotalMinor: total, CurrencyCode: wire.CurrencyCode, CurrencyScale: wire.CurrencyScale, Line: line, Account: wire.Account}
+	return nil
 }
 
 func readOpenAccount(ctx context.Context, tx *sql.Tx, id catalog.ID, expected int64) (Account, error) {
@@ -571,6 +754,9 @@ func resolveSelections(ctx context.Context, tx *sql.Tx, productID catalog.ID, ba
 		if _, exists := selected[groupID]; exists {
 			return nil, 0, ErrInvalidChoice
 		}
+		// Preserve the distinction between an omitted group (apply defaults)
+		// and an explicit empty selection (the caller intentionally chose none).
+		selected[groupID] = []catalog.ID{}
 		seen := map[catalog.ID]bool{}
 		for _, rawID := range groupSelection.OptionIDs {
 			optionID, err := parseID(rawID)
@@ -659,8 +845,12 @@ func resolveSelections(ctx context.Context, tx *sql.Tx, productID catalog.ID, ba
 		}
 	}
 	unitPriceExact := new(big.Int).Add(big.NewInt(basePrice), unitAdjustment)
-	if unitPriceExact.Sign() < 0 { return nil, 0, ErrInvalidChoice }
-	if !unitPriceExact.IsInt64() { return nil, 0, ErrAmountOverflow }
+	if unitPriceExact.Sign() < 0 {
+		return nil, 0, ErrInvalidChoice
+	}
+	if !unitPriceExact.IsInt64() {
+		return nil, 0, ErrAmountOverflow
+	}
 	unitPrice := unitPriceExact.Int64()
 	return applied, unitPrice, nil
 }

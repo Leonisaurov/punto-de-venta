@@ -752,3 +752,28 @@ func createReconciliationRollbackTrigger(ctx context.Context, lease *keycustody.
 		return err
 	})
 }
+
+func TestSessionCommandWithoutChoicesPreservesV7FingerprintShape(t *testing.T) {
+	legacy := struct {
+		Operation       string
+		Key             string
+		ID              string
+		ExpectedVersion int64
+		Name            string
+		CategoryID      string
+		PriceMinor      int64
+		CurrencyCode    string
+		CurrencyScale   uint8
+	}{"product.price.modify", "legacy-price-key", "00000000000000000000000000000001", 7, "", "", 9007199254740993, "MXN", 2}
+	want, err := json.Marshal(legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := json.Marshal(SessionCommand{Operation: legacy.Operation, Key: legacy.Key, ID: legacy.ID, ExpectedVersion: legacy.ExpectedVersion, Name: legacy.Name, CategoryID: legacy.CategoryID, PriceMinor: legacy.PriceMinor, CurrencyCode: legacy.CurrencyCode, CurrencyScale: legacy.CurrencyScale})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, want) {
+		t.Fatalf("v8 no-choice command serialization changed v7 hash input:\n got %s\nwant %s", got, want)
+	}
+}
