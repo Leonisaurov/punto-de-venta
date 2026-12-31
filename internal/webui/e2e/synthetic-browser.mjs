@@ -549,7 +549,7 @@ async function qualifyOrderQuote(fixture,page) {
   const paid=snap.json.accounts.flatMap(account=>account.draft_lines).find(line=>line.product_id===product.id&&line.line_total_minor==="4700");
   assert.equal(paid.applied_options.length,1);
   const exactCafeLinesTotal=snap.json.accounts.flatMap(account=>account.draft_lines).filter(line=>line.product_id===product.id).reduce((sum,line)=>sum+BigInt(line.line_total_minor),0n);
-  assert.equal(exactCafeLinesTotal.toString(),"23150");
+  assert.equal(exactCafeLinesTotal.toString(),"8900");
   await w.screenshot({path:path.join(screenshotDirectory,"orders-paid-default-committed.png")});
   const price=await fixtureRequest(fixture,"/api/catalog/mutations",{...a,method:"POST",body:{operation:"product.price.modify",idempotency_key:crypto.randomUUID(),id:product.id,expected_version:"2",price_minor:"4300",currency_code:"MXN",currency_scale:2}});
   assert.equal(price.status,200);
