@@ -305,3 +305,8 @@ SEC-02 and CREDENTIAL-AUTH-PLAN §3 require a temporary revocable single-use inv
 ## Phase 1C.11A hardening — no generic bearer serialization
 
 A synthetic regression demonstrated that JSON could serialize the earlier secret string alias. Keep the invitation opaque to callers, reject generic JSON/text/gob serialization (including map keys and XML text encoding), reject generic decoding, and redact ordinary fmt/slog output. No implicit transport exposure; future wire handling must be part of reviewed attended confirmation and trusted HTTPS design. An invitation is consumed only by an explicit state-changing operation, never a safe preview request. No claim of protection against arbitrary process memory inspection.
+
+
+## Phase 1C.11A cumulative CI qualification preparation
+
+The validated synthetic candidate needs hosted native Windows/Linux and trusted Firefox verification before further integration. Add a targeted Linux race check for the isolated invitation lifecycle to the existing application qualification job, not a new job. Include the package in storage integration push/PR path filters and its explicit native test graph; the existing full Go suite already runs it. Keep CGO disabled for native portable executable builds; the race test alone selects CGO_ENABLED=1. Update artifact/summary label to match the cumulative candidate. Both workflow_dispatch triggers are retained; feature-branch pushes alone do not trigger qualification. Static validation is not hosted execution or a race result.

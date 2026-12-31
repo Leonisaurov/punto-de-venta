@@ -501,3 +501,22 @@ $ go vet ./internal/enrollment
 ```
 
 Tests exited 0; sampled peak 260.8 MiB with 2,560 MiB host reserve. Vet exited 0. No application or UI changes; prior trusted Firefox evidence is unchanged for its source. Hosted qualification, race detector, physical target, trusted confirmation and device binding remain NOT TESTED.
+
+
+### Phase 1C.11A cumulative recovery and CI preparation (2026-12-31 UTC)
+
+A separate private recovery test materialized the prior hardened cumulative Git bundle from Library, verified SHA-256 `8ff3f938154bc6394a500a19804bb3105d06941e653c791cccdedf31a7a000b9`, fetched the exact 1C.7 prerequisite `b97f0edba7666f1224200b9143ad99c2069130b1` into a fresh checkout, verified and fetched the bundle there, checked ancestry and both exact code and HEAD trees against the original, then ran the recovered package. The original checkout was unaffected.
+
+```text
+$ git bundle verify <materialized bundle>
+The bundle contains this ref:
+d4d4f1d9530d5c5d9c21bb0ebb824d7abab02de1 HEAD
+The bundle requires this ref:
+b97f0edba7666f1224200b9143ad99c2069130b1
+$ git rev-parse HEAD
+d4d4f1d9530d5c5d9c21bb0ebb824d7abab02de1
+$ go test -p=1 -parallel=1 -timeout=60s ./internal/enrollment -count=1
+ok      github.com/Leonisaurov/punto-de-venta/internal/enrollment  0.013s
+```
+
+Recovery test passed; 12 commits restored, clean checkout. CI configuration-only source `ad3a989527e350055d5e85007844efbb73149c22`: PyYAML 6.0.3 BaseLoader parsed both YAMLs; assertions verified both workflow_dispatch triggers, exact targeted race step, enrollment push/PR paths, 3 native matrix targets and go test ./... coverage. `git diff --check` passed. Actual runner execution and race detector remain NOT TESTED. Prior Go/Firefox source evidence remains unchanged; no application/UI change or additional job. Native agent must dispatch both workflows on exact recovered feature-ref SHA before qualifying this cumulative candidate. Preserve the one-day Firefox artifact promptly.
