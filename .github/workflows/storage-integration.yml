@@ -11,6 +11,7 @@ on:
       - 'cmd/punto/**'
       - 'internal/app/**'
       - 'internal/authentication/**'
+      - 'internal/enrollment/**'
       - 'internal/httpapi/**'
       - 'internal/webui/**'
       - 'internal/storage/**'
@@ -40,6 +41,7 @@ on:
       - 'cmd/punto/**'
       - 'internal/app/**'
       - 'internal/authentication/**'
+      - 'internal/enrollment/**'
       - 'internal/httpapi/**'
       - 'internal/webui/**'
       - 'internal/storage/**'
@@ -205,7 +207,7 @@ jobs:
         shell: bash
         run: |
           go env GOOS GOARCH CGO_ENABLED
-          go list -deps -test -f '{{if .Module}}{{.ImportPath}} {{.Module.Path}}@{{.Module.Version}}{{end}}' ./internal/storage ./internal/authorization ./internal/catalog ./internal/catalogservice ./internal/identity ./internal/credential ./internal/money ./internal/keyenvelope ./internal/keycustody ./internal/backup ./internal/localtls ./internal/server ./internal/owner ./cmd/punto | sed '/^$/d' | sort -u > "$RUNNER_TEMP/storage-package-graph.txt"
+          go list -deps -test -f '{{if .Module}}{{.ImportPath}} {{.Module.Path}}@{{.Module.Version}}{{end}}' ./internal/storage ./internal/enrollment ./internal/authorization ./internal/catalog ./internal/catalogservice ./internal/identity ./internal/credential ./internal/money ./internal/keyenvelope ./internal/keycustody ./internal/backup ./internal/localtls ./internal/server ./internal/owner ./cmd/punto | sed '/^$/d' | sort -u > "$RUNNER_TEMP/storage-package-graph.txt"
           if grep -Eq '^github.com/ncruces/go-sqlite3-wasm/v6/parser([[:space:]]|$)' "$RUNNER_TEMP/storage-package-graph.txt"; then
             echo 'Optional create-table parser unexpectedly appears in the storage test graph.' >&2
             exit 1

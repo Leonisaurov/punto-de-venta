@@ -1,4 +1,4 @@
-name: Phase 1C.10 synthetic session limits qualification
+name: Phase 1C.11A cumulative synthetic authentication qualification
 
 on:
   push:
@@ -96,6 +96,10 @@ jobs:
           cache: false
       - name: Test Go packages with embedded assets
         run: go test ./...
+      - name: Race-check the isolated invitation lifecycle
+        env:
+          CGO_ENABLED: '1'
+        run: go test -race -count=1 -timeout=90s ./internal/enrollment
       - name: Build Linux executable
         run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$RUNNER_TEMP/punto-linux-amd64" ./cmd/punto
       - name: Cross-build Windows targets
@@ -115,7 +119,7 @@ jobs:
           printf 'Windows amd64 executable (cross-build): %s bytes\n' "$windows_amd64_bytes"
           printf 'Windows 386 executable (cross-build): %s bytes\n' "$windows_386_bytes"
           {
-            echo '### Phase 1C.7 build sizes'
+            echo '### Phase 1C.11A cumulative build sizes'
             echo
             echo '| Output | Bytes |'
             echo '| --- | ---: |'
@@ -170,7 +174,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: phase-1c10-synthetic-browser-screenshots
+          name: phase-1c11a-synthetic-browser-screenshots
           path: ${{ runner.temp }}/pvd-synthetic-browser-screenshots
           if-no-files-found: warn
           retention-days: 1
