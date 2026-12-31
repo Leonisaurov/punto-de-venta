@@ -575,3 +575,17 @@ ok   github.com/Leonisaurov/punto-de-venta/internal/enrollment  0.002s
 ```
 
 The existing Go workflow ran the bounded race command `go test -race -count=1 -timeout=90s ./internal/authentication ./internal/enrollment`. Application run [52925054810](https://github.com/Leonisaurov/punto-de-venta/actions/runs/52925054810) passed 3/3 including this race step, Go packages, frontend/build, Linux build/smoke, Windows amd64/386 cross-build and real hosted Firefox. Platform run [52925059857](https://github.com/Leonisaurov/punto-de-venta/actions/runs/52925059857) passed 5/5 for dependency lock, frontend, and Linux amd64/Windows amd64/Windows 386. Both runs target exact code SHA `d64fa50c9987c147ce6303e4e33f94a3c07bb9ec`. The detailed trust decision, preview/confirm/consume order, eventual atomic audit/outbox/binding requirement, unknown-commit reconciliation, unresolved invitee identity/device-proof policy, and non-persistent shift caveat are recorded in `CREDENTIAL-AUTH-PLAN.md`. No new UI/browser behavior was added; Firefox regression suite passed as cumulative preservation evidence.
+
+### Phase 1C.11C — attended primary-computer approval operation (synthetic) (2026-12-31 UTC)
+
+`internal/owner.ApproveAtPrimaryComputer` uses a real encrypted Vault/SQLite test fixture. Its success path requires the trusted local confirmation callback, fresh current-credential password verification, exact actor match, generation proof validation and `identity.ResolveForInstallation` owner assertion inside the same lease transaction; only then is a synthetic effect callback invoked for the exact opaque installation/enrollment/device-challenge intent. The function returns only success/error and no transferable approval proof. It performs no durable mutation, audit/outbox write, invitation consume or device link. An ordinary actor with a `dueño` role name and `catalog.read` grant cannot invoke the effect.
+
+```text
+$ GOCACHE=/tmp/pdv-gocache GOPATH=/tmp/pdv-gopath /tmp/go/bin/go test -p=1 -parallel=1 -timeout=60s ./internal/owner -run '^TestAttendedApprovalRequiresLocalConfirmationFreshOwnerPasswordAndExactIntent$' -count=1 -v
+=== RUN   TestAttendedApprovalRequiresLocalConfirmationFreshOwnerPasswordAndExactIntent
+--- PASS: TestAttendedApprovalRequiresLocalConfirmationFreshOwnerPasswordAndExactIntent (0.64s)
+PASS
+ok   github.com/Leonisaurov/punto-de-venta/internal/owner  0.651s
+```
+
+This test is synthetic-only. It does not establish remote invitee identity, cryptographic proof of physical presence, production owner-only product policy, one-time durable intent/replay state, device credential storage/revocation, or atomic invitation consumption + binding. Those remain explicit gates; the eventual durable operation must share one transaction for current authority revalidation, invitation consume, revocable binding and audit/outbox, then reconcile an unknown response by the same server-side operation ID.

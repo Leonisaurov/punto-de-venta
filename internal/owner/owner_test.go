@@ -210,6 +210,87 @@ func TestEnrollmentRequiresConsentPasswordEnabledActorAndRole(t *testing.T) {
 	assertNoOwnerBinding(t, fixture.vault)
 }
 
+func TestAttendedApprovalRequiresLocalConfirmationFreshOwnerPasswordAndExactIntent(t *testing.T) {
+	ctx := context.Background()
+	fixture := newOwnerFixture(t)
+	if err := fixture.enroller.Enroll(ctx, fixture.vault, fixture.request()); err != nil {
+		t.Fatal(err)
+	}
+	installationID, err := fixture.vault.InstallationID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	intent, err := NewApprovalIntent(installationID, "00000000000000000000000000000003", "00000000000000000000000000000004")
+	if err != nil {
+		t.Fatal(err)
+	}
+	called := 0
+	request := ApprovalRequest{ActorID: testOwnerActorID, CredentialID: fixture.credential, Password: testOwnerPassword,
+		Intent: intent, ConfirmAtPrimaryComputer: func(context.Context) error { return nil }}
+	effect := func(_ context.Context, _ *sql.Tx, got ApprovalIntent) error {
+		called++
+		if got != intent {
+			return errors.New("intent scope changed")
+		}
+		return nil
+	}
+	noConfirm := request
+	noConfirm.ConfirmAtPrimaryComputer = nil
+	if err := fixture.enroller.ApproveAtPrimaryComputer(ctx, fixture.vault, noConfirm, effect); !errors.Is(err, ErrApprovalRejected) {
+		t.Fatalf("missing local confirmer: %v", err)
+	}
+	wrongPassword := request
+	wrongPassword.Password = "incorrect synthetic fresh password"
+	if err := fixture.enroller.ApproveAtPrimaryComputer(ctx, fixture.vault, wrongPassword, effect); !errors.Is(err, ErrApprovalRejected) {
+		t.Fatalf("wrong password: %v", err)
+	}
+	if called != 0 {
+		t.Fatalf("effect called after denials: %d", called)
+	}
+	if err := fixture.enroller.ApproveAtPrimaryComputer(ctx, fixture.vault, request, effect); err != nil {
+		t.Fatalf("valid attended owner approval: %v", err)
+	}
+	if called != 1 {
+		t.Fatalf("effect calls = %d; want exactly one for one invocation", called)
+	}
+	ordinaryActor := testDifferentActorID
+	ordinaryRole := "0000000000000000000000000000000b"
+	var ordinaryCredential credential.CredentialID
+	if err := fixture.vault.WithStoreLease(ctx, func(lease *keycustody.StoreLease) error {
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO roles (role_id, name, is_enabled) VALUES (?, 'dueño', 1)`, ordinaryRole); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO actors (actor_id, role_id, is_enabled) VALUES (?, ?, 1)`, ordinaryActor.String(), ordinaryRole); err != nil {
+				return err
+			}
+			_, err := tx.ExecContext(ctx, `INSERT INTO role_permission_grants (role_id, permission_id) VALUES (?, 'catalog.read')`, ordinaryRole)
+			return err
+		}); err != nil {
+			return err
+		}
+		verifier, err := credential.NewLeaseVerifier(lease, credential.CandidateOWASP9MiB, 1, 0)
+		if err != nil {
+			return err
+		}
+		ordinaryCredential, err = verifier.CreatePasswordCredential(ctx, ordinaryActor, "synthetic ordinary actor password")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ordinaryRequest := request
+	ordinaryRequest.ActorID = ordinaryActor
+	ordinaryRequest.CredentialID = ordinaryCredential
+	ordinaryRequest.Password = "synthetic ordinary actor password"
+	if err := fixture.enroller.ApproveAtPrimaryComputer(ctx, fixture.vault, ordinaryRequest, effect); !errors.Is(err, ErrApprovalRejected) {
+		t.Fatalf("role named dueño plus ordinary grant must not approve: %v", err)
+	}
+	if called != 1 {
+		t.Fatalf("ordinary actor reached effect; calls=%d", called)
+	}
+	assertOwnerAuditCount(t, fixture.vault, 1)
+}
+
 func TestEnrollmentRejectsForeignCredentialAndStaleProof(t *testing.T) {
 	ctx := context.Background()
 	first := newOwnerFixture(t)
