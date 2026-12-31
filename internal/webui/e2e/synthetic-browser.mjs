@@ -582,13 +582,14 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 	await workspace.getByLabel("Mover líneas confirmadas a").selectOption(reverseDestination);
 	let revokedMoveBody;
 	let revokedMoveCommit;
+	let revokedMoveHeaders;
 	await page.route("**/api/orders/mutations", async route => {
 		const body = route.request().postDataJSON();
 		if (body.operation !== "account.confirmed_lines.move") return route.continue();
 		revokedMoveBody = body;
 		const headers = await route.request().allHeaders();
+		revokedMoveHeaders = headers;
 		revokedMoveCommit = await fixtureRequest(fixture, "/api/orders/mutations", { method: "POST", cookie: headers.cookie, csrf: headers["x-csrf-token"], body });
-		if (revokedMoveCommit.status !== 200) console.log(`DEBUG reverse move response: ${JSON.stringify({ status: revokedMoveCommit.status, body, response: revokedMoveCommit.json })}`);
 		assert.equal(revokedMoveCommit.status, 200, `reverse confirmed-line move should commit before its response is dropped: ${JSON.stringify(revokedMoveCommit.json)}`);
 		await route.abort("failed");
 	});
@@ -598,7 +599,7 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 	fixtureProcess.stdin.write("orders.confirmed_line.move\n");
 	let revokedStatus = 200;
 	for (let attempt = 0; attempt < 50; attempt++) {
-		revokedStatus = (await fixtureRequest(fixture, "/api/orders", await fixtureLogin(fixture, fixture.credential_id, fixture.password))).status;
+		revokedStatus = (await fixtureRequest(fixture, "/api/orders", { cookie: revokedMoveHeaders.cookie, csrf: revokedMoveHeaders["x-csrf-token"] })).status;
 		if (revokedStatus === 403) break;
 		await page.waitForTimeout(100);
 	}
