@@ -1,6 +1,6 @@
 # Phase 2 synthetic draft account service
 
-Status: bounded synthetic domain/service slice. This is not a Phase 2 completion or production authorization.
+Status: bounded synthetic domain/service slice, exact code SHA `72991789c0326542f6ab8985b85db49b0e4dc2d3`, qualified by app/race/Firefox run [52936563446](https://github.com/Leonisaurov/punto-de-venta/actions/runs/52936563446) (3/3) and platform run [52936569004](https://github.com/Leonisaurov/punto-de-venta/actions/runs/52936569004) (5/5). This is not a Phase 2 completion or production authorization.
 
 ## Scope
 
@@ -28,6 +28,6 @@ Next dependencies: complete any remaining reviewed CAT-03/2A policy (including h
 
 ## Coverage and limits
 
-Synthetic encrypted Vault/SQLite tests cover two fictional operators, concurrent add/edit with explicit stale conflict and refreshed retry, exact concurrent replay, changed-intent key conflict, $0 line, catalog price changes with earlier snapshots preserved, quantity and total overflow, permission denial before replay, other-actor and other-installation key scope, encrypted-vault reopen/relogin, retained audit before/after line history, and rollback injected at domain, audit, outbox and idempotency writes. Exact code SHA `96398fb1f26c8a3fa95baf3de5e8719a3d4a20b7` passed app/race/Firefox run [52933486445](https://github.com/Leonisaurov/punto-de-venta/actions/runs/52933486445) 3/3 and platform run [52933491710](https://github.com/Leonisaurov/punto-de-venta/actions/runs/52933491710) 5/5. Firefox is cumulative regression coverage only; no account UI exists. Artifact ID `18316188224` uploaded, but its download returned HTTP 403 and the images were not inspected here.
+Synthetic encrypted Vault/SQLite tests cover two fictional operators, concurrent add/edit with explicit stale conflict and refreshed retry, stale quote rejection with zero effects, exact replay after later price changes, changed-version key conflict, archive rejection, choice defaults and explicit selections, invalid combinations, historical snapshots, exact JSON above 2^53, permission denial before replay, other-actor and other-installation key scope, encrypted-vault reopen/relogin, retained audit history, migration success/rollback and rollback at each order write boundary. See `EVIDENCE.md` for exact outputs. Firefox is cumulative regression coverage only; no account UI exists. Artifact `phase-1c11a-synthetic-browser-screenshots` (ID `18318083447`, 2,972,859 bytes, SHA-256 `eefe7718a129e2d8602edf9deb6c53baddc17625fd3ff51cfde07aebfb2bffdc`) was uploaded; it covers existing trusted-HTTPS regressions, not accounts/orders.
 
-Not implemented: public route/UI, table or modality assignment, variants/modifiers/defaults, confirmation, kitchen, inventory/reservations, stock, service rounds, moves/splits/joins, payments, cash, fiscal behavior, client-side pending-command storage/reconciliation, real data, production auth, LAN/device enrollment or device revocation.
+Not implemented: public route/UI, table or modality assignment, allergy-critical notes, arbitrary pricing formulas/recipes, confirmation, kitchen, inventory/reservations, stock, service rounds, moves/splits/joins, payments, cash, fiscal behavior, client-side pending-command storage/reconciliation, real data, production auth, LAN/device enrollment or device revocation.

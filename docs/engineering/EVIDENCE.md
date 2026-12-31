@@ -657,7 +657,7 @@ Not tested: public reconciliation API/browser persistence, production sessions, 
 
 Schema v7 adds open accounts without table/modality fields and retained draft-line records. The internal service validates current session and explicit `orders.read` / `orders.draft.edit` grants under a lease transaction. Product name/version and price are captured from the live active catalog; all totals use exact integer minor units and checked overflow. Account and line versions expose stale edits. Existing installation-local `idempotency_records` are reused under `orders/v1/actor/<id>`; domain state, audit, durable outbox and replay result share a transaction. The same-key concurrent test produced one line; authorization is checked before replay. Audit retains before/after line-edit snapshots. The outbox has no publisher or kitchen consumer.
 
-`ConfirmDraft` is intentionally blocked: Phase 2A required variants/defaults cannot currently be resolved or snapshotted, and no INV-02 inventory reservation policy/schema exists. This slice creates no confirmed line, kitchen task, reservation or stock change. No HTTP route, UI, table/modality, payments or fiscal flow is included.
+`ConfirmDraft` remains intentionally blocked: although the follow-up below now resolves and snapshots the bounded CAT-03 choice model, no reviewed INV-02 inventory-reservation transaction exists. This slice creates no confirmed line, kitchen task, reservation or stock change. No HTTP route, UI, table/modality, payments or fiscal flow is included.
 
 Local focused Go tests passed on Go 1.27.5, Linux amd64, using synthetic encrypted Vault/SQLite fixtures:
 
@@ -703,7 +703,7 @@ Firefox reported PASS for cumulative trusted-HTTPS login/catalog/logout, session
 Public `develop` remained `e4f86fb88534b29c030242f2df8bd95c6237f668`; this branch remains unmerged. No release or real-data qualification is implied.
 
 
-### Phase 2 quote integrity and CAT-03 bounded choices — local qualification (hosted pending)
+### Phase 2 quote integrity and CAT-03 bounded choices — exact-SHA hosted qualification
 
 The independent stale-quote reproduction is addressed: `AddDraftLineCommand` requires `ExpectedProductVersion`. After A prepares product v1, B changes its price to v2, and A submits the delayed v1 command, the service returns `ErrVersionConflict` before domain state, line, audit, outbox, or idempotency writes. An exact same-key replay of a previously committed v2 command returns its original stored result even after the product changes to v3; the same key with changed expected product version returns `ErrIdempotencyConflict`. Archived products are rejected without order effects. Current permission remains checked before replay.
 
@@ -711,9 +711,34 @@ Schema v8 adds product choice groups/options and retained `applied_options_json`
 
 ```text
 $ GOCACHE=/tmp/pdv-gocache GOPATH=/tmp/pdv-gopath /tmp/go/bin/go test -p=1 -parallel=1 -timeout=120s ./internal/orderservice ./internal/storage ./internal/catalogservice -count=1
-ok   github.com/Leonisaurov/punto-de-venta/internal/orderservice  4.519s
-ok   github.com/Leonisaurov/punto-de-venta/internal/storage  0.831s
-ok   github.com/Leonisaurov/punto-de-venta/internal/catalogservice  5.051s
+ok   github.com/Leonisaurov/punto-de-venta/internal/orderservice  4.972s
+ok   github.com/Leonisaurov/punto-de-venta/internal/storage  0.903s
+ok   github.com/Leonisaurov/punto-de-venta/internal/catalogservice  5.485s
 ```
 
-These focused package tests include the v1->v2 stale quote with zero effects, exact replay after later price change, changed-version same-key conflict, archive rejection, two-operator stale concurrency, choice replacement/versioning, default and explicit selection, wrong-group and wrong-product selections, inactive old options, impossible bounds/default sets, required choice missing, negative/overflow price, persisted names/adjustments after replacement, v7->v8 migration success/rollback, and JSON decimal-string exactness above 2^53. `git diff --check` passed. Full hosted Go/race, Firefox regression and Linux/Windows matrix have not yet run for this follow-up SHA.
+These focused package tests include the v1->v2 stale quote with zero effects, exact replay after later price change, changed-version same-key conflict, archive rejection, two-operator stale concurrency, choice replacement/versioning, default and explicit selection, wrong-group and wrong-product selections, inactive old options, impossible bounds/default sets, required choice missing, negative/overflow price, persisted names/adjustments after replacement, v7->v8 migration success/rollback, and JSON decimal-string exactness above 2^53. Additional local static check passed:
+
+```text
+$ GOCACHE=/tmp/pdv-gocache GOPATH=/tmp/pdv-gopath /tmp/go/bin/go vet ./internal/orderservice ./internal/catalogservice ./internal/storage
+(exit status 0)
+```
+
+Exact hosted code SHA `72991789c0326542f6ab8985b85db49b0e4dc2d3` passed:
+
+- [Application/race/Firefox run 52936563446](https://github.com/Leonisaurov/punto-de-venta/actions/runs/52936563446): 3/3 jobs (`frontend-lock`, `qualify`, `browser-e2e`). Its race command passed authentication, owner, enrollment, catalogservice and orderservice; the full Go/Linux build-smoke, Windows amd64/386 cross-builds and trusted-CA Firefox regression flow also passed.
+- [Storage/platform run 52936569004](https://github.com/Leonisaurov/punto-de-venta/actions/runs/52936569004): 5/5 jobs (`dependency-lock`, `frontend`, Linux amd64, Windows 2025 amd64 and Windows 2025 386).
+
+Hosted race output:
+
+```text
+$ go test -race -count=1 -timeout=120s ./internal/authentication ./internal/owner ./internal/enrollment ./internal/catalogservice ./internal/orderservice
+ok   github.com/Leonisaurov/punto-de-venta/internal/authentication  6.767s
+ok   github.com/Leonisaurov/punto-de-venta/internal/owner  44.824s
+ok   github.com/Leonisaurov/punto-de-venta/internal/enrollment  1.026s
+ok   github.com/Leonisaurov/punto-de-venta/internal/catalogservice  45.964s
+ok   github.com/Leonisaurov/punto-de-venta/internal/orderservice  34.530s
+```
+
+Firefox passed cumulative trusted-HTTPS login/catalog/logout, expiry/revocation, mobile fit, stale product/category conflict and draft-preservation regressions. This does not exercise an account/order page; there is no route or UI. Uploaded artifact `phase-1c11a-synthetic-browser-screenshots` is ID `18318083447`, 2,972,859 bytes, SHA-256 `eefe7718a129e2d8602edf9deb6c53baddc17625fd3ff51cfde07aebfb2bffdc`, not expired when checked. It contains cumulative browser regression evidence, not an account flow.
+
+A local `go mod verify` attempt did not produce a clean result because the new task-local Go module cache had missing ziphash entries. The hosted dependency-lock job passed on this exact code SHA; no dependency files changed. `git diff --check` passed. The feature branch remains unmerged; `develop` is unchanged at `e4f86fb88534b29c030242f2df8bd95c6237f668`.
