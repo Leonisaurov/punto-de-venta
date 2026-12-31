@@ -287,3 +287,7 @@ For SEC-02, exercise the existing session manager's selective revocation rather 
 ## Phase 1C.9A candidate — self-service volatile sessions
 
 Use an independent random non-bearer selector scoped by the currently authenticated actor and installation. Keep listing passive and revoke another own session only; current logout remains separate. A foreign or stale selector is an opaque no-op. Require CSRF even for own-session inventory to reject stale-page cookie swaps. Do not introduce a persistent session table, client-selected actor, device fingerprinting, administrator role or production routes. UI and complete hosted qualification follow separately.
+
+## Phase 1C.9B candidate — responsive own-session interface
+
+Extend the existing synthetic catalog shell rather than adding a separate identity or management authority. Use a native modal confirmation (safe Cancel initial focus, Escape, no synthetic focus trap), responsive cards, local-language date formatting and the common epoch-based invalidation path. The current session has no revoke action; other-session cancellation does not send a mutation. Only explicit confirmation submits the server-bound selector. A read-only catalog user can manage their own session; this grants no catalog writes. No device fingerprint or private data, new dependency, production session administration or persistent identity configuration.

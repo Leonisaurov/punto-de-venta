@@ -403,3 +403,28 @@ ok  github.com/Leonisaurov/punto-de-venta/internal/catalogservice  7.400s
 ```
 
 Guard exit 0, peak RSS 245.7 MiB. Excerpt, irrelevant regression output omitted. The focused initial test failed because the fixture attempted a second enabled password for one actor; corrected fixture uses generation renewal, then the four-package regression passed. Local app test uses actual HTTPS and distinct trusted cookie jars. Plain demo route rejection passed. Own-session UI/browser accessibility, native Windows/Linux hosted qualification and real devices NOT TESTED. No schema/dependency changes; no production readiness claimed.
+
+### Phase 1C.9B candidate — local Go, frontend and real Firefox (2026-12-31 UTC)
+
+Source `c5dd8c0a86eda2d8eeeedbbb1d46ddd9d31cfada`, cumulative 1C.8/1C.9A/1C.9B. Chrome Modern Web Guidance dialog/HTML/accessibility guidance consulted; native modal and safe initial focus, Esc/dismissal, responsive cards, no artificial keyboard trap. Original synthetic HTTPS security preserved. Go 1.27.5, Firefox 162.0.1 via Playwright 1.66.1 in isolated workspace, explicit trusted synthetic CA; one worker sampled guard. No hosted run or physical platform test.
+
+```bash
+$ npm run check
+svelte-check found 0 errors and 0 warnings
+$ npm run build
+vite v8.4.2 building client environment for production...
+✓ 125 modules transformed.
+✓ built in 950ms
+$ go test -p=1 -parallel=1 -timeout=60s -tags browserfixture ./internal/authentication ./internal/app ./internal/httpapi ./internal/catalogservice -count=1
+ok  github.com/Leonisaurov/punto-de-venta/internal/authentication  1.693s
+ok  github.com/Leonisaurov/punto-de-venta/internal/app  2.896s
+ok  github.com/Leonisaurov/punto-de-venta/internal/httpapi  0.012s
+ok  github.com/Leonisaurov/punto-de-venta/internal/catalogservice  6.523s
+$ node e2e/synthetic-browser.mjs
+PASS: Firefox own-session inventory, mobile fit, safe confirm focus, Escape and cancel no-op, selected revoke, other actor preserved.
+PASS: two sessions in ended shift rejected, former CSRF mutation denied, other shift preserved, open Firefox cleared draft, session inventory and confirmation.
+PASS: idle expiry, delayed response, identity isolation, offline recovery, simulated visibility, cookie switch, reload/back, permission and credential revocation.
+Synthetic Firefox flow passed: trusted HTTPS, login, authorized catalog, responsive view, logout.
+```
+
+Guard exit 0: frontend check peak RSS 433.0 MiB, build 230.4 MiB, final Firefox 246.1 MiB, Go 245.9 MiB. Excerpts, paths and boilerplate omitted. 28 actual screenshots, including `own-sessions-desktop.png`, `own-sessions-mobile.png`, `own-sessions-confirm.png`, `own-sessions-revoked.png`, `own-sessions-read-only.png`, shift-ended and prior catalog regressions preserved in private handoff. Read-only session view has only current session and no revoke action. Browser client cleans stale session state on shift invalidation while dialog is open. Native Windows/Linux matrix and hosted Firefox exact-source gates are still NOT TESTED; existing workflows require explicit dispatch for feature branch. Real device identity and production security untouched.
