@@ -15,7 +15,7 @@ import (
 
 const (
 	databaseKeySize      = 32
-	currentSchemaVersion = 8
+	currentSchemaVersion = 9
 )
 
 var (
@@ -347,6 +347,9 @@ func migrate(ctx context.Context, db *sql.DB, allowUninitialized bool) error {
 		case 7:
 			statements = schemaV8Migration
 			nextVersion = 8
+		case 8:
+			statements = schemaV9Migration
+			nextVersion = 9
 		default:
 			return ErrUnsupportedSchema
 		}
@@ -611,6 +614,65 @@ var schemaV8Migration = []string{
 	`CREATE TRIGGER product_choice_options_no_delete BEFORE DELETE ON product_choice_options
 		BEGIN SELECT RAISE(ABORT, 'choice option history is retained'); END`,
 	`ALTER TABLE order_draft_lines ADD COLUMN applied_options_json TEXT NOT NULL DEFAULT '[]' CHECK (typeof(applied_options_json) = 'text')`,
+}
+
+// schemaV9Migration adds explicit optional inventory tracking and a retained
+// confirmation snapshot. Reservations reduce availability but do not decrement
+// physical stock; delivery and payment remain outside this slice.
+var schemaV9Migration = []string{
+	`CREATE TABLE product_inventory_state (
+		product_id TEXT NOT NULL PRIMARY KEY REFERENCES products(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		is_tracked INTEGER NOT NULL CHECK (typeof(is_tracked) = 'integer' AND is_tracked IN (0,1)),
+		on_hand_units INTEGER NOT NULL CHECK (typeof(on_hand_units) = 'integer' AND on_hand_units >= 0),
+		reserved_units INTEGER NOT NULL CHECK (typeof(reserved_units) = 'integer' AND reserved_units >= 0 AND reserved_units <= on_hand_units),
+		version INTEGER NOT NULL CHECK (typeof(version) = 'integer' AND version > 0),
+		updated_by TEXT NOT NULL REFERENCES actors(actor_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		updated_at TEXT NOT NULL CHECK (length(trim(updated_at)) > 0)
+	)`,
+	`CREATE TABLE order_confirmations (
+		account_id TEXT NOT NULL PRIMARY KEY REFERENCES order_accounts(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		confirmed_by TEXT NOT NULL REFERENCES actors(actor_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		confirmed_at TEXT NOT NULL CHECK (length(trim(confirmed_at)) > 0),
+		account_version INTEGER NOT NULL CHECK (typeof(account_version) = 'integer' AND account_version > 0),
+		total_minor INTEGER NOT NULL CHECK (typeof(total_minor) = 'integer' AND total_minor >= 0),
+		currency_code TEXT NOT NULL CHECK (length(currency_code) = 3),
+		currency_scale INTEGER NOT NULL CHECK (typeof(currency_scale) = 'integer' AND currency_scale BETWEEN 0 AND 18)
+	)`,
+	`CREATE TRIGGER order_confirmations_no_update BEFORE UPDATE ON order_confirmations
+		BEGIN SELECT RAISE(ABORT, 'order confirmation is retained'); END`,
+	`CREATE TRIGGER order_confirmations_no_delete BEFORE DELETE ON order_confirmations
+		BEGIN SELECT RAISE(ABORT, 'order confirmation is retained'); END`,
+	`CREATE TABLE order_confirmation_lines (
+		confirmation_account_id TEXT NOT NULL REFERENCES order_confirmations(account_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		line_id TEXT NOT NULL REFERENCES order_draft_lines(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		product_id TEXT NOT NULL REFERENCES products(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		product_name_snapshot TEXT NOT NULL,
+		quantity INTEGER NOT NULL CHECK (typeof(quantity) = 'integer' AND quantity > 0),
+		unit_price_minor INTEGER NOT NULL CHECK (typeof(unit_price_minor) = 'integer' AND unit_price_minor >= 0),
+		line_total_minor INTEGER NOT NULL CHECK (typeof(line_total_minor) = 'integer' AND line_total_minor >= 0),
+		currency_code TEXT NOT NULL CHECK (length(currency_code) = 3),
+		currency_scale INTEGER NOT NULL CHECK (typeof(currency_scale) = 'integer' AND currency_scale BETWEEN 0 AND 18),
+		applied_options_json TEXT NOT NULL CHECK (typeof(applied_options_json) = 'text'),
+		PRIMARY KEY (confirmation_account_id,line_id)
+	)`,
+	`CREATE TRIGGER order_confirmation_lines_no_update BEFORE UPDATE ON order_confirmation_lines
+		BEGIN SELECT RAISE(ABORT, 'confirmed order line is retained'); END`,
+	`CREATE TRIGGER order_confirmation_lines_no_delete BEFORE DELETE ON order_confirmation_lines
+		BEGIN SELECT RAISE(ABORT, 'confirmed order line is retained'); END`,
+	`CREATE TABLE inventory_reservations (
+		confirmation_account_id TEXT NOT NULL REFERENCES order_confirmations(account_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		line_id TEXT NOT NULL,
+		product_id TEXT NOT NULL REFERENCES product_inventory_state(product_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		quantity INTEGER NOT NULL CHECK (typeof(quantity) = 'integer' AND quantity > 0),
+		created_at TEXT NOT NULL CHECK (length(trim(created_at)) > 0),
+		PRIMARY KEY (confirmation_account_id,line_id),
+		FOREIGN KEY (confirmation_account_id,line_id) REFERENCES order_confirmation_lines(confirmation_account_id,line_id) ON UPDATE RESTRICT ON DELETE RESTRICT
+	)`,
+	`CREATE TRIGGER inventory_reservations_no_update BEFORE UPDATE ON inventory_reservations
+		BEGIN SELECT RAISE(ABORT, 'inventory reservation is retained'); END`,
+	`CREATE TRIGGER inventory_reservations_no_delete BEFORE DELETE ON inventory_reservations
+		BEGIN SELECT RAISE(ABORT, 'inventory reservation is retained'); END`,
+	`CREATE INDEX inventory_reservations_product ON inventory_reservations(product_id,confirmation_account_id)`,
 }
 
 func applyMigration(ctx context.Context, db *sql.DB, statements []string, nextVersion int) error {

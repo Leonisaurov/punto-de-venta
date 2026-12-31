@@ -109,11 +109,11 @@ func (reader *SessionReader) Mutate(ctx context.Context, token authentication.Se
 	if command.Operation == "" || !validIdempotencyKey(command.Key) {
 		return nil, ErrInvalidCommand
 	}
-	request, err := json.Marshal(command)
+	hashes, err := sessionCommandHashes(command)
 	if err != nil {
 		return nil, ErrInvalidCommand
 	}
-	hash := sha256.Sum256(request)
+	hash := hashes[0]
 	var result json.RawMessage
 	err = reader.lease.Transaction(ctx, func(tx *sql.Tx) error {
 		authenticated, err := reader.sessions.Validate(ctx, tx, token)
@@ -142,7 +142,11 @@ func (reader *SessionReader) Mutate(ctx context.Context, token authentication.Se
 		var saved string
 		err = tx.QueryRowContext(ctx, `SELECT request_hash, response_json FROM idempotency_records WHERE scope=? AND idempotency_key=?`, scope, command.Key).Scan(&previous, &saved)
 		if err == nil {
-			if !bytes.Equal(previous, hash[:]) {
+			matched := false
+			for _, candidate := range hashes {
+				matched = matched || bytes.Equal(previous, candidate[:])
+			}
+			if !matched {
 				return ErrIdempotencyConflict
 			}
 			result = json.RawMessage(saved)
@@ -181,11 +185,10 @@ func (reader *SessionReader) Reconcile(ctx context.Context, token authentication
 	if command.Operation == "" || !validIdempotencyKey(command.Key) {
 		return ReconciliationResult{}, ErrInvalidCommand
 	}
-	request, err := json.Marshal(command)
+	hashes, err := sessionCommandHashes(command)
 	if err != nil {
 		return ReconciliationResult{}, ErrInvalidCommand
 	}
-	hash := sha256.Sum256(request)
 	result := ReconciliationResult{State: ReconciliationInconclusive}
 	err = reader.lease.Transaction(ctx, func(tx *sql.Tx) error {
 		authenticated, err := reader.sessions.Validate(ctx, tx, token)
@@ -212,7 +215,11 @@ func (reader *SessionReader) Reconcile(ctx context.Context, token authentication
 		var savedHash []byte
 		var saved string
 		err = tx.QueryRowContext(ctx, `SELECT request_hash, response_json FROM idempotency_records WHERE scope=? AND idempotency_key=?`, actorScope(actor), command.Key).Scan(&savedHash, &saved)
-		if errors.Is(err, sql.ErrNoRows) || (err == nil && !bytes.Equal(savedHash, hash[:])) {
+		matched := false
+		for _, candidate := range hashes {
+			matched = matched || bytes.Equal(savedHash, candidate[:])
+		}
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && !matched) {
 			return nil
 		}
 		if err != nil {
@@ -228,6 +235,34 @@ func (reader *SessionReader) Reconcile(ctx context.Context, token authentication
 		return ReconciliationResult{}, err
 	}
 	return result, nil
+}
+
+// sessionCommandHashes preserves exact historical request shapes. The first
+// hash is the current canonical form; the second is the first-v8 form, whose
+// final ChoiceGroups field serialized nil as null and an empty slice as [].
+// All choice data remains in the candidate hash, so compatibility cannot
+// collapse distinct selections.
+func sessionCommandHashes(command SessionCommand) ([][32]byte, error) {
+	current, err := json.Marshal(command)
+	if err != nil {
+		return nil, err
+	}
+	previousV8, err := json.Marshal(struct {
+		Operation       string
+		Key             string
+		ID              string
+		ExpectedVersion int64
+		Name            string
+		CategoryID      string
+		PriceMinor      int64
+		CurrencyCode    string
+		CurrencyScale   uint8
+		ChoiceGroups    []ChoiceGroupInput
+	}{command.Operation, command.Key, command.ID, command.ExpectedVersion, command.Name, command.CategoryID, command.PriceMinor, command.CurrencyCode, command.CurrencyScale, command.ChoiceGroups})
+	if err != nil {
+		return nil, err
+	}
+	return [][32]byte{sha256.Sum256(current), sha256.Sum256(previousV8)}, nil
 }
 
 func sessionCommandPermissions(operation string) ([]authorization.Permission, bool) {

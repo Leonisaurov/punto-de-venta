@@ -285,9 +285,22 @@ func TestSessionReaderUsesLeaseTransactionAndCurrentCatalogPermission(t *testing
 		if replay, err := reader.Mutate(ctx, token, priceCmd); err != nil || string(saved) != string(replay) {
 			return errors.New("price replay failed")
 		}
+		historicalHashes, err := sessionCommandHashes(priceCmd)
+		if err != nil {
+			return err
+		}
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `UPDATE idempotency_records SET request_hash=? WHERE scope=? AND idempotency_key=?`, historicalHashes[1][:], actorScope(catalog.ID(actorID.String())), priceCmd.Key)
+			return err
+		}); err != nil {
+			return err
+		}
 		legacyShapeReplay, err := reader.Reconcile(ctx, token, priceCmd)
 		if err != nil || legacyShapeReplay.State != ReconciliationConfirmed || string(legacyShapeReplay.Result) != string(saved) {
-			return fmt.Errorf("v7-shaped command fingerprint did not reconcile exact saved result: state=%v err=%v", legacyShapeReplay.State, err)
+			return fmt.Errorf("first-v8 null-choice fingerprint did not reconcile exact saved result: state=%v err=%v", legacyShapeReplay.State, err)
+		}
+		if replay, err := reader.Mutate(ctx, token, priceCmd); err != nil || string(saved) != string(replay) {
+			return fmt.Errorf("first-v8 null-choice exact replay failed: err=%v", err)
 		}
 		bad = priceCmd
 		bad.PriceMinor++
@@ -780,5 +793,16 @@ func TestSessionCommandWithoutChoicesPreservesV7FingerprintShape(t *testing.T) {
 	}
 	if !bytes.Equal(got, want) {
 		t.Fatalf("v8 no-choice command serialization changed v7 hash input:\n got %s\nwant %s", got, want)
+	}
+	nilHashes, err := sessionCommandHashes(SessionCommand{Operation: "product.choices.replace", Key: "choice-null", ID: legacy.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	emptyHashes, err := sessionCommandHashes(SessionCommand{Operation: "product.choices.replace", Key: "choice-empty", ID: legacy.ID, ChoiceGroups: []ChoiceGroupInput{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if nilHashes[1] == emptyHashes[1] {
+		t.Fatal("first-v8 null and empty choice arrays collapsed to one fingerprint")
 	}
 }

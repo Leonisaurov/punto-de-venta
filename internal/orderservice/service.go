@@ -34,7 +34,9 @@ var (
 	ErrAmountOverflow       = errors.New("order amount exceeds the supported integer range")
 	ErrCurrencyMismatch     = errors.New("order product currency does not match account currency")
 	ErrIdempotencyConflict  = errors.New("order idempotency key was used for a different command")
-	ErrConfirmationBlocked  = errors.New("draft confirmation is unavailable until the inventory reservation contract is implemented")
+	ErrAlreadyConfirmed     = errors.New("account is already confirmed")
+	ErrInsufficientStock    = errors.New("tracked product has insufficient available stock")
+	ErrInventoryReserved    = errors.New("tracked inventory cannot be disabled while units are reserved")
 	ErrChoiceRequired       = errors.New("a required product choice is missing")
 	ErrInvalidChoice        = errors.New("product choice is invalid for the active variant rules")
 	ErrIdentifierGeneration = errors.New("order identifier generation failed")
@@ -89,13 +91,21 @@ type AppliedOptionSnapshot struct {
 }
 
 type MutationResult struct {
-	AccountID      catalog.ID `json:"account_id"`
-	AccountVersion int64      `json:"account_version"`
-	TotalMinor     int64      `json:"total_minor,string"`
-	CurrencyCode   string     `json:"currency_code"`
-	CurrencyScale  uint8      `json:"currency_scale"`
-	Line           *DraftLine `json:"line,omitempty"`
-	Account        *Account   `json:"account,omitempty"`
+	AccountID      catalog.ID         `json:"account_id"`
+	AccountVersion int64              `json:"account_version"`
+	TotalMinor     int64              `json:"total_minor,string"`
+	CurrencyCode   string             `json:"currency_code"`
+	CurrencyScale  uint8              `json:"currency_scale"`
+	Line           *DraftLine         `json:"line,omitempty"`
+	Account        *Account           `json:"account,omitempty"`
+	Inventory      *InventorySnapshot `json:"inventory,omitempty"`
+}
+
+type InventorySnapshot struct {
+	Tracked       bool  `json:"tracked"`
+	OnHandUnits   int64 `json:"on_hand_units,string"`
+	ReservedUnits int64 `json:"reserved_units,string"`
+	Version       int64 `json:"version"`
 }
 
 // AccountView is a permission-checked snapshot for internal callers. All
@@ -306,7 +316,7 @@ func (service *Service) AddDraftLine(ctx context.Context, token authentication.S
 				return MutationResult{}, err
 			}
 			return result, nil
-		}, legacyAddDraftLineHash(command))
+		})
 }
 
 func (service *Service) UpdateDraftLine(ctx context.Context, token authentication.SessionToken, command UpdateDraftLineCommand) (MutationResult, error) {
@@ -388,11 +398,157 @@ func (service *Service) UpdateDraftLine(ctx context.Context, token authenticatio
 		})
 }
 
-// ConfirmDraft is deliberately closed in this slice. Bounded choice rules are
-// captured on draft lines, but INV-02 still requires an atomic inventory
-// reservation policy before a draft can become executable or reach a kitchen.
-func (service *Service) ConfirmDraft(context.Context, authentication.SessionToken, string, int64, string) error {
-	return ErrConfirmationBlocked
+// ConfirmDraft snapshots the exact draft and reserves tracked product units in
+// one lease transaction. Products without an explicit inventory state remain
+// untracked and create no reservation. This does not deliver or collect payment.
+func (service *Service) ConfirmDraft(ctx context.Context, token authentication.SessionToken, rawAccountID string, expectedVersion int64, key string) error {
+	accountID, err := parseID(rawAccountID)
+	if err != nil || expectedVersion <= 0 || !validKey(key) {
+		return ErrInvalidCommand
+	}
+	intent := struct {
+		Key             string     `json:"key"`
+		AccountID       catalog.ID `json:"account_id"`
+		ExpectedVersion int64      `json:"expected_version"`
+	}{key, accountID, expectedVersion}
+	_, err = service.execute(ctx, token, authorization.PermissionOrdersConfirm, "order.draft.confirm", key, intent,
+		func(ctx context.Context, tx *sql.Tx, actor catalog.ID, at string) (MutationResult, error) {
+			account, err := readOpenAccount(ctx, tx, accountID, expectedVersion)
+			if err != nil {
+				return MutationResult{}, err
+			}
+			lines, err := listDraftLines(ctx, tx, accountID)
+			if err != nil {
+				return MutationResult{}, err
+			}
+			if len(lines) == 0 {
+				return MutationResult{}, ErrInvalidCommand
+			}
+			var total int64
+			for _, line := range lines {
+				total, err = add(total, line.LineTotalMinor)
+				if err != nil {
+					return MutationResult{}, err
+				}
+			}
+			nextVersion, err := bumpAccount(ctx, tx, accountID, expectedVersion)
+			if err != nil {
+				return MutationResult{}, err
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO order_confirmations(account_id,confirmed_by,confirmed_at,account_version,total_minor,currency_code,currency_scale) VALUES(?,?,?,?,?,?,?)`, accountID, actor, at, nextVersion, total, account.CurrencyCode, account.CurrencyScale); err != nil {
+				return MutationResult{}, persistenceError(ctx)
+			}
+			for _, line := range lines {
+				optionsJSON, err := json.Marshal(line.AppliedOptions)
+				if err != nil {
+					return MutationResult{}, ErrPersistence
+				}
+				if _, err := tx.ExecContext(ctx, `INSERT INTO order_confirmation_lines(confirmation_account_id,line_id,product_id,product_name_snapshot,quantity,unit_price_minor,line_total_minor,currency_code,currency_scale,applied_options_json) VALUES(?,?,?,?,?,?,?,?,?,?)`, accountID, line.ID, line.ProductID, line.ProductName, line.Quantity, line.UnitPriceMinor, line.LineTotalMinor, line.CurrencyCode, line.CurrencyScale, string(optionsJSON)); err != nil {
+					return MutationResult{}, persistenceError(ctx)
+				}
+				var tracked int
+				var onHand, reserved, inventoryVersion int64
+				err = tx.QueryRowContext(ctx, `SELECT is_tracked,on_hand_units,reserved_units,version FROM product_inventory_state WHERE product_id=?`, line.ProductID).Scan(&tracked, &onHand, &reserved, &inventoryVersion)
+				if errors.Is(err, sql.ErrNoRows) || (err == nil && tracked == 0) {
+					continue
+				}
+				if err != nil {
+					return MutationResult{}, persistenceError(ctx)
+				}
+				if line.Quantity > onHand-reserved {
+					return MutationResult{}, ErrInsufficientStock
+				}
+				if inventoryVersion == math.MaxInt64 {
+					return MutationResult{}, ErrVersionExhausted
+				}
+				changed, err := tx.ExecContext(ctx, `UPDATE product_inventory_state SET reserved_units=reserved_units+?,version=version+1 WHERE product_id=? AND is_tracked=1 AND version=? AND on_hand_units-reserved_units>=?`, line.Quantity, line.ProductID, inventoryVersion, line.Quantity)
+				if err != nil {
+					return MutationResult{}, persistenceError(ctx)
+				}
+				rows, err := changed.RowsAffected()
+				if err != nil || rows != 1 {
+					return MutationResult{}, ErrVersionConflict
+				}
+				if _, err := tx.ExecContext(ctx, `INSERT INTO inventory_reservations(confirmation_account_id,line_id,product_id,quantity,created_at) VALUES(?,?,?,?,?)`, accountID, line.ID, line.ProductID, line.Quantity, at); err != nil {
+					return MutationResult{}, persistenceError(ctx)
+				}
+			}
+			result := MutationResult{AccountID: accountID, AccountVersion: nextVersion, TotalMinor: total, CurrencyCode: account.CurrencyCode, CurrencyScale: account.CurrencyScale}
+			if err := writeRecords(ctx, tx, actor, accountID, "account", accountID, "orders.draft.confirmed", nextVersion, at, nil, result); err != nil {
+				return MutationResult{}, err
+			}
+			return result, nil
+		})
+	return err
+}
+
+// ConfigureProductInventory is a narrow internal synthetic setup operation.
+// No route exposes it; callers need a current inventory.manage grant.
+func (service *Service) ConfigureProductInventory(ctx context.Context, token authentication.SessionToken, key, rawProductID string, expectedVersion int64, tracked bool, onHand int64) error {
+	productID, err := parseID(rawProductID)
+	if err != nil || !validKey(key) || expectedVersion < 0 || onHand < 0 {
+		return ErrInvalidCommand
+	}
+	intent := struct {
+		Key             string     `json:"key"`
+		ProductID       catalog.ID `json:"product_id"`
+		ExpectedVersion int64      `json:"expected_version"`
+		Tracked         bool       `json:"tracked"`
+		OnHand          int64      `json:"on_hand"`
+	}{key, productID, expectedVersion, tracked, onHand}
+	_, err = service.execute(ctx, token, authorization.PermissionInventoryManage, "product.inventory.configure", key, intent,
+		func(ctx context.Context, tx *sql.Tx, actor catalog.ID, at string) (MutationResult, error) {
+			var exists int
+			if err := tx.QueryRowContext(ctx, `SELECT 1 FROM products WHERE id=?`, productID).Scan(&exists); err != nil {
+				return MutationResult{}, ErrNotFound
+			}
+			var version, reserved, currentOnHand int64
+			var currentlyTracked int
+			err := tx.QueryRowContext(ctx, `SELECT version,reserved_units,on_hand_units,is_tracked FROM product_inventory_state WHERE product_id=?`, productID).Scan(&version, &reserved, &currentOnHand, &currentlyTracked)
+			var previous *InventorySnapshot
+			if errors.Is(err, sql.ErrNoRows) {
+				if expectedVersion != 0 {
+					return MutationResult{}, ErrVersionConflict
+				}
+				if _, err := tx.ExecContext(ctx, `INSERT INTO product_inventory_state(product_id,is_tracked,on_hand_units,reserved_units,version,updated_by,updated_at) VALUES(?,?,?,?,1,?,?)`, productID, boolInt(tracked), onHand, 0, actor, at); err != nil {
+					return MutationResult{}, persistenceError(ctx)
+				}
+				version = 1
+			} else if err != nil {
+				return MutationResult{}, persistenceError(ctx)
+			} else {
+				previous = &InventorySnapshot{Tracked: currentlyTracked == 1, OnHandUnits: currentOnHand, ReservedUnits: reserved, Version: version}
+				if version != expectedVersion {
+					return MutationResult{}, ErrVersionConflict
+				}
+				if !tracked && reserved > 0 {
+					return MutationResult{}, ErrInventoryReserved
+				}
+				if onHand < reserved {
+					return MutationResult{}, ErrInsufficientStock
+				}
+				if expectedVersion == math.MaxInt64 {
+					return MutationResult{}, ErrVersionExhausted
+				}
+				version++
+				if _, err := tx.ExecContext(ctx, `UPDATE product_inventory_state SET is_tracked=?,on_hand_units=?,version=?,updated_by=?,updated_at=? WHERE product_id=? AND version=?`, boolInt(tracked), onHand, version, actor, at, productID, expectedVersion); err != nil {
+					return MutationResult{}, persistenceError(ctx)
+				}
+			}
+			result := MutationResult{AccountID: productID, AccountVersion: version, Inventory: &InventorySnapshot{Tracked: tracked, OnHandUnits: onHand, ReservedUnits: reserved, Version: version}}
+			if err := writeRecords(ctx, tx, actor, productID, "product_inventory", productID, "inventory.product.configured", version, at, previous, result); err != nil {
+				return MutationResult{}, err
+			}
+			return result, nil
+		})
+	return err
+}
+
+func boolInt(value bool) int {
+	if value {
+		return 1
+	}
+	return 0
 }
 
 func (service *Service) execute(ctx context.Context, token authentication.SessionToken, permission authorization.Permission, operation, key string, intent any, apply func(context.Context, *sql.Tx, catalog.ID, string) (MutationResult, error), legacyHashes ...[32]byte) (MutationResult, error) {
@@ -477,7 +633,10 @@ func (service *Service) Reconcile(ctx context.Context, token authentication.Sess
 		return ReconciliationResult{}, ErrInvalidService
 	}
 	accountID, err := parseID(command.AccountID)
-	if err != nil || !validKey(command.Key) || command.ExpectedAccountVersion <= 0 || command.ExpectedProductVersion <= 0 || command.Quantity <= 0 {
+	if err != nil || !validKey(command.Key) || command.ExpectedAccountVersion <= 0 || command.ExpectedProductVersion < 0 || command.Quantity <= 0 {
+		return ReconciliationResult{}, ErrInvalidCommand
+	}
+	if command.ExpectedProductVersion == 0 && len(command.Selections) != 0 {
 		return ReconciliationResult{}, ErrInvalidCommand
 	}
 	productID, err := parseID(command.ProductID)
@@ -497,7 +656,10 @@ func (service *Service) Reconcile(ctx context.Context, token authentication.Sess
 	if err != nil {
 		return ReconciliationResult{}, ErrInvalidCommand
 	}
-	legacyHash := legacyAddDraftLineHash(command)
+	var legacyHash [32]byte
+	if command.ExpectedProductVersion == 0 {
+		legacyHash = legacyAddDraftLineHash(command)
+	}
 	result := ReconciliationResult{}
 	err = service.lease.Transaction(ctx, func(tx *sql.Tx) error {
 		authenticated, err := service.sessions.Validate(ctx, tx, token)
@@ -518,7 +680,7 @@ func (service *Service) Reconcile(ctx context.Context, token authentication.Sess
 		var savedHash []byte
 		var saved string
 		err = tx.QueryRowContext(ctx, `SELECT request_hash,response_json FROM idempotency_records WHERE scope=? AND idempotency_key=?`, accountScopePrefix+actor.String(), command.Key).Scan(&savedHash, &saved)
-		if errors.Is(err, sql.ErrNoRows) || (err == nil && !bytes.Equal(savedHash, currentHash[:]) && !bytes.Equal(savedHash, legacyHash[:])) {
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && !bytes.Equal(savedHash, currentHash[:]) && (legacyHash == [32]byte{} || !bytes.Equal(savedHash, legacyHash[:]))) {
 			return nil
 		}
 		if err != nil {
@@ -549,9 +711,9 @@ func requestHash(operation, key string, intent any) ([32]byte, error) {
 }
 
 func legacyAddDraftLineHash(command AddDraftLineCommand) [32]byte {
-	// v7 had no choices field. A non-empty v8 selection can never be the
-	// exact intent of a legacy record.
-	if len(command.Selections) != 0 {
+	// The v7 read-only contract explicitly has no expected product version
+	// or choices. Never erase those fields from a current request hash.
+	if command.ExpectedProductVersion != 0 || len(command.Selections) != 0 {
 		return [32]byte{}
 	}
 	accountID, _ := parseID(command.AccountID)
@@ -652,7 +814,7 @@ func readOpenAccount(ctx context.Context, tx *sql.Tx, id catalog.ID, expected in
 		return Account{}, err
 	}
 	if account.Status != "open" {
-		return Account{}, ErrNotFound
+		return Account{}, ErrAlreadyConfirmed
 	}
 	if expected <= 0 {
 		return Account{}, ErrInvalidCommand
@@ -668,7 +830,7 @@ func readOpenAccount(ctx context.Context, tx *sql.Tx, id catalog.ID, expected in
 
 func readAccount(ctx context.Context, tx *sql.Tx, id catalog.ID) (Account, error) {
 	var account Account
-	err := tx.QueryRowContext(ctx, `SELECT id,status,version,currency_code,currency_scale,opened_by,opened_at FROM order_accounts WHERE id=?`, id).Scan(&account.ID, &account.Status, &account.Version, &account.CurrencyCode, &account.CurrencyScale, &account.OpenedBy, &account.OpenedAt)
+	err := tx.QueryRowContext(ctx, `SELECT id,CASE WHEN EXISTS(SELECT 1 FROM order_confirmations c WHERE c.account_id=order_accounts.id) THEN 'confirmed' ELSE status END,version,currency_code,currency_scale,opened_by,opened_at FROM order_accounts WHERE id=?`, id).Scan(&account.ID, &account.Status, &account.Version, &account.CurrencyCode, &account.CurrencyScale, &account.OpenedBy, &account.OpenedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Account{}, ErrNotFound
 	}
@@ -881,7 +1043,11 @@ func writeRecords(ctx context.Context, tx *sql.Tx, actor, accountID catalog.ID, 
 	if err != nil {
 		return ErrPersistence
 	}
-	if _, err = tx.ExecContext(ctx, `INSERT INTO outbox_events(id,event_type,aggregate_type,aggregate_id,aggregate_version,occurred_at,payload_json) VALUES(?,?,?,?,?,?,?)`, outboxID, event, "account", accountID, version, at, string(payload)); err != nil {
+	aggregateType := "account"
+	if entityType == "product_inventory" {
+		aggregateType = "product"
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO outbox_events(id,event_type,aggregate_type,aggregate_id,aggregate_version,occurred_at,payload_json) VALUES(?,?,?,?,?,?,?)`, outboxID, event, aggregateType, accountID, version, at, string(payload)); err != nil {
 		return persistenceError(ctx)
 	}
 	return nil

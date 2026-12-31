@@ -92,7 +92,7 @@ func newOrderFixture(t *testing.T, price, freePrice int64) *orderFixture {
 				if _, err := tx.ExecContext(ctx, `INSERT INTO actors(actor_id,role_id,is_enabled) VALUES(?,?,1)`, role.actor, role.id); err != nil {
 					return err
 				}
-				for _, permission := range []authorization.Permission{authorization.PermissionOrdersDraftEdit, authorization.PermissionOrdersRead, authorization.PermissionCatalogRead, authorization.PermissionCatalogEdit, authorization.PermissionCatalogPriceModify, authorization.PermissionCatalogArchive} {
+				for _, permission := range []authorization.Permission{authorization.PermissionOrdersDraftEdit, authorization.PermissionOrdersRead, authorization.PermissionOrdersConfirm, authorization.PermissionInventoryManage, authorization.PermissionCatalogRead, authorization.PermissionCatalogEdit, authorization.PermissionCatalogPriceModify, authorization.PermissionCatalogArchive} {
 					if _, err := tx.ExecContext(ctx, `INSERT INTO role_permission_grants(role_id,permission_id) VALUES(?,?)`, role.id, string(permission)); err != nil {
 						return err
 					}
@@ -718,6 +718,8 @@ func TestV7IdempotencyResultsSurviveV8MigrationAndReconcileReadOnly(t *testing.T
 		}
 		accountID = account.ID
 		legacyAdd = AddDraftLineCommand{Key: "audit-v7-line", AccountID: account.ID.String(), ExpectedAccountVersion: 1, ProductID: fixture.productID.String(), ExpectedProductVersion: 1, Quantity: 2}
+		v7Add := legacyAdd
+		v7Add.ExpectedProductVersion = 0
 		added, err := service.AddDraftLine(ctx, tokenA, legacyAdd)
 		if err != nil {
 			return err
@@ -736,7 +738,7 @@ func TestV7IdempotencyResultsSurviveV8MigrationAndReconcileReadOnly(t *testing.T
 		if err != nil {
 			return err
 		}
-		legacyHash := legacyAddDraftLineHash(legacyAdd)
+		legacyHash := legacyAddDraftLineHash(v7Add)
 		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
 			if _, err := tx.ExecContext(ctx, `UPDATE idempotency_records SET response_json=? WHERE scope=? AND idempotency_key=?`, string(legacyOpenResponse), accountScopePrefix+orderTestActorA, "audit-v7-open"); err != nil {
 				return err
@@ -745,7 +747,7 @@ func TestV7IdempotencyResultsSurviveV8MigrationAndReconcileReadOnly(t *testing.T
 			if err != nil {
 				return err
 			}
-			for _, statement := range []string{`DROP TABLE product_choice_options`, `DROP TABLE product_choice_groups`, `ALTER TABLE order_draft_lines DROP COLUMN applied_options_json`, `PRAGMA user_version=7`} {
+			for _, statement := range []string{`DROP TABLE inventory_reservations`, `DROP TABLE order_confirmation_lines`, `DROP TABLE order_confirmations`, `DROP TABLE product_inventory_state`, `DROP TABLE product_choice_options`, `DROP TABLE product_choice_groups`, `ALTER TABLE order_draft_lines DROP COLUMN applied_options_json`, `PRAGMA user_version=7`} {
 				if _, err := tx.ExecContext(ctx, statement); err != nil {
 					return err
 				}
@@ -770,27 +772,36 @@ func TestV7IdempotencyResultsSurviveV8MigrationAndReconcileReadOnly(t *testing.T
 	fixture.withServices(t, func(ctx context.Context, lease *keycustody.StoreLease, service *Service, _ *catalogservice.SessionReader, tokenA, _ authentication.SessionToken) error {
 		var version int
 		err := lease.Transaction(ctx, func(tx *sql.Tx) error { return tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version) })
-		if err != nil || version != 8 {
+		if err != nil || version != 9 {
 			return fmt.Errorf("schema after v7->v8 migration=%d err=%v", version, err)
 		}
 		account, err := service.OpenAccount(ctx, tokenA, "audit-v7-open")
 		if err != nil || account.ID != accountID {
 			return fmt.Errorf("legacy account exact replay=%+v err=%v", account, err)
 		}
-		reconciled, err := service.Reconcile(ctx, tokenA, legacyAdd)
+		v7Add := legacyAdd
+		v7Add.ExpectedProductVersion = 0
+		reconciled, err := service.Reconcile(ctx, tokenA, v7Add)
 		if err != nil || !reconciled.Confirmed {
 			return fmt.Errorf("legacy add reconciliation=%+v err=%v", reconciled, err)
 		}
-		replayed, err := service.AddDraftLine(ctx, tokenA, legacyAdd)
-		if err != nil || replayed.AccountID != accountID || replayed.TotalMinor != 1100 || replayed.Line == nil || replayed.Line.UnitPriceMinor != 550 || replayed.Line.LineTotalMinor != 1100 {
-			return fmt.Errorf("legacy exact add replay=%+v err=%v", replayed, err)
+		if _, err := service.AddDraftLine(ctx, tokenA, v7Add); !errors.Is(err, ErrInvalidCommand) {
+			return fmt.Errorf("legacy AddDraftLine accepted a read-only v7 request: %v", err)
 		}
-		changed := legacyAdd
+		versionedMismatch := legacyAdd
+		versionedMismatch.ExpectedProductVersion = 999
+		if result, err := service.Reconcile(ctx, tokenA, versionedMismatch); err != nil || result.Confirmed {
+			return fmt.Errorf("positive current version incorrectly fell back to v7: result=%+v err=%v", result, err)
+		}
+		if _, err := service.AddDraftLine(ctx, tokenA, versionedMismatch); !errors.Is(err, ErrIdempotencyConflict) {
+			return fmt.Errorf("versioned AddDraftLine fell back to the v7 fingerprint: %v", err)
+		}
+		changed := v7Add
 		changed.Quantity = 3
-		if _, err := service.AddDraftLine(ctx, tokenA, changed); !errors.Is(err, ErrIdempotencyConflict) {
-			return fmt.Errorf("same legacy key/different intent error=%v", err)
+		if changedResult, err := service.Reconcile(ctx, tokenA, changed); err != nil || changedResult.Confirmed {
+			return fmt.Errorf("same legacy key/different intent was reconciled: result=%+v err=%v", changedResult, err)
 		}
-		missing := legacyAdd
+		missing := v7Add
 		missing.Key = "audit-v7-missing"
 		missing.ExpectedAccountVersion = 2
 		countsBefore := int64(0)
@@ -846,11 +857,11 @@ func TestV7IdempotencyResultsSurviveV8MigrationAndReconcileReadOnly(t *testing.T
 		}); err != nil {
 			return err
 		}
-		if result, err := service.Reconcile(ctx, tokenA, legacyAdd); !errors.Is(err, ErrForbidden) || result.Confirmed {
+		if result, err := service.Reconcile(ctx, tokenA, v7Add); !errors.Is(err, ErrForbidden) || result.Confirmed {
 			return fmt.Errorf("revoked permission allowed legacy result reconciliation: %+v err=%v", result, err)
 		}
 		if _, err := service.AddDraftLine(ctx, tokenA, legacyAdd); !errors.Is(err, ErrForbidden) {
-			return fmt.Errorf("revoked permission allowed legacy exact replay: %v", err)
+			return fmt.Errorf("revoked permission allowed versioned AddDraftLine: %v", err)
 		}
 		return nil
 	})
@@ -1069,11 +1080,141 @@ func triggerName(name string) string {
 	}
 }
 
-func TestConfirmationRemainsClosedUntilVariantAndInventoryPrerequisitesExist(t *testing.T) {
+func TestConfirmDraftReservesTrackedInventoryAndSnapshotsUntrackedLines(t *testing.T) {
 	fixture := newOrderFixture(t, 125, 0)
-	fixture.withServices(t, func(_ context.Context, _ *keycustody.StoreLease, service *Service, _ *catalogservice.SessionReader, token authentication.SessionToken, _ authentication.SessionToken) error {
-		if err := service.ConfirmDraft(context.Background(), token, "00000000000000000000000000000001", 1, "confirm-key"); !errors.Is(err, ErrConfirmationBlocked) {
-			return fmt.Errorf("draft confirmation error = %v", err)
+	fixture.withServices(t, func(ctx context.Context, lease *keycustody.StoreLease, service *Service, _ *catalogservice.SessionReader, token authentication.SessionToken, _ authentication.SessionToken) error {
+		account, err := service.OpenAccount(ctx, token, "confirm-open")
+		if err != nil {
+			return err
+		}
+		if _, err := service.AddDraftLine(ctx, token, AddDraftLineCommand{Key: "confirm-tracked", AccountID: string(account.ID), ExpectedAccountVersion: 1, ProductID: string(fixture.productID), ExpectedProductVersion: 1, Quantity: 2}); err != nil {
+			return err
+		}
+		if _, err := service.AddDraftLine(ctx, token, AddDraftLineCommand{Key: "confirm-untracked", AccountID: string(account.ID), ExpectedAccountVersion: 2, ProductID: string(fixture.freeID), ExpectedProductVersion: 1, Quantity: 1}); err != nil {
+			return err
+		}
+		if err := service.ConfigureProductInventory(ctx, token, "inventory-config", string(fixture.productID), 0, true, 3); err != nil {
+			return err
+		}
+		if err := service.ConfirmDraft(ctx, token, string(account.ID), 3, "confirm-key"); err != nil {
+			return err
+		}
+		if err := service.ConfirmDraft(ctx, token, string(account.ID), 3, "confirm-key"); err != nil {
+			return fmt.Errorf("exact replay: %w", err)
+		}
+		if err := service.ConfirmDraft(ctx, token, string(account.ID), 3, "confirm-another-key"); !errors.Is(err, ErrAlreadyConfirmed) {
+			return fmt.Errorf("new confirmation key error=%v", err)
+		}
+		view, err := service.ReadAccount(ctx, token, string(account.ID))
+		if err != nil || view.Account.Status != "confirmed" || view.Account.Version != 4 || view.TotalMinor != 250 {
+			return fmt.Errorf("confirmed view=%+v err=%v", view, err)
+		}
+		var onHand, reserved, reservations, snapshots int64
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			if err := tx.QueryRowContext(ctx, `SELECT on_hand_units,reserved_units FROM product_inventory_state WHERE product_id=?`, fixture.productID).Scan(&onHand, &reserved); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM inventory_reservations WHERE confirmation_account_id=?`, account.ID).Scan(&reservations); err != nil {
+				return err
+			}
+			return tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM order_confirmation_lines WHERE confirmation_account_id=?`, account.ID).Scan(&snapshots)
+		}); err != nil {
+			return err
+		}
+		if onHand != 3 || reserved != 2 || reservations != 1 || snapshots != 2 {
+			return fmt.Errorf("on hand=%d reserved=%d reservations=%d snapshots=%d", onHand, reserved, reservations, snapshots)
+		}
+		return nil
+	})
+}
+
+func TestConfirmDraftInsufficientStockRollsBackAllConfirmationEffects(t *testing.T) {
+	fixture := newOrderFixture(t, 125, 0)
+	fixture.withServices(t, func(ctx context.Context, lease *keycustody.StoreLease, service *Service, _ *catalogservice.SessionReader, token authentication.SessionToken, _ authentication.SessionToken) error {
+		account, err := service.OpenAccount(ctx, token, "stock-open")
+		if err != nil {
+			return err
+		}
+		if _, err := service.AddDraftLine(ctx, token, AddDraftLineCommand{Key: "stock-add", AccountID: string(account.ID), ExpectedAccountVersion: 1, ProductID: string(fixture.productID), ExpectedProductVersion: 1, Quantity: 2}); err != nil {
+			return err
+		}
+		if err := service.ConfigureProductInventory(ctx, token, "stock-config", string(fixture.productID), 0, true, 1); err != nil {
+			return err
+		}
+		if err := service.ConfirmDraft(ctx, token, string(account.ID), 2, "stock-confirm"); !errors.Is(err, ErrInsufficientStock) {
+			return fmt.Errorf("confirm error=%v", err)
+		}
+		var confirmations, snapshots, reservations, confirmRows int64
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM order_confirmations WHERE account_id=?`, account.ID).Scan(&confirmations); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM order_confirmation_lines WHERE confirmation_account_id=?`, account.ID).Scan(&snapshots); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM inventory_reservations WHERE confirmation_account_id=?`, account.ID).Scan(&reservations); err != nil {
+				return err
+			}
+			return tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM idempotency_records WHERE idempotency_key='stock-confirm'`).Scan(&confirmRows)
+		}); err != nil {
+			return err
+		}
+		if confirmations != 0 || snapshots != 0 || reservations != 0 || confirmRows != 0 {
+			return fmt.Errorf("partial confirmation rows: %d/%d/%d/%d", confirmations, snapshots, reservations, confirmRows)
+		}
+		return nil
+	})
+}
+
+func TestConfirmDraftConcurrentLastUnitReservesExactlyOnce(t *testing.T) {
+	fixture := newOrderFixture(t, 125, 0)
+	fixture.withServices(t, func(ctx context.Context, lease *keycustody.StoreLease, service *Service, _ *catalogservice.SessionReader, tokenA, tokenB authentication.SessionToken) error {
+		accountA, err := service.OpenAccount(ctx, tokenA, "race-confirm-open-a")
+		if err != nil {
+			return err
+		}
+		accountB, err := service.OpenAccount(ctx, tokenB, "race-confirm-open-b")
+		if err != nil {
+			return err
+		}
+		for _, item := range []struct {
+			token   authentication.SessionToken
+			account catalog.ID
+			key     string
+		}{{tokenA, accountA.ID, "race-confirm-line-a"}, {tokenB, accountB.ID, "race-confirm-line-b"}} {
+			if _, err := service.AddDraftLine(ctx, item.token, AddDraftLineCommand{Key: item.key, AccountID: item.account.String(), ExpectedAccountVersion: 1, ProductID: fixture.productID.String(), ExpectedProductVersion: 1, Quantity: 1}); err != nil {
+				return err
+			}
+		}
+		if err := service.ConfigureProductInventory(ctx, tokenA, "race-confirm-stock", fixture.productID.String(), 0, true, 1); err != nil {
+			return err
+		}
+		start := make(chan struct{})
+		results := make(chan error, 2)
+		for _, item := range []struct {
+			token   authentication.SessionToken
+			account catalog.ID
+			key     string
+		}{{tokenA, accountA.ID, "race-confirm-a"}, {tokenB, accountB.ID, "race-confirm-b"}} {
+			item := item
+			go func() { <-start; results <- service.ConfirmDraft(ctx, item.token, item.account.String(), 2, item.key) }()
+		}
+		close(start)
+		first, second := <-results, <-results
+		if !((first == nil && errors.Is(second, ErrInsufficientStock)) || (second == nil && errors.Is(first, ErrInsufficientStock))) {
+			return fmt.Errorf("concurrent confirmation results = %v, %v", first, second)
+		}
+		var reserved, confirmed int64
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			if err := tx.QueryRowContext(ctx, `SELECT reserved_units FROM product_inventory_state WHERE product_id=?`, fixture.productID).Scan(&reserved); err != nil {
+				return err
+			}
+			return tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM order_confirmations`).Scan(&confirmed)
+		}); err != nil {
+			return err
+		}
+		if reserved != 1 || confirmed != 1 {
+			return fmt.Errorf("reserved=%d confirmed=%d", reserved, confirmed)
 		}
 		return nil
 	})
