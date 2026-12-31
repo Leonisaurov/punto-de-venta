@@ -273,3 +273,9 @@ For each later decision append one compact entry:
 - The separate price decision is limited to an existing active product in the synthetic HTTPS installation. New synthetic setup explicitly grants the existing `catalog.price.modify` permission to its initial operator. No role was added. Neither ownership, ordinary edit nor read grants confer it.
 - Reuse the current-session transaction, actor-scoped request hash, optimistic version, product price persistence and before/after audit and outbox snapshots. No schema migration, historical sale rewrite, currency conversion or new transport. The UI keeps the original product version and parses decimal input as BigInt before sending minor units as text. Synthetic HTTPS requires MXN scale 2 and a supplied amount, including explicit zero.
 - Follow-up proposal within Phase 1C: expire or revoke access on an already open synthetic page and clear stale views and pending edits. Device enrollment, role administration and production remain separate decisions.
+
+## DEC-1C.7 — Live access checks for synthetic pages
+
+- Use passive server inspection and bounded polling for the synthetic HTTPS client. This does not select the Phase 1D event transport. Preserve authorization before idempotency lookup, atomic money changes and independent price permission.
+- Discard protected content, pending intents and drafts when invalidated. Ignore responses belonging to an earlier session epoch or superseded read. Keep the password and bearer out of browser storage. Explicit confirmation and cancellation now precede both archive commands.
+- Next proposed Phase 1C step under master v0.4 §11 SEC-02: bind synthetic sessions to an explicit shift and exercise the existing RevokeShiftSessions hook across simultaneous sessions, including unaffected scopes. No commercial shift accounting, role editor, LAN enrollment or production administration.
