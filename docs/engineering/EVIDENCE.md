@@ -742,3 +742,45 @@ ok   github.com/Leonisaurov/punto-de-venta/internal/orderservice  34.530s
 Firefox passed cumulative trusted-HTTPS login/catalog/logout, expiry/revocation, mobile fit, stale product/category conflict and draft-preservation regressions. This does not exercise an account/order page; there is no route or UI. Uploaded artifact `phase-1c11a-synthetic-browser-screenshots` is ID `18318083447`, 2,972,859 bytes, SHA-256 `eefe7718a129e2d8602edf9deb6c53baddc17625fd3ff51cfde07aebfb2bffdc`, not expired when checked. It contains cumulative browser regression evidence, not an account flow.
 
 A local `go mod verify` attempt did not produce a clean result because the new task-local Go module cache had missing ziphash entries. The hosted dependency-lock job passed on this exact code SHA; no dependency files changed. `git diff --check` passed. The feature branch remains unmerged; `develop` is unchanged at `e4f86fb88534b29c030242f2df8bd95c6237f668`.
+
+
+### Phase 2 choice intent and v7 idempotency compatibility — exact-SHA hosted qualification
+
+Code SHA `72d4666ffe1907a1bb16255cb6a8e64690332f81` closes the three independently reproduced regressions. An omitted optional group applies its default; an explicitly supplied empty group suppresses that default. Duplicate empty group entries fail, and an explicitly empty mandatory group returns `ErrChoiceRequired`. Every complete `product.choices.replace` requires both live `catalog.edit` and `catalog.price.modify`; tests revoke each permission independently and verify fresh mutation, exact replay and reconciliation are denied before the stored key is consulted.
+
+The catalog command's `ChoiceGroups` field now uses `omitempty`, preserving the exact v7 JSON hash shape when choices are absent. Order code computes the exact old v7 add fingerprint only as a compatibility read path. The v8 write path always saves the current fingerprint. Old committed integer amounts are parsed via exact integer tokens and returned without float conversion; read-only `Reconcile` returns the original persisted response bytes. A missing record is inconclusive and writes nothing; an altered request using the same key conflicts.
+
+The regression test uses an encrypted synthetic Vault: it persists an open account and a two-unit draft line at 550 minor units (line/account total 1100), rewrites the saved idempotency record into the actual v7 command-hash/number-JSON shape, removes only v8 schema objects and sets schema version 7, closes the vault, reopens it, and exercises the real v7→v8 migration. A new authenticated session exactly replays the old account response and order response, reconciles the legacy line, rejects changed intent, and verifies that later writes use the current fingerprint. The legacy records and response bytes are not rewritten.
+
+Focused local commands on Go 1.27.5 (Linux amd64):
+
+```text
+$ GOCACHE=/tmp/pdv-gocache GOPATH=/tmp/pdv-gopath /tmp/go/bin/go test -p=1 -parallel=1 -timeout=180s ./internal/orderservice ./internal/catalogservice ./internal/storage -count=1
+ok   github.com/Leonisaurov/punto-de-venta/internal/orderservice  6.024s
+ok   github.com/Leonisaurov/punto-de-venta/internal/catalogservice  5.088s
+ok   github.com/Leonisaurov/punto-de-venta/internal/storage  0.885s
+
+$ GOCACHE=/tmp/pdv-gocache GOPATH=/tmp/pdv-gopath /tmp/go/bin/go vet ./internal/orderservice ./internal/catalogservice ./internal/storage
+(exit status 0)
+
+$ git diff --check
+(exit status 0)
+```
+
+Exact code SHA `72d4666ffe1907a1bb16255cb6a8e64690332f81` passed:
+
+- [Application/race/Firefox run 52939748812](https://github.com/Leonisaurov/punto-de-venta/actions/runs/52939748812): 3/3 jobs (`frontend-lock`, `qualify`, `browser-e2e`). Full `go test ./...`, Linux build/smoke, Windows amd64/386 cross-builds, race test including `internal/orderservice`, and trusted-CA Firefox regression flow passed.
+- [Storage/platform run 52939753451](https://github.com/Leonisaurov/punto-de-venta/actions/runs/52939753451): 5/5 jobs (`dependency-lock`, `frontend`, Linux amd64, Windows 2025 amd64 and Windows 2025 386).
+
+Hosted race output:
+
+```text
+$ go test -race -count=1 -timeout=120s ./internal/authentication ./internal/owner ./internal/enrollment ./internal/catalogservice ./internal/orderservice
+ok   github.com/Leonisaurov/punto-de-venta/internal/authentication  3.899s
+ok   github.com/Leonisaurov/punto-de-venta/internal/owner  35.778s
+ok   github.com/Leonisaurov/punto-de-venta/internal/enrollment  1.016s
+ok   github.com/Leonisaurov/punto-de-venta/internal/catalogservice  35.105s
+ok   github.com/Leonisaurov/punto-de-venta/internal/orderservice  34.869s
+```
+
+Firefox remained cumulative trusted-HTTPS login/catalog/logout and prior session/catalog regression coverage; there is no order route or UI. Uploaded artifact `phase-1c11a-synthetic-browser-screenshots` ID `18319132151`, 2,977,255 bytes, SHA-256 `66a4581b890fd166b3b108ce7c3e0289aae6cc3bc63ad4fcb48cdb81b547c85a`, not expired when checked. It does not evidence an account/order browser flow. `ConfirmDraft` remains blocked until the reviewed INV-02 atomic reservation contract exists. No stock, kitchen, production, real-data or release qualification is implied.
