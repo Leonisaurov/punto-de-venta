@@ -21,6 +21,11 @@ The initial catalog vocabulary is deliberately limited to:
 | `catalog.edit` | Edit category or product information other than price |
 | `catalog.price.modify` | Change product base price |
 | `catalog.archive` | Archive a category or product |
+| `orders.read` | Read account and table summaries |
+| `orders.draft.edit` | Open/edit account drafts and set modality |
+| `orders.confirm` | Confirm a draft under the inventory contract |
+| `orders.table.manage` | Create, rename, and archive tables |
+| `orders.table.assign` | Assign or unassign an open account from a table |
 
 Roles are caller-defined `RoleID` values. No immutable restaurant role list or default responsibility grants are embedded in the evaluator. `Policy` copies role-grant and owner-reserved maps when built; `Principal` similarly copies user overrides. Unknown permission identifiers cannot enter a policy/principal grant set and are denied at evaluation. The zero-value policy and invalid/disabled/missing principals fail closed.
 

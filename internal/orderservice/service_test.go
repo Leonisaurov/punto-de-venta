@@ -92,7 +92,7 @@ func newOrderFixture(t *testing.T, price, freePrice int64) *orderFixture {
 				if _, err := tx.ExecContext(ctx, `INSERT INTO actors(actor_id,role_id,is_enabled) VALUES(?,?,1)`, role.actor, role.id); err != nil {
 					return err
 				}
-				for _, permission := range []authorization.Permission{authorization.PermissionOrdersDraftEdit, authorization.PermissionOrdersRead, authorization.PermissionOrdersConfirm, authorization.PermissionInventoryManage, authorization.PermissionCatalogRead, authorization.PermissionCatalogEdit, authorization.PermissionCatalogPriceModify, authorization.PermissionCatalogArchive} {
+				for _, permission := range []authorization.Permission{authorization.PermissionOrdersDraftEdit, authorization.PermissionOrdersRead, authorization.PermissionOrdersConfirm, authorization.PermissionOrdersTableManage, authorization.PermissionOrdersTableAssign, authorization.PermissionInventoryManage, authorization.PermissionCatalogRead, authorization.PermissionCatalogEdit, authorization.PermissionCatalogPriceModify, authorization.PermissionCatalogArchive} {
 					if _, err := tx.ExecContext(ctx, `INSERT INTO role_permission_grants(role_id,permission_id) VALUES(?,?)`, role.id, string(permission)); err != nil {
 						return err
 					}
@@ -747,7 +747,7 @@ func TestV7IdempotencyResultsSurviveV8MigrationAndReconcileReadOnly(t *testing.T
 			if err != nil {
 				return err
 			}
-			for _, statement := range []string{`DROP TABLE inventory_reservations`, `DROP TABLE order_confirmation_lines`, `DROP TABLE order_confirmations`, `DROP TABLE product_inventory_state`, `DROP TABLE product_choice_options`, `DROP TABLE product_choice_groups`, `ALTER TABLE order_draft_lines DROP COLUMN applied_options_json`, `ALTER TABLE order_accounts DROP COLUMN modality_code`, `PRAGMA user_version=7`} {
+			for _, statement := range []string{`DROP INDEX IF EXISTS order_accounts_table_status`, `DROP TABLE IF EXISTS dining_tables`, `ALTER TABLE order_accounts DROP COLUMN table_id`, `DROP TABLE inventory_reservations`, `DROP TABLE order_confirmation_lines`, `DROP TABLE order_confirmations`, `DROP TABLE product_inventory_state`, `DROP TABLE product_choice_options`, `DROP TABLE product_choice_groups`, `ALTER TABLE order_draft_lines DROP COLUMN applied_options_json`, `ALTER TABLE order_accounts DROP COLUMN modality_code`, `PRAGMA user_version=7`} {
 				if _, err := tx.ExecContext(ctx, statement); err != nil {
 					return err
 				}
@@ -772,7 +772,7 @@ func TestV7IdempotencyResultsSurviveV8MigrationAndReconcileReadOnly(t *testing.T
 	fixture.withServices(t, func(ctx context.Context, lease *keycustody.StoreLease, service *Service, _ *catalogservice.SessionReader, tokenA, _ authentication.SessionToken) error {
 		var version int
 		err := lease.Transaction(ctx, func(tx *sql.Tx) error { return tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version) })
-		if err != nil || version != 10 {
+		if err != nil || version != 11 {
 			return fmt.Errorf("schema after v7->v8 migration=%d err=%v", version, err)
 		}
 		account, err := service.OpenAccount(ctx, tokenA, "audit-v7-open")
@@ -1473,6 +1473,158 @@ func TestInventoryOutboxUsesIndependentAggregateAndExactReservationEvents(t *tes
 		}
 		if checkpoint != 1 || legacyRows != 2 {
 			return fmt.Errorf("legacy event compatibility checkpoint=%d untouched_v9_events=%d", checkpoint, legacyRows)
+		}
+		return nil
+	})
+}
+
+func TestModalityPersistsExactCurrentTotalAndReplay(t *testing.T) {
+	const price int64 = 9007199254741001
+	fixture := newOrderFixture(t, price, 0)
+	fixture.withServices(t, func(ctx context.Context, lease *keycustody.StoreLease, service *Service, _ *catalogservice.SessionReader, token, tokenB authentication.SessionToken) error {
+		account, err := service.OpenAccount(ctx, token, "modality-total-open")
+		if err != nil {
+			return err
+		}
+		if _, err := service.AddDraftLine(ctx, token, AddDraftLineCommand{Key: "modality-total-add", AccountID: account.ID.String(), ExpectedAccountVersion: 1, ProductID: fixture.productID.String(), ExpectedProductVersion: 1, Quantity: 2}); err != nil {
+			return err
+		}
+		command := SetAccountModalityCommand{Key: "modality-total-set", AccountID: account.ID.String(), ExpectedAccountVersion: 2, Modality: ModalityTakeaway}
+		first, err := service.SetAccountModality(ctx, token, command)
+		if err != nil {
+			return err
+		}
+		if first.TotalMinor != 2*price {
+			return fmt.Errorf("modality result total=%d want=%d", first.TotalMinor, 2*price)
+		}
+		replay, err := service.SetAccountModality(ctx, token, command)
+		if err != nil {
+			return err
+		}
+		if replay.TotalMinor != 2*price {
+			return fmt.Errorf("modality replay total=%d", replay.TotalMinor)
+		}
+		view, err := service.ReadAccount(ctx, token, account.ID.String())
+		if err != nil {
+			return err
+		}
+		if view.TotalMinor != 2*price {
+			return fmt.Errorf("read total=%d", view.TotalMinor)
+		}
+		var payload string
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			return tx.QueryRowContext(ctx, `SELECT payload_json FROM outbox_events WHERE event_type='orders.account.modality_set' AND aggregate_id=?`, account.ID).Scan(&payload)
+		}); err != nil {
+			return err
+		}
+		var wire struct {
+			Result struct {
+				Total int64 `json:"total_minor,string"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal([]byte(payload), &wire); err != nil {
+			return err
+		}
+		if wire.Result.Total != 2*price {
+			return fmt.Errorf("outbox total=%d", wire.Result.Total)
+		}
+		table, err := service.CreateTable(ctx, token, CreateTableCommand{Key: "table-create-main", Name: "Mesa 7"})
+		if err != nil {
+			return err
+		}
+		second, err := service.OpenAccount(ctx, tokenB, "table-open-second")
+		if err != nil {
+			return err
+		}
+		if _, err := service.AddDraftLine(ctx, tokenB, AddDraftLineCommand{Key: "table-zero-line", AccountID: second.ID.String(), ExpectedAccountVersion: 1, ProductID: fixture.freeID.String(), ExpectedProductVersion: 1, Quantity: 3}); err != nil {
+			return err
+		}
+		zeroCommand := SetAccountModalityCommand{Key: "table-zero-modality", AccountID: second.ID.String(), ExpectedAccountVersion: 2, Modality: ModalityCounter}
+		zeroResult, err := service.SetAccountModality(ctx, tokenB, zeroCommand)
+		if err != nil {
+			return err
+		}
+		if zeroResult.TotalMinor != 0 {
+			return fmt.Errorf("legitimate zero total=%d", zeroResult.TotalMinor)
+		}
+		zeroReplay, err := service.SetAccountModality(ctx, tokenB, zeroCommand)
+		if err != nil || zeroReplay.TotalMinor != 0 {
+			return fmt.Errorf("zero total replay=%d err=%v", zeroReplay.TotalMinor, err)
+		}
+		if _, err := service.AssignAccountTable(ctx, token, AssignAccountTableCommand{Key: "table-assign-first", AccountID: account.ID.String(), TableID: table.ID.String(), ExpectedAccountVersion: 3}); err != nil {
+			return err
+		}
+		if _, err := service.AssignAccountTable(ctx, tokenB, AssignAccountTableCommand{Key: "table-assign-second", AccountID: second.ID.String(), TableID: table.ID.String(), ExpectedAccountVersion: 3}); err != nil {
+			return err
+		}
+		view, err = service.ReadAccount(ctx, token, account.ID.String())
+		if err != nil {
+			return err
+		}
+		if view.Account.TableID == nil || *view.Account.TableID != table.ID || view.Account.Modality != ModalityTakeaway {
+			return fmt.Errorf("table assignment changed independent modality: %+v", view.Account)
+		}
+		tables, err := service.ListTables(ctx, token)
+		if err != nil {
+			return err
+		}
+		if len(tables) != 1 || tables[0].OpenAccounts != 2 {
+			return fmt.Errorf("multiple accounts on table: %+v", tables)
+		}
+		if _, err := service.ArchiveTable(ctx, token, ArchiveTableCommand{Key: "table-archive-busy", TableID: table.ID.String(), ExpectedVersion: 1}); !errors.Is(err, ErrVersionConflict) {
+			return fmt.Errorf("occupied table archive err=%v", err)
+		}
+		if _, err := service.AssignAccountTable(ctx, token, AssignAccountTableCommand{Key: "table-unassign-first", AccountID: account.ID.String(), ExpectedAccountVersion: 4}); err != nil {
+			return err
+		}
+		if _, err := service.AssignAccountTable(ctx, tokenB, AssignAccountTableCommand{Key: "table-unassign-second", AccountID: second.ID.String(), ExpectedAccountVersion: 4}); err != nil {
+			return err
+		}
+		renamed, err := service.UpdateTableName(ctx, token, UpdateTableCommand{Key: "table-rename", TableID: table.ID.String(), Name: "Terraza 2", ExpectedVersion: 1})
+		if err != nil {
+			return err
+		}
+		archived, err := service.ArchiveTable(ctx, token, ArchiveTableCommand{Key: "table-archive", TableID: table.ID.String(), ExpectedVersion: renamed.Version})
+		if err != nil {
+			return err
+		}
+		if archived.Status != "archived" {
+			return fmt.Errorf("archive status=%s", archived.Status)
+		}
+		var retained int
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			return tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM outbox_events WHERE event_type LIKE 'orders.account.table_%'`).Scan(&retained)
+		}); err != nil {
+			return err
+		}
+		if retained != 4 {
+			return fmt.Errorf("retained assignment event count=%d", retained)
+		}
+		rollbackAccount, err := service.OpenAccount(ctx, token, "modality-rollback-open")
+		if err != nil {
+			return err
+		}
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `CREATE TRIGGER modality_test_fail_outbox BEFORE INSERT ON outbox_events WHEN NEW.event_type='orders.account.modality_set' BEGIN SELECT RAISE(ABORT,'synthetic modality outbox failure'); END`)
+			return err
+		}); err != nil {
+			return err
+		}
+		if _, err := service.SetAccountModality(ctx, token, SetAccountModalityCommand{Key: "modality-rollback", AccountID: rollbackAccount.ID.String(), ExpectedAccountVersion: 1, Modality: ModalityDelivery}); err == nil {
+			return fmt.Errorf("modality outbox failure was accepted")
+		}
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `DROP TRIGGER modality_test_fail_outbox`)
+			return err
+		}); err != nil {
+			return err
+		}
+		rollbackView, err := service.ReadAccount(ctx, token, rollbackAccount.ID.String())
+		if err != nil {
+			return err
+		}
+		if rollbackView.Account.Modality != ModalityUnassigned || rollbackView.Account.Version != 1 {
+			return fmt.Errorf("failed modality mutation persisted: %+v", rollbackView.Account)
 		}
 		return nil
 	})

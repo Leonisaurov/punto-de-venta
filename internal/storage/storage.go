@@ -15,7 +15,7 @@ import (
 
 const (
 	databaseKeySize      = 32
-	currentSchemaVersion = 10
+	currentSchemaVersion = 11
 )
 
 var (
@@ -353,6 +353,9 @@ func migrate(ctx context.Context, db *sql.DB, allowUninitialized bool) error {
 		case 9:
 			statements = schemaV10Migration
 			nextVersion = 10
+		case 10:
+			statements = schemaV11Migration
+			nextVersion = 11
 		default:
 			return ErrUnsupportedSchema
 		}
@@ -684,6 +687,25 @@ var schemaV9Migration = []string{
 var schemaV10Migration = []string{
 	`ALTER TABLE order_accounts ADD COLUMN modality_code TEXT NOT NULL DEFAULT 'unassigned' CHECK (modality_code IN ('unassigned','dine_in','takeaway','counter','delivery','preorder'))`,
 	`ALTER TABLE order_confirmations ADD COLUMN modality_code TEXT NOT NULL DEFAULT 'unassigned' CHECK (modality_code IN ('unassigned','dine_in','takeaway','counter','delivery','preorder'))`,
+}
+
+// schemaV11Migration adds an independent, versioned table aggregate and the
+// current assignment pointer. Historical account/event rows are left intact.
+var schemaV11Migration = []string{
+	`CREATE TABLE dining_tables (
+		id TEXT NOT NULL PRIMARY KEY CHECK(length(id)=32),
+		display_name TEXT NOT NULL CHECK(length(trim(display_name)) BETWEEN 1 AND 80),
+		status TEXT NOT NULL CHECK(status IN ('active','archived')),
+		version INTEGER NOT NULL CHECK(version > 0),
+		created_by TEXT NOT NULL REFERENCES actors(actor_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		created_at TEXT NOT NULL,
+		updated_at TEXT NOT NULL
+	)`,
+	`CREATE UNIQUE INDEX dining_tables_active_name ON dining_tables(display_name COLLATE NOCASE) WHERE status='active'`,
+	`CREATE TRIGGER dining_tables_id_immutable BEFORE UPDATE OF id ON dining_tables BEGIN SELECT RAISE(ABORT,'table id is immutable'); END`,
+	`CREATE TRIGGER dining_tables_no_delete BEFORE DELETE ON dining_tables BEGIN SELECT RAISE(ABORT,'table history is retained'); END`,
+	`ALTER TABLE order_accounts ADD COLUMN table_id TEXT REFERENCES dining_tables(id) ON UPDATE RESTRICT ON DELETE RESTRICT`,
+	`CREATE INDEX order_accounts_table_status ON order_accounts(table_id,status,id)`,
 }
 
 func applyMigration(ctx context.Context, db *sql.DB, statements []string, nextVersion int) error {

@@ -54,14 +54,15 @@ type Service struct {
 }
 
 type Account struct {
-	ID            catalog.ID `json:"id"`
-	Status        string     `json:"status"`
-	Version       int64      `json:"version"`
-	CurrencyCode  string     `json:"currency_code"`
-	CurrencyScale uint8      `json:"currency_scale"`
-	Modality      string     `json:"modality"`
-	OpenedBy      catalog.ID `json:"opened_by"`
-	OpenedAt      string     `json:"opened_at"`
+	ID            catalog.ID  `json:"id"`
+	Status        string      `json:"status"`
+	Version       int64       `json:"version"`
+	CurrencyCode  string      `json:"currency_code"`
+	CurrencyScale uint8       `json:"currency_scale"`
+	Modality      string      `json:"modality"`
+	TableID       *catalog.ID `json:"table_id,omitempty"`
+	OpenedBy      catalog.ID  `json:"opened_by"`
+	OpenedAt      string      `json:"opened_at"`
 }
 
 // Account modalities are explicit operational intent. A table assignment is
@@ -118,6 +119,34 @@ type MutationResult struct {
 	Line           *DraftLine         `json:"line,omitempty"`
 	Account        *Account           `json:"account,omitempty"`
 	Inventory      *InventorySnapshot `json:"inventory,omitempty"`
+	Table          *DiningTable       `json:"table,omitempty"`
+}
+
+// DiningTable is an independently versioned service table. Occupancy is a
+// derived count of open accounts, never a source for account modality.
+type DiningTable struct {
+	ID           catalog.ID `json:"id"`
+	Name         string     `json:"name"`
+	Status       string     `json:"status"`
+	Version      int64      `json:"version"`
+	OpenAccounts int        `json:"open_accounts"`
+	CreatedBy    catalog.ID `json:"created_by"`
+	CreatedAt    string     `json:"created_at"`
+	UpdatedAt    string     `json:"updated_at"`
+}
+
+type CreateTableCommand struct{ Key, Name string }
+type UpdateTableCommand struct {
+	Key, TableID, Name string
+	ExpectedVersion    int64
+}
+type ArchiveTableCommand struct {
+	Key, TableID    string
+	ExpectedVersion int64
+}
+type AssignAccountTableCommand struct {
+	Key, AccountID, TableID string
+	ExpectedAccountVersion  int64
 }
 
 type InventorySnapshot struct {
@@ -269,12 +298,16 @@ func (service *Service) SetAccountModality(ctx context.Context, token authentica
 				return MutationResult{}, err
 			}
 			previous := account.Modality
+			total, err := accountTotal(ctx, tx, accountID)
+			if err != nil {
+				return MutationResult{}, err
+			}
 			if _, err := tx.ExecContext(ctx, `UPDATE order_accounts SET modality_code=?,version=version+1 WHERE id=? AND status='open' AND version=?`, command.Modality, accountID, command.ExpectedAccountVersion); err != nil {
 				return MutationResult{}, persistenceError(ctx)
 			}
 			account.Modality = command.Modality
 			account.Version++
-			result := MutationResult{AccountID: accountID, AccountVersion: account.Version, Account: &account, CurrencyCode: account.CurrencyCode, CurrencyScale: account.CurrencyScale}
+			result := MutationResult{AccountID: accountID, AccountVersion: account.Version, TotalMinor: total, Account: &account, CurrencyCode: account.CurrencyCode, CurrencyScale: account.CurrencyScale}
 			if err := writeRecords(ctx, tx, actor, accountID, "account", accountID, "orders.account.modality_set", account.Version, at, previous, result); err != nil {
 				return MutationResult{}, err
 			}
@@ -289,6 +322,241 @@ func validAccountModality(value string) bool {
 	default:
 		return false
 	}
+}
+
+// CreateTable adds a named active table under the current actor's table
+// management permission. It does not create or alter an account.
+func (service *Service) CreateTable(ctx context.Context, token authentication.SessionToken, command CreateTableCommand) (DiningTable, error) {
+	name := strings.TrimSpace(command.Name)
+	if !validKey(command.Key) || name == "" || len([]rune(name)) > 80 {
+		return DiningTable{}, ErrInvalidCommand
+	}
+	intent := struct{ Key, Name string }{command.Key, name}
+	result, err := service.execute(ctx, token, authorization.PermissionOrdersTableManage, "table.create", command.Key, intent, func(ctx context.Context, tx *sql.Tx, actor catalog.ID, at string) (MutationResult, error) {
+		id, err := catalog.NewID()
+		if err != nil {
+			return MutationResult{}, ErrIdentifierGeneration
+		}
+		_, err = tx.ExecContext(ctx, `INSERT INTO dining_tables(id,display_name,status,version,created_by,created_at,updated_at) VALUES(?,?,'active',1,?,?,?)`, id, name, actor, at, at)
+		if err != nil {
+			return MutationResult{}, persistenceError(ctx)
+		}
+		table := DiningTable{ID: id, Name: name, Status: "active", Version: 1, CreatedBy: actor, CreatedAt: at, UpdatedAt: at}
+		mutation := MutationResult{Table: &table}
+		if err := writeRecords(ctx, tx, actor, id, "dining_table", id, "orders.table.created", 1, at, nil, mutation); err != nil {
+			return MutationResult{}, err
+		}
+		return mutation, nil
+	})
+	if err != nil {
+		return DiningTable{}, err
+	}
+	if result.Table == nil {
+		return DiningTable{}, ErrPersistence
+	}
+	return *result.Table, nil
+}
+
+func (service *Service) UpdateTableName(ctx context.Context, token authentication.SessionToken, command UpdateTableCommand) (DiningTable, error) {
+	id, err := parseID(command.TableID)
+	name := strings.TrimSpace(command.Name)
+	if err != nil || !validKey(command.Key) || command.ExpectedVersion <= 0 || name == "" || len([]rune(name)) > 80 {
+		return DiningTable{}, ErrInvalidCommand
+	}
+	intent := struct {
+		Key      string
+		ID       catalog.ID
+		Name     string
+		Expected int64
+	}{command.Key, id, name, command.ExpectedVersion}
+	result, err := service.execute(ctx, token, authorization.PermissionOrdersTableManage, "table.rename", command.Key, intent, func(ctx context.Context, tx *sql.Tx, actor catalog.ID, at string) (MutationResult, error) {
+		var table DiningTable
+		if err := tx.QueryRowContext(ctx, `SELECT id,display_name,status,version,created_by,created_at,updated_at FROM dining_tables WHERE id=?`, id).Scan(&table.ID, &table.Name, &table.Status, &table.Version, &table.CreatedBy, &table.CreatedAt, &table.UpdatedAt); errors.Is(err, sql.ErrNoRows) {
+			return MutationResult{}, ErrNotFound
+		} else if err != nil {
+			return MutationResult{}, persistenceError(ctx)
+		}
+		if table.Status != "active" {
+			return MutationResult{}, ErrNotFound
+		}
+		if table.Version != command.ExpectedVersion {
+			return MutationResult{}, ErrVersionConflict
+		}
+		if table.Version == math.MaxInt64 {
+			return MutationResult{}, ErrVersionExhausted
+		}
+		previous := table
+		table.Name = name
+		table.Version++
+		table.UpdatedAt = at
+		if _, err := tx.ExecContext(ctx, `UPDATE dining_tables SET display_name=?,version=?,updated_at=? WHERE id=? AND version=? AND status='active'`, name, table.Version, at, id, command.ExpectedVersion); err != nil {
+			return MutationResult{}, persistenceError(ctx)
+		}
+		mutation := MutationResult{Table: &table}
+		if err := writeRecords(ctx, tx, actor, id, "dining_table", id, "orders.table.renamed", table.Version, at, previous, mutation); err != nil {
+			return MutationResult{}, err
+		}
+		return mutation, nil
+	})
+	if err != nil {
+		return DiningTable{}, err
+	}
+	if result.Table == nil {
+		return DiningTable{}, ErrPersistence
+	}
+	return *result.Table, nil
+}
+
+func (service *Service) ArchiveTable(ctx context.Context, token authentication.SessionToken, command ArchiveTableCommand) (DiningTable, error) {
+	id, err := parseID(command.TableID)
+	if err != nil || !validKey(command.Key) || command.ExpectedVersion <= 0 {
+		return DiningTable{}, ErrInvalidCommand
+	}
+	intent := struct {
+		Key      string
+		ID       catalog.ID
+		Expected int64
+	}{command.Key, id, command.ExpectedVersion}
+	result, err := service.execute(ctx, token, authorization.PermissionOrdersTableManage, "table.archive", command.Key, intent, func(ctx context.Context, tx *sql.Tx, actor catalog.ID, at string) (MutationResult, error) {
+		var table DiningTable
+		var occupied int
+		if err := tx.QueryRowContext(ctx, `SELECT t.id,t.display_name,t.status,t.version,t.created_by,t.created_at,t.updated_at,(SELECT count(*) FROM order_accounts a WHERE a.table_id=t.id AND a.status='open') FROM dining_tables t WHERE t.id=?`, id).Scan(&table.ID, &table.Name, &table.Status, &table.Version, &table.CreatedBy, &table.CreatedAt, &table.UpdatedAt, &occupied); errors.Is(err, sql.ErrNoRows) {
+			return MutationResult{}, ErrNotFound
+		} else if err != nil {
+			return MutationResult{}, persistenceError(ctx)
+		}
+		if table.Status != "active" {
+			return MutationResult{}, ErrNotFound
+		}
+		if table.Version != command.ExpectedVersion {
+			return MutationResult{}, ErrVersionConflict
+		}
+		if occupied > 0 {
+			return MutationResult{}, ErrVersionConflict
+		}
+		if table.Version == math.MaxInt64 {
+			return MutationResult{}, ErrVersionExhausted
+		}
+		previous := table
+		table.Status = "archived"
+		table.Version++
+		table.UpdatedAt = at
+		if _, err := tx.ExecContext(ctx, `UPDATE dining_tables SET status='archived',version=?,updated_at=? WHERE id=? AND version=?`, table.Version, at, id, command.ExpectedVersion); err != nil {
+			return MutationResult{}, persistenceError(ctx)
+		}
+		mutation := MutationResult{Table: &table}
+		if err := writeRecords(ctx, tx, actor, id, "dining_table", id, "orders.table.archived", table.Version, at, previous, mutation); err != nil {
+			return MutationResult{}, err
+		}
+		return mutation, nil
+	})
+	if err != nil {
+		return DiningTable{}, err
+	}
+	if result.Table == nil {
+		return DiningTable{}, ErrPersistence
+	}
+	return *result.Table, nil
+}
+
+// AssignAccountTable assigns or unassigns one open account. An empty TableID
+// explicitly unassigns it. The account version and assignment history change;
+// modality is untouched and several accounts may share one table.
+func (service *Service) AssignAccountTable(ctx context.Context, token authentication.SessionToken, command AssignAccountTableCommand) (MutationResult, error) {
+	accountID, err := parseID(command.AccountID)
+	if err != nil || !validKey(command.Key) || command.ExpectedAccountVersion <= 0 {
+		return MutationResult{}, ErrInvalidCommand
+	}
+	var tableID *catalog.ID
+	if command.TableID != "" {
+		parsed, parseErr := parseID(command.TableID)
+		if parseErr != nil {
+			return MutationResult{}, ErrInvalidCommand
+		}
+		tableID = &parsed
+	}
+	intent := struct {
+		Key       string
+		AccountID catalog.ID
+		TableID   *catalog.ID
+		Expected  int64
+	}{command.Key, accountID, tableID, command.ExpectedAccountVersion}
+	return service.execute(ctx, token, authorization.PermissionOrdersTableAssign, "account.table.assign", command.Key, intent, func(ctx context.Context, tx *sql.Tx, actor catalog.ID, at string) (MutationResult, error) {
+		account, err := readOpenAccount(ctx, tx, accountID, command.ExpectedAccountVersion)
+		if err != nil {
+			return MutationResult{}, err
+		}
+		previous := account.TableID
+		if tableID != nil {
+			var status string
+			if err := tx.QueryRowContext(ctx, `SELECT status FROM dining_tables WHERE id=?`, *tableID).Scan(&status); errors.Is(err, sql.ErrNoRows) {
+				return MutationResult{}, ErrNotFound
+			} else if err != nil {
+				return MutationResult{}, persistenceError(ctx)
+			}
+			if status != "active" {
+				return MutationResult{}, ErrNotFound
+			}
+		}
+		if account.Version == math.MaxInt64 {
+			return MutationResult{}, ErrVersionExhausted
+		}
+		var next any
+		if tableID != nil {
+			next = tableID.String()
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE order_accounts SET table_id=?,version=version+1 WHERE id=? AND status='open' AND version=?`, next, accountID, command.ExpectedAccountVersion); err != nil {
+			return MutationResult{}, persistenceError(ctx)
+		}
+		account.TableID = tableID
+		account.Version++
+		total, err := accountTotal(ctx, tx, accountID)
+		if err != nil {
+			return MutationResult{}, err
+		}
+		result := MutationResult{AccountID: accountID, AccountVersion: account.Version, Account: &account, TotalMinor: total, CurrencyCode: account.CurrencyCode, CurrencyScale: account.CurrencyScale}
+		if err := writeRecords(ctx, tx, actor, accountID, "account", accountID, "orders.account.table_assigned", account.Version, at, previous, result); err != nil {
+			return MutationResult{}, err
+		}
+		return result, nil
+	})
+}
+
+func (service *Service) ListTables(ctx context.Context, token authentication.SessionToken) ([]DiningTable, error) {
+	if service == nil || service.lease == nil || ctx == nil {
+		return nil, ErrInvalidService
+	}
+	var tables []DiningTable
+	err := service.lease.Transaction(ctx, func(tx *sql.Tx) error {
+		auth, err := service.sessions.Validate(ctx, tx, token)
+		if err != nil {
+			return err
+		}
+		principal, policy, err := identity.ResolveForInstallation(ctx, tx, auth.ActorID, service.lease, nil)
+		if err != nil {
+			return persistenceError(ctx)
+		}
+		if !authorization.Evaluate(policy, &principal, authorization.PermissionOrdersRead).Allowed {
+			return ErrForbidden
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT t.id,t.display_name,t.status,t.version,t.created_by,t.created_at,t.updated_at,(SELECT count(*) FROM order_accounts a WHERE a.table_id=t.id AND a.status='open') FROM dining_tables t ORDER BY t.status,t.display_name COLLATE NOCASE,t.id`)
+		if err != nil {
+			return persistenceError(ctx)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var table DiningTable
+			if err := rows.Scan(&table.ID, &table.Name, &table.Status, &table.Version, &table.CreatedBy, &table.CreatedAt, &table.UpdatedAt, &table.OpenAccounts); err != nil {
+				return persistenceError(ctx)
+			}
+			tables = append(tables, table)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	return tables, nil
 }
 
 func (service *Service) AddDraftLine(ctx context.Context, token authentication.SessionToken, command AddDraftLineCommand) (MutationResult, error) {
@@ -868,6 +1136,7 @@ func decodeMutationResult(raw string, result *MutationResult) error {
 		CurrencyScale  uint8           `json:"currency_scale"`
 		Line           json.RawMessage `json:"line"`
 		Account        *Account        `json:"account"`
+		Table          *DiningTable    `json:"table"`
 	}
 	if err := json.Unmarshal([]byte(raw), &wire); err != nil {
 		return err
@@ -884,7 +1153,7 @@ func decodeMutationResult(raw string, result *MutationResult) error {
 		// v7/v8/v9 OpenAccount idempotency results predate the modality field.
 		wire.Account.Modality = ModalityUnassigned
 	}
-	*result = MutationResult{AccountID: wire.AccountID, AccountVersion: wire.AccountVersion, TotalMinor: total, CurrencyCode: wire.CurrencyCode, CurrencyScale: wire.CurrencyScale, Line: line, Account: wire.Account}
+	*result = MutationResult{AccountID: wire.AccountID, AccountVersion: wire.AccountVersion, TotalMinor: total, CurrencyCode: wire.CurrencyCode, CurrencyScale: wire.CurrencyScale, Line: line, Account: wire.Account, Table: wire.Table}
 	return nil
 }
 
@@ -910,14 +1179,37 @@ func readOpenAccount(ctx context.Context, tx *sql.Tx, id catalog.ID, expected in
 
 func readAccount(ctx context.Context, tx *sql.Tx, id catalog.ID) (Account, error) {
 	var account Account
-	err := tx.QueryRowContext(ctx, `SELECT id,CASE WHEN EXISTS(SELECT 1 FROM order_confirmations c WHERE c.account_id=order_accounts.id) THEN 'confirmed' ELSE status END,version,currency_code,currency_scale,modality_code,opened_by,opened_at FROM order_accounts WHERE id=?`, id).Scan(&account.ID, &account.Status, &account.Version, &account.CurrencyCode, &account.CurrencyScale, &account.Modality, &account.OpenedBy, &account.OpenedAt)
+	var tableID sql.NullString
+	err := tx.QueryRowContext(ctx, `SELECT id,CASE WHEN EXISTS(SELECT 1 FROM order_confirmations c WHERE c.account_id=order_accounts.id) THEN 'confirmed' ELSE status END,version,currency_code,currency_scale,modality_code,table_id,opened_by,opened_at FROM order_accounts WHERE id=?`, id).Scan(&account.ID, &account.Status, &account.Version, &account.CurrencyCode, &account.CurrencyScale, &account.Modality, &tableID, &account.OpenedBy, &account.OpenedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Account{}, ErrNotFound
 	}
 	if err != nil {
 		return Account{}, persistenceError(ctx)
 	}
+	if tableID.Valid {
+		parsed, parseErr := catalog.ParseID(tableID.String)
+		if parseErr != nil {
+			return Account{}, ErrPersistence
+		}
+		account.TableID = &parsed
+	}
 	return account, nil
+}
+
+func accountTotal(ctx context.Context, tx *sql.Tx, accountID catalog.ID) (int64, error) {
+	lines, err := listDraftLines(ctx, tx, accountID)
+	if err != nil {
+		return 0, err
+	}
+	var total int64
+	for _, line := range lines {
+		total, err = add(total, line.LineTotalMinor)
+		if err != nil {
+			return 0, err
+		}
+	}
+	return total, nil
 }
 
 func listDraftLines(ctx context.Context, tx *sql.Tx, accountID catalog.ID) ([]DraftLine, error) {

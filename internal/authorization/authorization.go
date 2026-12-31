@@ -25,6 +25,8 @@ const (
 	PermissionOrdersRead         Permission = "orders.read"
 	PermissionOrdersDraftEdit    Permission = "orders.draft.edit"
 	PermissionOrdersConfirm      Permission = "orders.confirm"
+	PermissionOrdersTableManage  Permission = "orders.table.manage"
+	PermissionOrdersTableAssign  Permission = "orders.table.assign"
 	PermissionInventoryManage    Permission = "inventory.manage"
 )
 
@@ -237,7 +239,7 @@ func knownPermission(permission Permission) bool {
 	switch permission {
 	case PermissionCatalogRead, PermissionCatalogCreate, PermissionCatalogEdit,
 		PermissionCatalogPriceModify, PermissionCatalogArchive, PermissionOrdersRead, PermissionOrdersDraftEdit,
-		PermissionOrdersConfirm, PermissionInventoryManage:
+		PermissionOrdersConfirm, PermissionOrdersTableManage, PermissionOrdersTableAssign, PermissionInventoryManage:
 		return true
 	default:
 		return false
