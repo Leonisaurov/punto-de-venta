@@ -756,7 +756,7 @@ func (handler *syntheticHandler) reconcileOrders(w http.ResponseWriter, request 
 	for _, selection := range input.Selections {
 		selections = append(selections, orderservice.ChoiceSelection{GroupID: selection.GroupID, OptionIDs: selection.OptionIDs})
 	}
-	result, err := handler.orders.ReconcileMutation(request.Context(), token, orderservice.ReconcileCommand{Operation: input.Operation, Key: input.Key, AccountID: input.AccountID, TableID: input.TableID, Modality: input.Modality, Name: input.Name, ExpectedAccountVersion: av, ProductID: input.ProductID, ExpectedProductVersion: pv, Quantity: q, Selections: selections, LineID: input.LineID, ExpectedLineVersion: lv, LineIDs: input.LineIDs, DestinationAccountID: input.DestinationAccountID, ExpectedDestinationVersion: dv})
+	result, err := handler.orders.ReconcileMutation(request.Context(), token, orderservice.ReconcileCommand{Operation: input.Operation, Key: input.Key, AccountID: input.AccountID, SourceAccountID: input.AccountID, TableID: input.TableID, Modality: input.Modality, Name: input.Name, ExpectedAccountVersion: av, ProductID: input.ProductID, ExpectedProductVersion: pv, Quantity: q, Selections: selections, LineID: input.LineID, ExpectedLineVersion: lv, LineIDs: input.LineIDs, DestinationAccountID: input.DestinationAccountID, ExpectedDestinationVersion: dv})
 	if err != nil {
 		handler.writeOrderError(w, request, err)
 		return
