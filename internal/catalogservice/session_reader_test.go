@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strconv"
 	"sync"
@@ -283,6 +284,10 @@ func TestSessionReaderUsesLeaseTransactionAndCurrentCatalogPermission(t *testing
 		}
 		if replay, err := reader.Mutate(ctx, token, priceCmd); err != nil || string(saved) != string(replay) {
 			return errors.New("price replay failed")
+		}
+		legacyShapeReplay, err := reader.Reconcile(ctx, token, priceCmd)
+		if err != nil || legacyShapeReplay.State != ReconciliationConfirmed || string(legacyShapeReplay.Result) != string(saved) {
+			return fmt.Errorf("v7-shaped command fingerprint did not reconcile exact saved result: state=%v err=%v", legacyShapeReplay.State, err)
 		}
 		bad = priceCmd
 		bad.PriceMinor++
