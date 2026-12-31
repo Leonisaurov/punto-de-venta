@@ -472,6 +472,7 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 	await workspace.getByLabel("Cuenta seleccionada").selectOption(splitDestinationID);
 	await workspace.getByLabel("Integrar esta cuenta en").selectOption(splitIntent.account_id);
 	await workspace.getByRole("button", { name: "Integrar cuenta" }).click();
+	await page.getByText("Cambio guardado.", { exact: true }).waitFor();
 	await workspace.getByText(/3 × Agua de jamaica · MXN 142\.50/).waitFor();
 	const joinedState = await page.evaluate(async () => fetch("/api/orders", { cache: "no-store" }).then(response => response.json()));
 	assert.equal(joinedState.accounts.length, 1);
