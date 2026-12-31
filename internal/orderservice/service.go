@@ -1,0 +1,586 @@
+// Package orderservice implements the synthetic, draft-only Phase 2 account
+// boundary. It deliberately has no HTTP wiring or kitchen/inventory effects.
+package orderservice
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"math"
+	"strings"
+	"time"
+
+	"github.com/Leonisaurov/punto-de-venta/internal/authentication"
+	"github.com/Leonisaurov/punto-de-venta/internal/authorization"
+	"github.com/Leonisaurov/punto-de-venta/internal/catalog"
+	"github.com/Leonisaurov/punto-de-venta/internal/identity"
+	"github.com/Leonisaurov/punto-de-venta/internal/keycustody"
+	"github.com/Leonisaurov/punto-de-venta/internal/money"
+)
+
+var (
+	ErrInvalidService       = errors.New("orders service is invalid")
+	ErrInvalidCommand       = errors.New("order command is invalid")
+	ErrForbidden            = errors.New("order operation is not authorized")
+	ErrNotFound             = errors.New("order record was not found")
+	ErrVersionConflict      = errors.New("order version conflicts with current state")
+	ErrVersionExhausted     = errors.New("order version cannot be incremented")
+	ErrInvalidQuantity      = errors.New("order quantity must be a positive integer")
+	ErrAmountOverflow       = errors.New("order amount exceeds the supported integer range")
+	ErrCurrencyMismatch     = errors.New("order product currency does not match account currency")
+	ErrIdempotencyConflict  = errors.New("order idempotency key was used for a different command")
+	ErrConfirmationBlocked  = errors.New("draft confirmation is unavailable until variant and inventory contracts are implemented")
+	ErrIdentifierGeneration = errors.New("order identifier generation failed")
+	ErrPersistence          = errors.New("order persistence failed")
+)
+
+const accountScopePrefix = "orders/v1/actor/"
+
+// Service binds current session validation, server-resolved identity and one
+// lease-owned transaction to an explicit currency configuration.
+type Service struct {
+	lease    *keycustody.StoreLease
+	sessions *authentication.Service
+	currency money.Currency
+}
+
+type Account struct {
+	ID            catalog.ID `json:"id"`
+	Status        string     `json:"status"`
+	Version       int64      `json:"version"`
+	CurrencyCode  string     `json:"currency_code"`
+	CurrencyScale uint8      `json:"currency_scale"`
+	OpenedBy      catalog.ID `json:"opened_by"`
+	OpenedAt      string     `json:"opened_at"`
+}
+
+type DraftLine struct {
+	ID             catalog.ID `json:"id"`
+	AccountID      catalog.ID `json:"account_id"`
+	ProductID      catalog.ID `json:"product_id"`
+	ProductVersion int64      `json:"product_version"`
+	ProductName    string     `json:"product_name"`
+	Quantity       int64      `json:"quantity"`
+	UnitPriceMinor int64      `json:"unit_price_minor"`
+	CurrencyCode   string     `json:"currency_code"`
+	CurrencyScale  uint8      `json:"currency_scale"`
+	LineTotalMinor int64      `json:"line_total_minor"`
+	Version        int64      `json:"version"`
+	CreatedBy      catalog.ID `json:"created_by"`
+	UpdatedBy      catalog.ID `json:"updated_by"`
+	CreatedAt      string     `json:"created_at"`
+	UpdatedAt      string     `json:"updated_at"`
+}
+
+type MutationResult struct {
+	AccountID      catalog.ID `json:"account_id"`
+	AccountVersion int64      `json:"account_version"`
+	TotalMinor     int64      `json:"total_minor"`
+	CurrencyCode   string     `json:"currency_code"`
+	CurrencyScale  uint8      `json:"currency_scale"`
+	Line           *DraftLine `json:"line,omitempty"`
+	Account        *Account   `json:"account,omitempty"`
+}
+
+// AccountView is a permission-checked snapshot for internal callers. All
+// monetary fields remain integer minor units under the account's explicit
+// currency/scale.
+type AccountView struct {
+	Account    Account     `json:"account"`
+	Lines      []DraftLine `json:"draft_lines"`
+	TotalMinor int64       `json:"total_minor"`
+}
+
+type AddDraftLineCommand struct {
+	Key                    string
+	AccountID              string
+	ExpectedAccountVersion int64
+	ProductID              string
+	Quantity               int64
+}
+
+type UpdateDraftLineCommand struct {
+	Key                    string
+	AccountID              string
+	ExpectedAccountVersion int64
+	LineID                 string
+	ExpectedLineVersion    int64
+	Quantity               int64
+}
+
+func New(lease *keycustody.StoreLease, sessions *authentication.Service, currency money.Currency) (*Service, error) {
+	if lease == nil || sessions == nil {
+		return nil, ErrInvalidService
+	}
+	validated, err := money.NewCurrency(currency.Code(), currency.Scale())
+	if err != nil {
+		return nil, ErrInvalidService
+	}
+	return &Service{lease: lease, sessions: sessions, currency: validated}, nil
+}
+
+func (service *Service) ReadAccount(ctx context.Context, token authentication.SessionToken, rawAccountID string) (AccountView, error) {
+	if service == nil || service.lease == nil || service.sessions == nil || ctx == nil {
+		return AccountView{}, ErrInvalidService
+	}
+	accountID, err := parseID(rawAccountID)
+	if err != nil {
+		return AccountView{}, err
+	}
+	var view AccountView
+	err = service.lease.Transaction(ctx, func(tx *sql.Tx) error {
+		authenticated, err := service.sessions.Validate(ctx, tx, token)
+		if err != nil {
+			return err
+		}
+		principal, policy, err := identity.ResolveForInstallation(ctx, tx, authenticated.ActorID, service.lease, nil)
+		if err != nil {
+			return persistenceError(ctx)
+		}
+		if !authorization.Evaluate(policy, &principal, authorization.PermissionOrdersRead).Allowed {
+			return ErrForbidden
+		}
+		account, err := readAccount(ctx, tx, accountID)
+		if err != nil {
+			return err
+		}
+		lines, err := listDraftLines(ctx, tx, accountID)
+		if err != nil {
+			return err
+		}
+		var total int64
+		for _, line := range lines {
+			total, err = add(total, line.LineTotalMinor)
+			if err != nil {
+				return err
+			}
+		}
+		view = AccountView{Account: account, Lines: lines, TotalMinor: total}
+		return nil
+	})
+	if err != nil {
+		return AccountView{}, err
+	}
+	return view, nil
+}
+
+func (service *Service) OpenAccount(ctx context.Context, token authentication.SessionToken, key string) (Account, error) {
+	if !validKey(key) {
+		return Account{}, ErrInvalidCommand
+	}
+	request := struct {
+		Key string `json:"key"`
+	}{key}
+	result, err := service.execute(ctx, token, authorization.PermissionOrdersDraftEdit, "account.open", key, request,
+		func(ctx context.Context, tx *sql.Tx, actor catalog.ID, at string) (MutationResult, error) {
+			id, err := catalog.NewID()
+			if err != nil {
+				return MutationResult{}, ErrIdentifierGeneration
+			}
+			account := Account{ID: id, Status: "open", Version: 1, CurrencyCode: service.currency.Code(), CurrencyScale: service.currency.Scale(), OpenedBy: actor, OpenedAt: at}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO order_accounts(id,status,version,currency_code,currency_scale,opened_by,opened_at) VALUES(?,?,?,?,?,?,?)`, id, account.Status, account.Version, account.CurrencyCode, account.CurrencyScale, actor, at); err != nil {
+				return MutationResult{}, persistenceError(ctx)
+			}
+			result := MutationResult{AccountID: id, AccountVersion: 1, CurrencyCode: account.CurrencyCode, CurrencyScale: account.CurrencyScale, Account: &account}
+			if err := writeRecords(ctx, tx, actor, id, "account", id, "orders.account.opened", 1, at, nil, result); err != nil {
+				return MutationResult{}, err
+			}
+			return result, nil
+		})
+	if err != nil {
+		return Account{}, err
+	}
+	if result.Account == nil {
+		return Account{}, ErrPersistence
+	}
+	return *result.Account, nil
+}
+
+func (service *Service) AddDraftLine(ctx context.Context, token authentication.SessionToken, command AddDraftLineCommand) (MutationResult, error) {
+	accountID, err := parseID(command.AccountID)
+	if err != nil || !validKey(command.Key) || command.ExpectedAccountVersion <= 0 {
+		return MutationResult{}, ErrInvalidCommand
+	}
+	if command.Quantity <= 0 {
+		return MutationResult{}, ErrInvalidQuantity
+	}
+	productID, err := parseID(command.ProductID)
+	if err != nil {
+		return MutationResult{}, ErrInvalidCommand
+	}
+	request := struct {
+		Key                    string     `json:"key"`
+		AccountID              catalog.ID `json:"account_id"`
+		ExpectedAccountVersion int64      `json:"expected_account_version"`
+		ProductID              catalog.ID `json:"product_id"`
+		Quantity               int64      `json:"quantity"`
+	}{command.Key, accountID, command.ExpectedAccountVersion, productID, command.Quantity}
+	return service.execute(ctx, token, authorization.PermissionOrdersDraftEdit, "order.draft_line.add", command.Key, request,
+		func(ctx context.Context, tx *sql.Tx, actor catalog.ID, at string) (MutationResult, error) {
+			account, err := readOpenAccount(ctx, tx, accountID, command.ExpectedAccountVersion)
+			if err != nil {
+				return MutationResult{}, err
+			}
+			var productName, currencyCode string
+			var categoryActive, productActive int
+			var productVersion, priceMinor int64
+			var currencyScale uint8
+			err = tx.QueryRowContext(ctx, `SELECT p.name,p.version,p.base_price_minor,p.currency_code,p.currency_scale,p.is_active,c.is_active FROM products p JOIN categories c ON c.id=p.category_id WHERE p.id=?`, string(productID)).Scan(&productName, &productVersion, &priceMinor, &currencyCode, &currencyScale, &productActive, &categoryActive)
+			if errors.Is(err, sql.ErrNoRows) {
+				return MutationResult{}, ErrNotFound
+			}
+			if err != nil {
+				return MutationResult{}, persistenceError(ctx)
+			}
+			if productActive != 1 || categoryActive != 1 {
+				return MutationResult{}, ErrNotFound
+			}
+			if currencyCode != account.CurrencyCode || currencyScale != account.CurrencyScale {
+				return MutationResult{}, ErrCurrencyMismatch
+			}
+			lineTotal, err := multiply(priceMinor, command.Quantity)
+			if err != nil {
+				return MutationResult{}, err
+			}
+			total, err := sumLines(ctx, tx, accountID)
+			if err != nil {
+				return MutationResult{}, err
+			}
+			total, err = add(total, lineTotal)
+			if err != nil {
+				return MutationResult{}, err
+			}
+			nextVersion, err := bumpAccount(ctx, tx, accountID, command.ExpectedAccountVersion)
+			if err != nil {
+				return MutationResult{}, err
+			}
+			lineID, err := catalog.NewID()
+			if err != nil {
+				return MutationResult{}, ErrIdentifierGeneration
+			}
+			line := DraftLine{ID: lineID, AccountID: accountID, ProductID: productID, ProductVersion: productVersion, ProductName: productName, Quantity: command.Quantity, UnitPriceMinor: priceMinor, CurrencyCode: currencyCode, CurrencyScale: currencyScale, LineTotalMinor: lineTotal, Version: 1, CreatedBy: actor, UpdatedBy: actor, CreatedAt: at, UpdatedAt: at}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO order_draft_lines(id,account_id,product_id,product_version,product_name_snapshot,quantity,unit_price_minor,currency_code,currency_scale,line_total_minor,version,created_by,updated_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, line.ID, line.AccountID, line.ProductID, line.ProductVersion, line.ProductName, line.Quantity, line.UnitPriceMinor, line.CurrencyCode, line.CurrencyScale, line.LineTotalMinor, line.Version, line.CreatedBy, line.UpdatedBy, line.CreatedAt, line.UpdatedAt); err != nil {
+				return MutationResult{}, persistenceError(ctx)
+			}
+			result := MutationResult{AccountID: accountID, AccountVersion: nextVersion, TotalMinor: total, CurrencyCode: account.CurrencyCode, CurrencyScale: account.CurrencyScale, Line: &line}
+			if err := writeRecords(ctx, tx, actor, accountID, "order_draft_line", lineID, "orders.draft_line.added", nextVersion, at, nil, result); err != nil {
+				return MutationResult{}, err
+			}
+			return result, nil
+		})
+}
+
+func (service *Service) UpdateDraftLine(ctx context.Context, token authentication.SessionToken, command UpdateDraftLineCommand) (MutationResult, error) {
+	accountID, err := parseID(command.AccountID)
+	lineID, lineErr := parseID(command.LineID)
+	if err != nil || lineErr != nil || !validKey(command.Key) || command.ExpectedAccountVersion <= 0 || command.ExpectedLineVersion <= 0 {
+		return MutationResult{}, ErrInvalidCommand
+	}
+	if command.Quantity <= 0 {
+		return MutationResult{}, ErrInvalidQuantity
+	}
+	request := struct {
+		Key                    string     `json:"key"`
+		AccountID              catalog.ID `json:"account_id"`
+		ExpectedAccountVersion int64      `json:"expected_account_version"`
+		LineID                 catalog.ID `json:"line_id"`
+		ExpectedLineVersion    int64      `json:"expected_line_version"`
+		Quantity               int64      `json:"quantity"`
+	}{command.Key, accountID, command.ExpectedAccountVersion, lineID, command.ExpectedLineVersion, command.Quantity}
+	return service.execute(ctx, token, authorization.PermissionOrdersDraftEdit, "order.draft_line.update", command.Key, request,
+		func(ctx context.Context, tx *sql.Tx, actor catalog.ID, at string) (MutationResult, error) {
+			account, err := readOpenAccount(ctx, tx, accountID, command.ExpectedAccountVersion)
+			if err != nil {
+				return MutationResult{}, err
+			}
+			var previous DraftLine
+			err = tx.QueryRowContext(ctx, `SELECT id,account_id,product_id,product_version,product_name_snapshot,quantity,unit_price_minor,currency_code,currency_scale,line_total_minor,version,created_by,updated_by,created_at,updated_at FROM order_draft_lines WHERE id=? AND account_id=?`, lineID, accountID).Scan(&previous.ID, &previous.AccountID, &previous.ProductID, &previous.ProductVersion, &previous.ProductName, &previous.Quantity, &previous.UnitPriceMinor, &previous.CurrencyCode, &previous.CurrencyScale, &previous.LineTotalMinor, &previous.Version, &previous.CreatedBy, &previous.UpdatedBy, &previous.CreatedAt, &previous.UpdatedAt)
+			if errors.Is(err, sql.ErrNoRows) {
+				return MutationResult{}, ErrNotFound
+			}
+			if err != nil {
+				return MutationResult{}, persistenceError(ctx)
+			}
+			if previous.Version != command.ExpectedLineVersion {
+				return MutationResult{}, ErrVersionConflict
+			}
+			if previous.Version == math.MaxInt64 {
+				return MutationResult{}, ErrVersionExhausted
+			}
+			lineTotal, err := multiply(previous.UnitPriceMinor, command.Quantity)
+			if err != nil {
+				return MutationResult{}, err
+			}
+			total, err := sumLines(ctx, tx, accountID)
+			if err != nil {
+				return MutationResult{}, err
+			}
+			total -= previous.LineTotalMinor
+			total, err = add(total, lineTotal)
+			if err != nil {
+				return MutationResult{}, err
+			}
+			nextAccountVersion, err := bumpAccount(ctx, tx, accountID, command.ExpectedAccountVersion)
+			if err != nil {
+				return MutationResult{}, err
+			}
+			line := previous
+			line.Quantity, line.LineTotalMinor, line.Version, line.UpdatedBy, line.UpdatedAt = command.Quantity, lineTotal, previous.Version+1, actor, at
+			changed, err := tx.ExecContext(ctx, `UPDATE order_draft_lines SET quantity=?,line_total_minor=?,version=?,updated_by=?,updated_at=? WHERE id=? AND account_id=? AND version=?`, line.Quantity, line.LineTotalMinor, line.Version, line.UpdatedBy, line.UpdatedAt, line.ID, line.AccountID, previous.Version)
+			if err != nil {
+				return MutationResult{}, persistenceError(ctx)
+			}
+			rows, err := changed.RowsAffected()
+			if err != nil {
+				return MutationResult{}, persistenceError(ctx)
+			}
+			if rows != 1 {
+				return MutationResult{}, ErrVersionConflict
+			}
+			result := MutationResult{AccountID: accountID, AccountVersion: nextAccountVersion, TotalMinor: total, CurrencyCode: account.CurrencyCode, CurrencyScale: account.CurrencyScale, Line: &line}
+			if err := writeRecords(ctx, tx, actor, accountID, "order_draft_line", lineID, "orders.draft_line.updated", nextAccountVersion, at, previous, result); err != nil {
+				return MutationResult{}, err
+			}
+			return result, nil
+		})
+}
+
+// ConfirmDraft is deliberately closed in this slice. Phase 2A must resolve
+// required variants/defaults and INV-02 requires atomic reservation policy
+// before a draft can become executable or visible to a kitchen station.
+func (service *Service) ConfirmDraft(context.Context, authentication.SessionToken, string, int64, string) error {
+	return ErrConfirmationBlocked
+}
+
+func (service *Service) execute(ctx context.Context, token authentication.SessionToken, permission authorization.Permission, operation, key string, intent any, apply func(context.Context, *sql.Tx, catalog.ID, string) (MutationResult, error)) (MutationResult, error) {
+	if service == nil || service.lease == nil || service.sessions == nil || ctx == nil {
+		return MutationResult{}, ErrInvalidService
+	}
+	if !validKey(key) || apply == nil {
+		return MutationResult{}, ErrInvalidCommand
+	}
+	encoded, err := json.Marshal(struct {
+		Operation string `json:"operation"`
+		Key       string `json:"key"`
+		Intent    any    `json:"intent"`
+	}{operation, key, intent})
+	if err != nil {
+		return MutationResult{}, ErrInvalidCommand
+	}
+	hash := sha256.Sum256(encoded)
+	var result MutationResult
+	err = service.lease.Transaction(ctx, func(tx *sql.Tx) error {
+		authenticated, err := service.sessions.Validate(ctx, tx, token)
+		if err != nil {
+			return err
+		}
+		principal, policy, err := identity.ResolveForInstallation(ctx, tx, authenticated.ActorID, service.lease, nil)
+		if err != nil {
+			return persistenceError(ctx)
+		}
+		if !authorization.Evaluate(policy, &principal, permission).Allowed {
+			return ErrForbidden
+		}
+		actor, err := catalog.ParseID(string(principal.UserID()))
+		if err != nil {
+			return ErrForbidden
+		}
+		scope := accountScopePrefix + actor.String()
+		var previous []byte
+		var saved string
+		err = tx.QueryRowContext(ctx, `SELECT request_hash,response_json FROM idempotency_records WHERE scope=? AND idempotency_key=?`, scope, key).Scan(&previous, &saved)
+		if err == nil {
+			if !bytes.Equal(previous, hash[:]) {
+				return ErrIdempotencyConflict
+			}
+			if !json.Valid([]byte(saved)) || json.Unmarshal([]byte(saved), &result) != nil {
+				return ErrPersistence
+			}
+			return nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return persistenceError(ctx)
+		}
+		at := time.Now().UTC().Format(time.RFC3339Nano)
+		result, err = apply(ctx, tx, actor, at)
+		if err != nil {
+			return err
+		}
+		response, err := json.Marshal(result)
+		if err != nil {
+			return ErrPersistence
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO idempotency_records(scope,idempotency_key,request_hash,response_json,created_at) VALUES(?,?,?,?,?)`, scope, key, hash[:], string(response), at); err != nil {
+			return persistenceError(ctx)
+		}
+		return nil
+	})
+	if err != nil {
+		return MutationResult{}, err
+	}
+	return result, nil
+}
+
+func readOpenAccount(ctx context.Context, tx *sql.Tx, id catalog.ID, expected int64) (Account, error) {
+	account, err := readAccount(ctx, tx, id)
+	if err != nil {
+		return Account{}, err
+	}
+	if account.Status != "open" {
+		return Account{}, ErrNotFound
+	}
+	if expected <= 0 {
+		return Account{}, ErrInvalidCommand
+	}
+	if account.Version != expected {
+		return Account{}, ErrVersionConflict
+	}
+	if account.Version == math.MaxInt64 {
+		return Account{}, ErrVersionExhausted
+	}
+	return account, nil
+}
+
+func readAccount(ctx context.Context, tx *sql.Tx, id catalog.ID) (Account, error) {
+	var account Account
+	err := tx.QueryRowContext(ctx, `SELECT id,status,version,currency_code,currency_scale,opened_by,opened_at FROM order_accounts WHERE id=?`, id).Scan(&account.ID, &account.Status, &account.Version, &account.CurrencyCode, &account.CurrencyScale, &account.OpenedBy, &account.OpenedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return Account{}, ErrNotFound
+	}
+	if err != nil {
+		return Account{}, persistenceError(ctx)
+	}
+	return account, nil
+}
+
+func listDraftLines(ctx context.Context, tx *sql.Tx, accountID catalog.ID) ([]DraftLine, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT id,account_id,product_id,product_version,product_name_snapshot,quantity,unit_price_minor,currency_code,currency_scale,line_total_minor,version,created_by,updated_by,created_at,updated_at FROM order_draft_lines WHERE account_id=? ORDER BY created_at,id`, accountID)
+	if err != nil {
+		return nil, persistenceError(ctx)
+	}
+	defer rows.Close()
+	var lines []DraftLine
+	for rows.Next() {
+		var line DraftLine
+		if err := rows.Scan(&line.ID, &line.AccountID, &line.ProductID, &line.ProductVersion, &line.ProductName, &line.Quantity, &line.UnitPriceMinor, &line.CurrencyCode, &line.CurrencyScale, &line.LineTotalMinor, &line.Version, &line.CreatedBy, &line.UpdatedBy, &line.CreatedAt, &line.UpdatedAt); err != nil {
+			return nil, persistenceError(ctx)
+		}
+		lines = append(lines, line)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, persistenceError(ctx)
+	}
+	return lines, nil
+}
+
+func bumpAccount(ctx context.Context, tx *sql.Tx, id catalog.ID, expected int64) (int64, error) {
+	changed, err := tx.ExecContext(ctx, `UPDATE order_accounts SET version=version+1 WHERE id=? AND status='open' AND version=?`, id, expected)
+	if err != nil {
+		return 0, persistenceError(ctx)
+	}
+	rows, err := changed.RowsAffected()
+	if err != nil {
+		return 0, persistenceError(ctx)
+	}
+	if rows != 1 {
+		return 0, ErrVersionConflict
+	}
+	return expected + 1, nil
+}
+
+func sumLines(ctx context.Context, tx *sql.Tx, accountID catalog.ID) (int64, error) {
+	rows, err := tx.QueryContext(ctx, `SELECT line_total_minor FROM order_draft_lines WHERE account_id=?`, accountID)
+	if err != nil {
+		return 0, persistenceError(ctx)
+	}
+	defer rows.Close()
+	var total int64
+	for rows.Next() {
+		var amount int64
+		if err := rows.Scan(&amount); err != nil {
+			return 0, persistenceError(ctx)
+		}
+		next, e := add(total, amount)
+		if e != nil {
+			return 0, e
+		}
+		total = next
+	}
+	if err := rows.Err(); err != nil {
+		return 0, persistenceError(ctx)
+	}
+	return total, nil
+}
+
+func writeRecords(ctx context.Context, tx *sql.Tx, actor, accountID catalog.ID, entityType string, entityID catalog.ID, event string, version int64, at string, previous any, result MutationResult) error {
+	details, err := json.Marshal(struct {
+		Previous any            `json:"previous,omitempty"`
+		Result   MutationResult `json:"result"`
+	}{previous, result})
+	if err != nil {
+		return ErrPersistence
+	}
+	auditID, err := catalog.NewID()
+	if err != nil {
+		return ErrIdentifierGeneration
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO audit_records(id,actor_id,action,entity_type,entity_id,occurred_at,details_json) VALUES(?,?,?,?,?,?,?)`, auditID, actor, event, entityType, entityID, at, string(details)); err != nil {
+		return persistenceError(ctx)
+	}
+	outboxID, err := catalog.NewID()
+	if err != nil {
+		return ErrIdentifierGeneration
+	}
+	payload, err := json.Marshal(struct {
+		ActorID catalog.ID     `json:"actor_id"`
+		Result  MutationResult `json:"result"`
+	}{actor, result})
+	if err != nil {
+		return ErrPersistence
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO outbox_events(id,event_type,aggregate_type,aggregate_id,aggregate_version,occurred_at,payload_json) VALUES(?,?,?,?,?,?,?)`, outboxID, event, "account", accountID, version, at, string(payload)); err != nil {
+		return persistenceError(ctx)
+	}
+	return nil
+}
+
+func multiply(unit, quantity int64) (int64, error) {
+	if unit < 0 || quantity <= 0 {
+		return 0, ErrInvalidQuantity
+	}
+	if unit != 0 && quantity > math.MaxInt64/unit {
+		return 0, ErrAmountOverflow
+	}
+	return unit * quantity, nil
+}
+
+func add(left, right int64) (int64, error) {
+	if left < 0 || right < 0 || left > math.MaxInt64-right {
+		return 0, ErrAmountOverflow
+	}
+	return left + right, nil
+}
+
+func parseID(value string) (catalog.ID, error) {
+	id, err := catalog.ParseID(value)
+	if err != nil {
+		return "", ErrInvalidCommand
+	}
+	return id, nil
+}
+
+func validKey(value string) bool {
+	return value != "" && strings.TrimSpace(value) == value && !strings.ContainsRune(value, '\x00')
+}
+
+func persistenceError(ctx context.Context) error {
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+	}
+	return ErrPersistence
+}

@@ -15,7 +15,7 @@ import (
 
 const (
 	databaseKeySize      = 32
-	currentSchemaVersion = 6
+	currentSchemaVersion = 7
 )
 
 var (
@@ -341,6 +341,9 @@ func migrate(ctx context.Context, db *sql.DB, allowUninitialized bool) error {
 		case 5:
 			statements = schemaV6Migration
 			nextVersion = 6
+		case 6:
+			statements = schemaV7Migration
+			nextVersion = 7
 		default:
 			return ErrUnsupportedSchema
 		}
@@ -527,6 +530,48 @@ var schemaV6Migration = []string{
 		BEGIN SELECT RAISE(ABORT, 'installation owner binding is immutable'); END`,
 	`CREATE TRIGGER installation_owner_bindings_no_delete BEFORE DELETE ON installation_owner_bindings
 		BEGIN SELECT RAISE(ABORT, 'installation owner binding is retained'); END`,
+}
+
+// schemaV7Migration adds an intentionally draft-only ordering foundation.
+// Confirmation, table/modality assignment, variants, modifiers, and inventory
+// reservation stay out until their dependent Phase 2 contracts are present.
+var schemaV7Migration = []string{
+	`CREATE TABLE order_accounts (
+		id TEXT NOT NULL PRIMARY KEY CHECK (typeof(id) = 'text' AND length(id) = 32 AND id NOT GLOB '*[^0-9a-f]*'),
+		status TEXT NOT NULL CHECK (typeof(status) = 'text' AND status = 'open'),
+		version INTEGER NOT NULL CHECK (typeof(version) = 'integer' AND version > 0),
+		currency_code TEXT NOT NULL CHECK (typeof(currency_code) = 'text' AND length(currency_code) = 3 AND currency_code GLOB '[A-Z][A-Z][A-Z]'),
+		currency_scale INTEGER NOT NULL CHECK (typeof(currency_scale) = 'integer' AND currency_scale BETWEEN 0 AND 18),
+		opened_by TEXT NOT NULL REFERENCES actors(actor_id) ON UPDATE RESTRICT ON DELETE RESTRICT CHECK (typeof(opened_by) = 'text' AND length(opened_by) = 32 AND opened_by NOT GLOB '*[^0-9a-f]*'),
+		opened_at TEXT NOT NULL CHECK (length(trim(opened_at)) > 0)
+	)`,
+	`CREATE INDEX order_accounts_status_opened ON order_accounts(status, opened_at, id)`,
+	`CREATE TRIGGER order_accounts_id_immutable BEFORE UPDATE OF id ON order_accounts
+		WHEN NEW.id <> OLD.id BEGIN SELECT RAISE(ABORT, 'account id is immutable'); END`,
+	`CREATE TRIGGER order_accounts_no_delete BEFORE DELETE ON order_accounts
+		BEGIN SELECT RAISE(ABORT, 'account history is retained'); END`,
+	`CREATE TABLE order_draft_lines (
+		id TEXT NOT NULL PRIMARY KEY CHECK (typeof(id) = 'text' AND length(id) = 32 AND id NOT GLOB '*[^0-9a-f]*'),
+		account_id TEXT NOT NULL REFERENCES order_accounts(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		product_id TEXT NOT NULL REFERENCES products(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		product_version INTEGER NOT NULL CHECK (typeof(product_version) = 'integer' AND product_version > 0),
+		product_name_snapshot TEXT NOT NULL CHECK (typeof(product_name_snapshot) = 'text' AND length(trim(product_name_snapshot)) > 0),
+		quantity INTEGER NOT NULL CHECK (typeof(quantity) = 'integer' AND quantity > 0),
+		unit_price_minor INTEGER NOT NULL CHECK (typeof(unit_price_minor) = 'integer' AND unit_price_minor >= 0),
+		currency_code TEXT NOT NULL CHECK (typeof(currency_code) = 'text' AND length(currency_code) = 3 AND currency_code GLOB '[A-Z][A-Z][A-Z]'),
+		currency_scale INTEGER NOT NULL CHECK (typeof(currency_scale) = 'integer' AND currency_scale BETWEEN 0 AND 18),
+		line_total_minor INTEGER NOT NULL CHECK (typeof(line_total_minor) = 'integer' AND line_total_minor >= 0),
+		version INTEGER NOT NULL CHECK (typeof(version) = 'integer' AND version > 0),
+		created_by TEXT NOT NULL REFERENCES actors(actor_id) ON UPDATE RESTRICT ON DELETE RESTRICT CHECK (typeof(created_by) = 'text' AND length(created_by) = 32 AND created_by NOT GLOB '*[^0-9a-f]*'),
+		updated_by TEXT NOT NULL REFERENCES actors(actor_id) ON UPDATE RESTRICT ON DELETE RESTRICT CHECK (typeof(updated_by) = 'text' AND length(updated_by) = 32 AND updated_by NOT GLOB '*[^0-9a-f]*'),
+		created_at TEXT NOT NULL CHECK (length(trim(created_at)) > 0),
+		updated_at TEXT NOT NULL CHECK (length(trim(updated_at)) > 0)
+	)`,
+	`CREATE INDEX order_draft_lines_account ON order_draft_lines(account_id, created_at, id)`,
+	`CREATE TRIGGER order_draft_lines_id_immutable BEFORE UPDATE OF id ON order_draft_lines
+		WHEN NEW.id <> OLD.id BEGIN SELECT RAISE(ABORT, 'draft line id is immutable'); END`,
+	`CREATE TRIGGER order_draft_lines_no_delete BEFORE DELETE ON order_draft_lines
+		BEGIN SELECT RAISE(ABORT, 'draft line history is retained'); END`,
 }
 
 func applyMigration(ctx context.Context, db *sql.DB, statements []string, nextVersion int) error {

@@ -18,6 +18,7 @@ on:
       - 'internal/authorization/**'
       - 'internal/catalog/**'
       - 'internal/catalogservice/**'
+      - 'internal/orderservice/**'
       - 'internal/identity/**'
       - 'internal/credential/**'
       - 'internal/money/**'
@@ -48,6 +49,7 @@ on:
       - 'internal/authorization/**'
       - 'internal/catalog/**'
       - 'internal/catalogservice/**'
+      - 'internal/orderservice/**'
       - 'internal/identity/**'
       - 'internal/credential/**'
       - 'internal/money/**'
@@ -90,7 +92,7 @@ jobs:
              go mod tidy -diff > "$RUNNER_TEMP/go-mod-tidy.diff" 2>&1 && \
              go list -m all > "$RUNNER_TEMP/module-versions.txt" && \
              diff -q docs/engineering/storage-module-versions.txt "$RUNNER_TEMP/module-versions.txt" >/dev/null && \
-             go run github.com/google/go-licenses@v1.6.0 report ./internal/storage ./internal/authorization ./internal/catalog ./internal/catalogservice ./internal/identity ./internal/credential ./internal/money ./internal/keyenvelope ./internal/keycustody ./internal/backup ./internal/localtls ./internal/server ./internal/owner ./cmd/punto > "$RUNNER_TEMP/storage-third-party-licenses.csv" 2> "$RUNNER_TEMP/go-licenses.stderr" && \
+             go run github.com/google/go-licenses@v1.6.0 report ./internal/storage ./internal/authorization ./internal/catalog ./internal/catalogservice ./internal/orderservice ./internal/identity ./internal/credential ./internal/money ./internal/keyenvelope ./internal/keycustody ./internal/backup ./internal/localtls ./internal/server ./internal/owner ./cmd/punto > "$RUNNER_TEMP/storage-third-party-licenses.csv" 2> "$RUNNER_TEMP/go-licenses.stderr" && \
              diff -q docs/engineering/storage-third-party-licenses.csv "$RUNNER_TEMP/storage-third-party-licenses.csv" >/dev/null; then
             echo 'locked=true' >> "$GITHUB_OUTPUT"
           else
@@ -103,13 +105,13 @@ jobs:
           go mod tidy
           go mod verify
           go list -m all > docs/engineering/storage-module-versions.txt
-          go list -deps -f '{{.ImportPath}}' ./internal/storage ./internal/authorization ./internal/catalog ./internal/catalogservice ./internal/identity ./internal/credential ./internal/money ./internal/keyenvelope ./internal/keycustody ./internal/backup ./internal/localtls ./internal/server ./internal/owner ./cmd/punto > "$RUNNER_TEMP/linked-packages.txt"
+          go list -deps -f '{{.ImportPath}}' ./internal/storage ./internal/authorization ./internal/catalog ./internal/catalogservice ./internal/orderservice ./internal/identity ./internal/credential ./internal/money ./internal/keyenvelope ./internal/keycustody ./internal/backup ./internal/localtls ./internal/server ./internal/owner ./cmd/punto > "$RUNNER_TEMP/linked-packages.txt"
           if grep -Fxq 'github.com/ncruces/go-sqlite3-wasm/v6/parser' "$RUNNER_TEMP/linked-packages.txt"; then
             echo 'Optional create-table parser unexpectedly appears in the storage package graph.' >&2
             exit 1
           fi
           echo 'Optional create-table parser is absent from the storage package graph.'
-          go run github.com/google/go-licenses@v1.6.0 report ./internal/storage ./internal/authorization ./internal/catalog ./internal/catalogservice ./internal/identity ./internal/credential ./internal/money ./internal/keyenvelope ./internal/keycustody ./internal/backup ./internal/localtls ./internal/server ./internal/owner ./cmd/punto > docs/engineering/storage-third-party-licenses.csv
+          go run github.com/google/go-licenses@v1.6.0 report ./internal/storage ./internal/authorization ./internal/catalog ./internal/catalogservice ./internal/orderservice ./internal/identity ./internal/credential ./internal/money ./internal/keyenvelope ./internal/keycustody ./internal/backup ./internal/localtls ./internal/server ./internal/owner ./cmd/punto > docs/engineering/storage-third-party-licenses.csv
           test -s docs/engineering/storage-third-party-licenses.csv || { echo 'Storage dependency license inventory is empty.' >&2; exit 1; }
           awk -F, '$NF == "Unknown" && $1 != "github.com/Leonisaurov/punto-de-venta" && $1 != "github.com/ncruces/go-sqlite3-wasm/v6" { print "Unreviewed unknown license: " $1 > "/dev/stderr"; unknown = 1 } END { exit unknown }' docs/engineering/storage-third-party-licenses.csv
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -133,13 +135,13 @@ jobs:
         shell: bash
         run: |
           go mod verify
-          go list -deps -f '{{.ImportPath}}' ./internal/storage ./internal/authorization ./internal/catalog ./internal/catalogservice ./internal/identity ./internal/credential ./internal/money ./internal/keyenvelope ./internal/keycustody ./internal/backup ./internal/localtls ./internal/server ./internal/owner ./cmd/punto > "$RUNNER_TEMP/linked-packages.txt"
+          go list -deps -f '{{.ImportPath}}' ./internal/storage ./internal/authorization ./internal/catalog ./internal/catalogservice ./internal/orderservice ./internal/identity ./internal/credential ./internal/money ./internal/keyenvelope ./internal/keycustody ./internal/backup ./internal/localtls ./internal/server ./internal/owner ./cmd/punto > "$RUNNER_TEMP/linked-packages.txt"
           if grep -Fxq 'github.com/ncruces/go-sqlite3-wasm/v6/parser' "$RUNNER_TEMP/linked-packages.txt"; then
             echo 'Optional create-table parser unexpectedly appears in the storage package graph.' >&2
             exit 1
           fi
           echo 'Optional create-table parser is absent from the storage package graph.'
-          go run github.com/google/go-licenses@v1.6.0 report ./internal/storage ./internal/authorization ./internal/catalog ./internal/catalogservice ./internal/identity ./internal/credential ./internal/money ./internal/keyenvelope ./internal/keycustody ./internal/backup ./internal/localtls ./internal/server ./internal/owner ./cmd/punto > "$RUNNER_TEMP/storage-third-party-licenses.csv"
+          go run github.com/google/go-licenses@v1.6.0 report ./internal/storage ./internal/authorization ./internal/catalog ./internal/catalogservice ./internal/orderservice ./internal/identity ./internal/credential ./internal/money ./internal/keyenvelope ./internal/keycustody ./internal/backup ./internal/localtls ./internal/server ./internal/owner ./cmd/punto > "$RUNNER_TEMP/storage-third-party-licenses.csv"
           awk -F, '$NF == "Unknown" && $1 != "github.com/Leonisaurov/punto-de-venta" && $1 != "github.com/ncruces/go-sqlite3-wasm/v6" { print "Unreviewed unknown license: " $1 > "/dev/stderr"; unknown = 1 } END { exit unknown }' "$RUNNER_TEMP/storage-third-party-licenses.csv"
           diff -u docs/engineering/storage-third-party-licenses.csv "$RUNNER_TEMP/storage-third-party-licenses.csv"
           echo '### Phase 1C.4 synthetic application, owner, TLS, credentials, identity, catalog, and storage dependency lock and package graph' >> "$GITHUB_STEP_SUMMARY"
@@ -207,7 +209,7 @@ jobs:
         shell: bash
         run: |
           go env GOOS GOARCH CGO_ENABLED
-          go list -deps -test -f '{{if .Module}}{{.ImportPath}} {{.Module.Path}}@{{.Module.Version}}{{end}}' ./internal/storage ./internal/enrollment ./internal/authorization ./internal/catalog ./internal/catalogservice ./internal/identity ./internal/credential ./internal/money ./internal/keyenvelope ./internal/keycustody ./internal/backup ./internal/localtls ./internal/server ./internal/owner ./cmd/punto | sed '/^$/d' | sort -u > "$RUNNER_TEMP/storage-package-graph.txt"
+          go list -deps -test -f '{{if .Module}}{{.ImportPath}} {{.Module.Path}}@{{.Module.Version}}{{end}}' ./internal/storage ./internal/enrollment ./internal/authorization ./internal/catalog ./internal/catalogservice ./internal/orderservice ./internal/identity ./internal/credential ./internal/money ./internal/keyenvelope ./internal/keycustody ./internal/backup ./internal/localtls ./internal/server ./internal/owner ./cmd/punto | sed '/^$/d' | sort -u > "$RUNNER_TEMP/storage-package-graph.txt"
           if grep -Eq '^github.com/ncruces/go-sqlite3-wasm/v6/parser([[:space:]]|$)' "$RUNNER_TEMP/storage-package-graph.txt"; then
             echo 'Optional create-table parser unexpectedly appears in the storage test graph.' >&2
             exit 1

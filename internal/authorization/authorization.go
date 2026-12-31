@@ -22,6 +22,8 @@ const (
 	PermissionCatalogEdit        Permission = "catalog.edit"
 	PermissionCatalogPriceModify Permission = "catalog.price.modify"
 	PermissionCatalogArchive     Permission = "catalog.archive"
+	PermissionOrdersRead         Permission = "orders.read"
+	PermissionOrdersDraftEdit    Permission = "orders.draft.edit"
 )
 
 type ActorState uint8
@@ -232,7 +234,7 @@ func Evaluate(policy Policy, principal *Principal, permission Permission) Decisi
 func knownPermission(permission Permission) bool {
 	switch permission {
 	case PermissionCatalogRead, PermissionCatalogCreate, PermissionCatalogEdit,
-		PermissionCatalogPriceModify, PermissionCatalogArchive:
+		PermissionCatalogPriceModify, PermissionCatalogArchive, PermissionOrdersRead, PermissionOrdersDraftEdit:
 		return true
 	default:
 		return false
