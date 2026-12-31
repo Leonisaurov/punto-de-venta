@@ -20,6 +20,8 @@ import (
 	"github.com/Leonisaurov/punto-de-venta/internal/identity"
 	"github.com/Leonisaurov/punto-de-venta/internal/keycustody"
 	"github.com/Leonisaurov/punto-de-venta/internal/localtls"
+	"github.com/Leonisaurov/punto-de-venta/internal/money"
+	"github.com/Leonisaurov/punto-de-venta/internal/orderservice"
 	"github.com/Leonisaurov/punto-de-venta/internal/owner"
 )
 
@@ -312,9 +314,17 @@ func (application *Application) serveSynthetic(ctx context.Context, onReady func
 		if err != nil {
 			return err
 		}
+		currency, err := money.NewCurrency("MXN", 2)
+		if err != nil {
+			return err
+		}
+		orders, err := orderservice.New(lease, sessions, currency)
+		if err != nil {
+			return err
+		}
 		host := listener.Addr().String()
 		handler, err := httpapi.NewSyntheticHandler(httpapi.SyntheticConfig{
-			ExpectedHost: host, Transactions: lease, Sessions: sessions, Catalog: reader,
+			ExpectedHost: host, Transactions: lease, Sessions: sessions, Catalog: reader, Orders: orders,
 			FixtureShiftScopes: fixtureHooks.shiftScopes,
 			SessionPolicy: authentication.SessionOptions{
 				AbsoluteLifetime: authConfig.MaxAbsoluteLifetime, InactivityLifetime: authConfig.MaxInactivityLifetime,
@@ -348,6 +358,9 @@ func seedSyntheticIdentity(ctx context.Context, vault *keycustody.Vault, actorID
 				authorization.PermissionCatalogEdit,
 				authorization.PermissionCatalogPriceModify,
 				authorization.PermissionCatalogArchive,
+				authorization.PermissionOrdersRead,
+				authorization.PermissionOrdersDraftEdit,
+				authorization.PermissionOrdersTableAssign,
 			} {
 				if _, err := tx.ExecContext(ctx, `INSERT INTO role_permission_grants (role_id, permission_id) VALUES (?, ?)`, roleID, string(permission)); err != nil {
 					return err

@@ -164,7 +164,7 @@ jobs:
           cache: false
       - name: Build temporary synthetic browser fixture
         run: go build -tags browserfixture -trimpath -o "$RUNNER_TEMP/pvd-synthetic-browser-fixture" ./tools/ci-synthetic-browser
-      - name: Verify the browser login, authorized catalog, and logout flow
+      - name: Verify protected catalog and account workflows in trusted Firefox
         working-directory: internal/webui
         env:
           PVD_SYNTHETIC_FIXTURE_BINARY: ${{ runner.temp }}/pvd-synthetic-browser-fixture
@@ -174,7 +174,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: phase-1c11a-synthetic-browser-screenshots
+          name: phase-2-orders-synthetic-browser-screenshots
           path: ${{ runner.temp }}/pvd-synthetic-browser-screenshots
           if-no-files-found: warn
           retention-days: 1

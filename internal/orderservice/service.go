@@ -1,5 +1,6 @@
 // Package orderservice implements the synthetic, draft-only Phase 2 account
-// boundary. It deliberately has no HTTP wiring or kitchen/inventory effects.
+// boundary. HTTPS wiring is restricted to the synthetic app; no kitchen or
+// payment effects are exposed.
 package orderservice
 
 import (
@@ -163,6 +164,7 @@ type AccountView struct {
 	Account    Account     `json:"account"`
 	Lines      []DraftLine `json:"draft_lines"`
 	TotalMinor int64       `json:"total_minor,string"`
+	Confirmed  bool        `json:"confirmed"`
 }
 
 type AddDraftLineCommand struct {
@@ -236,7 +238,11 @@ func (service *Service) ReadAccount(ctx context.Context, token authentication.Se
 				return err
 			}
 		}
-		view = AccountView{Account: account, Lines: lines, TotalMinor: total}
+		var confirmed bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM order_confirmations WHERE account_id=?)`, accountID).Scan(&confirmed); err != nil {
+			return persistenceError(ctx)
+		}
+		view = AccountView{Account: account, Lines: lines, TotalMinor: total, Confirmed: confirmed}
 		return nil
 	})
 	if err != nil {

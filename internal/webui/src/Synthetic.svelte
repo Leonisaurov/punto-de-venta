@@ -1,5 +1,7 @@
 <script lang="ts">
 	import { onMount, tick } from "svelte";
+	import OrdersWorkspace from "./OrdersWorkspace.svelte";
+	import type { OrdersClientContext } from "./pending-orders";
 
 	type Category = { id: string; name: string; active: boolean; version: string };
 	type Product = {
@@ -12,7 +14,7 @@
 		version: string;
 	};
 	type Catalog = { categories: Category[]; products: Product[]; permissions: string[] };
-	type SessionResponse = { authenticated: true; csrf_token: string };
+	type SessionResponse = { authenticated: true; csrf_token: string; client_context?: OrdersClientContext };
 	type SessionLimits = { absolute_seconds: number; inactivity_seconds: number };
 	type CSRFResponse = { csrf_token: string; session_limits: SessionLimits };
 	type OwnSession = { id: string; current: boolean; created_at: string; last_activity: string };
@@ -28,6 +30,8 @@
 	let absoluteChoices = $derived(limitChoices(sessionMaximum?.absolute_seconds ?? 0, [900, 1800, 3600, 7200, 14400]));
 	let idleChoices = $derived(limitChoices(Math.min(sessionMaximum?.inactivity_seconds ?? 0, absoluteSeconds), [60, 300, 600, 900, 1200]));
 	let csrfToken = $state("");
+	let ordersContext = $state<OrdersClientContext | null>(null);
+	let ordersOpen = $state(false);
 	let search = $state("");
 	let selectedCategoryID = $state("");
 	let loginError = $state("");
@@ -156,7 +160,7 @@
 	let epoch = 0;
 	let readSequence = 0;
 	let probing = false;
-	let suspended = false;
+	let suspended = $state(false);
 	// Never silently adopt a different cookie in an already-open catalog.
 	let observedSession = "";
 	let retryLogout = $state(false);
@@ -278,6 +282,8 @@
 		readSequence++;
 		probing = busy = catalogLoading = false;
 		catalog = null;
+		ordersContext = null;
+		ordersOpen = false;
 		resetOwnSessions();
 		archiveTarget = "";
 		csrfToken = credentialID = password = search = selectedCategoryID = "";
@@ -481,6 +487,7 @@
 			if (observedSession && payload.csrf_token !== observedSession) return requireLogin(true);
 			observedSession = payload.csrf_token;
 			csrfToken = payload.csrf_token;
+			ordersContext = payload.client_context ?? null;
 			if (!payload.permissions.includes("catalog.read")) {
 				if (!catalogError) denyCatalog();
 				return;
@@ -599,7 +606,7 @@
 			observedSession = csrfToken = payload.csrf_token;
 			sessionExpired = false;
 			view = "loading";
-			await loadCatalog();
+			await checkSession(version, true);
 		} catch {
 			if (version !== epoch) return;
 			password = "";
@@ -735,13 +742,16 @@
 			</section>
 		</main>
 	{:else}
-		<main class="catalog-page">
+		<main class={ordersOpen ? "catalog-page orders-mode" : "catalog-page"}>
 			<div class="catalog-heading">
 				<div>
 					<h1>Catálogo</h1>
 					<p>Entorno sintético · catálogo {showArchived ? "archivado" : "activo"}</p>
 				</div>
 				<div class="catalog-actions">
+					{#if can("orders.read")}
+						<button class="secondary-button" type="button" onclick={() => ordersOpen = !ordersOpen} aria-pressed={ordersOpen}>{ordersOpen ? "Volver al catálogo" : "Cuentas y mesas"}</button>
+					{/if}
 					<button class="secondary-button" type="button" onclick={() => loadCatalog()} disabled={catalogLoading || busy}>
 						{catalogLoading ? "Actualizando…" : "Actualizar catálogo"}
 					</button>
@@ -753,6 +763,9 @@
 					</button>
 				</div>
 			</div>
+			{#if ordersOpen && can("orders.read")}
+				<OrdersWorkspace csrf={csrfToken} context={ordersContext} products={catalog?.products ?? []} online={view === "catalog" && !suspended} />
+			{/if}
 			<section id="own-sessions-panel" class="session-panel" aria-labelledby="own-sessions-title" hidden={!sessionsOpen}>
 				{#if sessionsOpen}
 					<div class="session-panel-heading">

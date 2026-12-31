@@ -295,6 +295,79 @@ async function qualifyStaleEdits(fixture, page) {
 	console.log("PASS: stale product and category edits return 409, preserve drafts and confirmed exact price.");
 }
 
+async function qualifyOrdersWorkspace(fixture, page, loginButton) {
+	await page.getByRole("button", { name: "Cuentas y mesas" }).click();
+	const workspace = page.getByRole("region", { name: "Cuentas y mesas" });
+	await workspace.waitFor();
+	await workspace.getByLabel("Nombre de mesa").fill("Mesa Firefox");
+	await workspace.getByRole("button", { name: "Crear mesa" }).click();
+	await workspace.getByText(/Mesa Firefox · active · 0 cuentas/).waitFor();
+	const table = await page.evaluate(async () => { const response = await fetch("/api/orders", { credentials: "same-origin", cache: "no-store" }); return { status: response.status, json: await response.json() }; });
+	assert.equal(table.status, 200);
+	assert.ok(table.json.tables.some(item => item.name === "Mesa Firefox"));
+	await workspace.screenshot({ path: path.join(screenshotDirectory, "orders-tables-desktop.png") });
+	await page.setViewportSize({ width: 390, height: 844 });
+	assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "orders workspace should fit mobile width");
+	await workspace.screenshot({ path: path.join(screenshotDirectory, "orders-tables-mobile.png") });
+	await page.setViewportSize({ width: 1440, height: 900 });
+
+	// Commit at the real server, then deliberately drop the browser response.
+	let lostResponse = false;
+	await page.route("**/api/orders/mutations", async route => {
+		if (lostResponse) return route.continue();
+		const response = await route.fetch();
+		assert.equal(response.status(), 200, "open account must commit before response is dropped");
+		lostResponse = true;
+		await route.abort("failed");
+	});
+	await workspace.getByRole("button", { name: "Abrir cuenta" }).click();
+	await workspace.getByRole("alert").filter({ hasText: "La intención quedó guardada" }).waitFor();
+	await page.unroute("**/api/orders/mutations");
+	const durablePending = await page.evaluate(async () => {
+		const database = await new Promise((resolve, reject) => { const request = indexedDB.open("punto-de-venta-synthetic-pending-v1", 1); request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error); });
+		return await new Promise((resolve, reject) => { const request = database.transaction("commands", "readonly").objectStore("commands").get("order"); request.onsuccess = () => { resolve(request.result); database.close(); }; request.onerror = () => reject(request.error); });
+	});
+	assert.ok(durablePending?.body?.idempotency_key, "pending intent and key must be durably stored");
+	assert.equal(JSON.stringify(durablePending).includes(fixture.password), false);
+	assert.equal(JSON.stringify(durablePending).includes("csrf_token"), false, "CSRF is never persisted with pending intent");
+	const foreign = await fixtureLogin(fixture, fixture.read_only_credential_id, fixture.read_only_password);
+	assert.equal((await fixtureRequest(fixture, "/api/orders", foreign)).status, 403, "read-only identity cannot query orders");
+	const foreignRecovery = await fixtureRequest(fixture, "/api/orders/reconcile", { ...foreign, method: "POST", body: durablePending.body });
+	assert.equal(foreignRecovery.status, 403, "a different actor cannot discover or recover the pending result");
+	const foreignWrite = await fixtureRequest(fixture, "/api/orders/mutations", { ...foreign, method: "POST", body: durablePending.body });
+	assert.equal(foreignWrite.status, 403, "a read-only actor cannot create an account with valid CSRF");
+	assert.equal((await fixtureRequest(fixture, "/api/logout", { ...foreign, method: "POST" })).status, 204);
+	await page.getByRole("button", { name: "Cerrar sesión" }).click();
+	await page.getByRole("heading", { name: "Iniciar sesión" }).waitFor();
+	await page.reload({ waitUntil: "networkidle" });
+	await page.getByLabel("Identificador de acceso").fill(fixture.credential_id);
+	await page.getByLabel("Contraseña").fill(fixture.password);
+	await loginButton.click();
+	await page.getByRole("heading", { name: "Catálogo" }).waitFor();
+	await page.getByRole("button", { name: "Cuentas y mesas" }).click();
+	await workspace.getByText(/Cuenta [0-9a-f]{8} · 0 líneas/).waitFor();
+	const afterRecovery = await page.evaluate(async () => fetch("/api/orders", { credentials: "same-origin", cache: "no-store" }).then(response => response.json()));
+	assert.equal(afterRecovery.json.accounts.length, 1, "reconciliation must recover one committed account, not repeat the mutation");
+	const accountRow = afterRecovery.json.accounts[0];
+	await workspace.getByLabel("Modalidad").selectOption("takeaway");
+	await workspace.getByText(/Modalidad:\s*takeaway/).waitFor();
+	await workspace.getByLabel("Mesa").selectOption({ label: /Mesa Firefox/ });
+	await workspace.getByLabel("Producto").selectOption({ label: /Agua de jamaica/ });
+	await workspace.getByLabel("Cantidad").fill("2");
+	await workspace.getByRole("button", { name: "Añadir línea" }).click();
+	await workspace.getByText(/2 × Agua de jamaica/).waitFor();
+	await workspace.getByText(/MXN 95\.00/).waitFor();
+	page.once("dialog", dialog => dialog.accept("3"));
+	await workspace.getByRole("button", { name: "Editar cantidad" }).click();
+	await workspace.getByText(/MXN 142\.50/).waitFor();
+	const recoveredAfterEdits = await fixtureRequest(fixture, "/api/orders", await fixtureLogin(fixture, fixture.credential_id, fixture.password));
+	assert.equal(recoveredAfterEdits.json.accounts[0].account.modality, "takeaway");
+	assert.equal(recoveredAfterEdits.json.accounts[0].account.table_id, accountRow.account.table_id ?? recoveredAfterEdits.json.tables.find(item => item.name === "Mesa Firefox").id);
+	assert.equal(recoveredAfterEdits.json.accounts[0].draft_lines[0].line_total_minor, "14250");
+	await page.screenshot({ path: path.join(screenshotDirectory, "orders-account-reconciled.png"), fullPage: true });
+	console.log("PASS: HTTPS Firefox account/table/modality/line flows, responsive screenshots, exact durable intent before POST, dropped committed response recovered by same key after reload, single account.");
+}
+
 async function main() {
 	const fixture = await waitForFixture(fixtureProcess);
 	assert.match(fixture.url, /^https:\/\/127\.0\.0\.1:\d+$/);
@@ -434,6 +507,7 @@ async function main() {
 	assert.equal(rejectedMutation,403,"catalog mutation must reject invalid CSRF before processing");
 	await qualifyOwnSessions(fixture, page);
 	await qualifySelectiveShiftEnd(fixture, page, loginButton);
+	await qualifyOrdersWorkspace(fixture, page, loginButton);
 	await page.screenshot({ path: path.join(screenshotDirectory, "desktop-catalog.png"), fullPage: true });
 	await page.getByLabel("Nombre", { exact: true }).first().fill("Categoría Firefox");
 	await page.getByRole("button", { name: "Crear categoría" }).click();

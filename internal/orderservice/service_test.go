@@ -1486,7 +1486,20 @@ func TestModalityPersistsExactCurrentTotalAndReplay(t *testing.T) {
 		if err != nil {
 			return err
 		}
+		reconcile := func(command ReconcileCommand) error {
+			result, err := service.ReconcileMutation(ctx, token, command)
+			if err != nil || !result.Confirmed || len(result.Result) == 0 {
+				return fmt.Errorf("exact reconcile %s: confirmed=%v err=%v", command.Operation, result.Confirmed, err)
+			}
+			return nil
+		}
+		if err := reconcile(ReconcileCommand{Operation: "account.open", Key: "modality-total-open"}); err != nil {
+			return err
+		}
 		if _, err := service.AddDraftLine(ctx, token, AddDraftLineCommand{Key: "modality-total-add", AccountID: account.ID.String(), ExpectedAccountVersion: 1, ProductID: fixture.productID.String(), ExpectedProductVersion: 1, Quantity: 2}); err != nil {
+			return err
+		}
+		if err := reconcile(ReconcileCommand{Operation: "order.draft_line.add", Key: "modality-total-add", AccountID: account.ID.String(), ExpectedAccountVersion: 1, ProductID: fixture.productID.String(), ExpectedProductVersion: 1, Quantity: 2}); err != nil {
 			return err
 		}
 		command := SetAccountModalityCommand{Key: "modality-total-set", AccountID: account.ID.String(), ExpectedAccountVersion: 2, Modality: ModalityTakeaway}
@@ -1496,6 +1509,9 @@ func TestModalityPersistsExactCurrentTotalAndReplay(t *testing.T) {
 		}
 		if first.TotalMinor != 2*price {
 			return fmt.Errorf("modality result total=%d want=%d", first.TotalMinor, 2*price)
+		}
+		if err := reconcile(ReconcileCommand{Operation: "account.modality.set", Key: command.Key, AccountID: account.ID.String(), ExpectedAccountVersion: 2, Modality: ModalityTakeaway}); err != nil {
+			return err
 		}
 		replay, err := service.SetAccountModality(ctx, token, command)
 		if err != nil {
@@ -1532,6 +1548,9 @@ func TestModalityPersistsExactCurrentTotalAndReplay(t *testing.T) {
 		if err != nil {
 			return err
 		}
+		if err := reconcile(ReconcileCommand{Operation: "table.create", Key: "table-create-main", Name: "Mesa 7"}); err != nil {
+			return err
+		}
 		second, err := service.OpenAccount(ctx, tokenB, "table-open-second")
 		if err != nil {
 			return err
@@ -1552,6 +1571,9 @@ func TestModalityPersistsExactCurrentTotalAndReplay(t *testing.T) {
 			return fmt.Errorf("zero total replay=%d err=%v", zeroReplay.TotalMinor, err)
 		}
 		if _, err := service.AssignAccountTable(ctx, token, AssignAccountTableCommand{Key: "table-assign-first", AccountID: account.ID.String(), TableID: table.ID.String(), ExpectedAccountVersion: 3}); err != nil {
+			return err
+		}
+		if err := reconcile(ReconcileCommand{Operation: "account.table.assign", Key: "table-assign-first", AccountID: account.ID.String(), TableID: table.ID.String(), ExpectedAccountVersion: 3}); err != nil {
 			return err
 		}
 		if _, err := service.AssignAccountTable(ctx, tokenB, AssignAccountTableCommand{Key: "table-assign-second", AccountID: second.ID.String(), TableID: table.ID.String(), ExpectedAccountVersion: 3}); err != nil {

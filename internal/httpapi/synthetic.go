@@ -22,6 +22,7 @@ import (
 	"github.com/Leonisaurov/punto-de-venta/internal/catalogservice"
 	"github.com/Leonisaurov/punto-de-venta/internal/credential"
 	"github.com/Leonisaurov/punto-de-venta/internal/money"
+	"github.com/Leonisaurov/punto-de-venta/internal/orderservice"
 	"github.com/Leonisaurov/punto-de-venta/internal/webui"
 )
 
@@ -42,6 +43,7 @@ type SyntheticConfig struct {
 	Transactions  TransactionRunner
 	Sessions      *authentication.Service
 	Catalog       *catalogservice.SessionReader
+	Orders        *orderservice.Service
 	SessionPolicy authentication.SessionOptions
 	// FixtureShiftScopes is server-owned test configuration. The login body
 	// never accepts a shift, and the normal synthetic app leaves this nil.
@@ -55,6 +57,7 @@ type syntheticHandler struct {
 	transactions       TransactionRunner
 	sessions           *authentication.Service
 	catalog            *catalogservice.SessionReader
+	orders             *orderservice.Service
 	sessionPolicy      authentication.SessionOptions
 	fixtureShiftScopes map[credential.CredentialID]string
 }
@@ -100,6 +103,25 @@ type mutationRequest struct {
 	CurrencyScale   uint8  `json:"currency_scale"`
 }
 
+type orderMutationRequest struct {
+	Operation              string `json:"operation"`
+	Key                    string `json:"idempotency_key"`
+	AccountID              string `json:"account_id,omitempty"`
+	ExpectedAccountVersion string `json:"expected_account_version,omitempty"`
+	TableID                string `json:"table_id,omitempty"`
+	Modality               string `json:"modality,omitempty"`
+	Name                   string `json:"name,omitempty"`
+	ProductID              string `json:"product_id,omitempty"`
+	ExpectedProductVersion string `json:"expected_product_version,omitempty"`
+	Quantity               string `json:"quantity,omitempty"`
+	Selections             []struct {
+		GroupID   string   `json:"group_id"`
+		OptionIDs []string `json:"option_ids"`
+	} `json:"selections,omitempty"`
+	LineID              string `json:"line_id,omitempty"`
+	ExpectedLineVersion string `json:"expected_line_version,omitempty"`
+}
+
 func NewSyntheticHandler(config SyntheticConfig) (http.Handler, error) {
 	if !validExpectedHost(config.ExpectedHost) || config.Transactions == nil || config.Sessions == nil || config.Catalog == nil ||
 		config.SessionPolicy.AbsoluteLifetime < time.Second || config.SessionPolicy.InactivityLifetime < time.Second ||
@@ -117,7 +139,7 @@ func NewSyntheticHandler(config SyntheticConfig) (http.Handler, error) {
 	handler := &syntheticHandler{
 		expectedHost: config.ExpectedHost, expectedOrigin: "https://" + config.ExpectedHost,
 		bootstrapCSRF: bootstrapCSRF, transactions: config.Transactions, sessions: config.Sessions,
-		catalog: config.Catalog, sessionPolicy: config.SessionPolicy,
+		catalog: config.Catalog, orders: config.Orders, sessionPolicy: config.SessionPolicy,
 		fixtureShiftScopes: maps.Clone(config.FixtureShiftScopes),
 	}
 	mux := http.NewServeMux()
@@ -129,6 +151,9 @@ func NewSyntheticHandler(config SyntheticConfig) (http.Handler, error) {
 	mux.HandleFunc("POST /api/logout", handler.logout)
 	mux.HandleFunc("GET /api/catalog", handler.readCatalog)
 	mux.HandleFunc("POST /api/catalog/mutations", handler.mutateCatalog)
+	mux.HandleFunc("GET /api/orders", handler.readOrders)
+	mux.HandleFunc("POST /api/orders/mutations", handler.mutateOrders)
+	mux.HandleFunc("POST /api/orders/reconcile", handler.reconcileOrders)
 	mux.Handle("GET /", webui.SyntheticHandler())
 	return http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		setSyntheticSecurityHeaders(w.Header())
@@ -304,7 +329,16 @@ func (handler *syntheticHandler) sessionStatus(w http.ResponseWriter, request *h
 	for _, permission := range access.Permissions {
 		permissions = append(permissions, string(permission))
 	}
-	writeSyntheticJSON(w, http.StatusOK, map[string]any{"authenticated": true, "csrf_token": csrfToken, "permissions": permissions})
+	response := map[string]any{"authenticated": true, "csrf_token": csrfToken, "permissions": permissions}
+	if handler.orders != nil {
+		clientContext, err := handler.orders.SessionContext(request.Context(), token)
+		if err != nil {
+			handler.writeSessionError(w, request, err)
+			return
+		}
+		response["client_context"] = clientContext
+	}
+	writeSyntheticJSON(w, http.StatusOK, response)
 }
 
 // Self-service session management is synthetic-only. No actor or installation
@@ -395,7 +429,7 @@ func (handler *syntheticHandler) logout(w http.ResponseWriter, request *http.Req
 			return
 		}
 		handler.clearSessionCookie(w)
-		w.Header().Set("Clear-Site-Data", `"cache", "cookies", "storage"`)
+		w.Header().Set("Clear-Site-Data", `"cache", "cookies"`)
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}
@@ -420,7 +454,7 @@ func (handler *syntheticHandler) logout(w http.ResponseWriter, request *http.Req
 		handler.sessions.RevokeSession(token)
 	}
 	handler.clearSessionCookie(w)
-	w.Header().Set("Clear-Site-Data", `"cache", "cookies", "storage"`)
+	w.Header().Set("Clear-Site-Data", `"cache", "cookies"`)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -488,6 +522,241 @@ func (handler *syntheticHandler) readCatalog(w http.ResponseWriter, request *htt
 		})
 	}
 	writeSyntheticJSON(w, http.StatusOK, response)
+}
+
+func (handler *syntheticHandler) readOrders(w http.ResponseWriter, request *http.Request) {
+	if !emptyRequestBody(request) || request.URL.RawQuery != "" {
+		http.Error(w, "solicitud inválida", http.StatusBadRequest)
+		return
+	}
+	token, ok := readSessionCookie(request)
+	if !ok || handler.orders == nil {
+		http.Error(w, "La sesión no está activa.", http.StatusUnauthorized)
+		return
+	}
+	accounts, err := handler.orders.ListOpenAccounts(request.Context(), token)
+	if err != nil {
+		handler.writeOrderError(w, request, err)
+		return
+	}
+	tables, err := handler.orders.ListTables(request.Context(), token)
+	if err != nil {
+		handler.writeOrderError(w, request, err)
+		return
+	}
+	writeSyntheticJSON(w, http.StatusOK, map[string]any{"accounts": accounts, "tables": tables})
+}
+
+func (handler *syntheticHandler) mutateOrders(w http.ResponseWriter, request *http.Request) {
+	if !handler.verifyOrigin(request) {
+		http.Error(w, "solicitud no permitida", http.StatusForbidden)
+		return
+	}
+	if handler.orders == nil || !jsonContentType(request) {
+		http.Error(w, "solicitud inválida", http.StatusBadRequest)
+		return
+	}
+	token, ok := readSessionCookie(request)
+	if !ok {
+		handler.writeOrderError(w, request, authentication.ErrSessionInvalid)
+		return
+	}
+	var input orderMutationRequest
+	decoder := json.NewDecoder(request.Body)
+	decoder.DisallowUnknownFields()
+	var extra any
+	if decoder.Decode(&input) != nil || !errors.Is(decoder.Decode(&extra), io.EOF) {
+		http.Error(w, "solicitud inválida", http.StatusBadRequest)
+		return
+	}
+	if !handler.validateOrderCSRF(w, request, token) {
+		return
+	}
+	ctx := request.Context()
+	var result any
+	var err error
+	switch input.Operation {
+	case "table.create":
+		var table orderservice.DiningTable
+		table, err = handler.orders.CreateTable(ctx, token, orderservice.CreateTableCommand{Key: input.Key, Name: input.Name})
+		result = map[string]any{"table": table}
+	case "table.rename":
+		var version int64
+		version, err = parsePositiveOrderInt(input.ExpectedAccountVersion)
+		if err == nil {
+			result, err = handler.orders.UpdateTableName(ctx, token, orderservice.UpdateTableCommand{Key: input.Key, TableID: input.TableID, Name: input.Name, ExpectedVersion: version})
+		}
+	case "table.archive":
+		var version int64
+		version, err = parsePositiveOrderInt(input.ExpectedAccountVersion)
+		if err == nil {
+			result, err = handler.orders.ArchiveTable(ctx, token, orderservice.ArchiveTableCommand{Key: input.Key, TableID: input.TableID, ExpectedVersion: version})
+		}
+	case "account.open":
+		var account orderservice.Account
+		account, err = handler.orders.OpenAccount(ctx, token, input.Key)
+		result = map[string]any{"account": account}
+	case "account.modality.set":
+		var version int64
+		version, err = parsePositiveOrderInt(input.ExpectedAccountVersion)
+		if err == nil {
+			result, err = handler.orders.SetAccountModality(ctx, token, orderservice.SetAccountModalityCommand{Key: input.Key, AccountID: input.AccountID, ExpectedAccountVersion: version, Modality: input.Modality})
+		}
+	case "account.table.assign":
+		var version int64
+		version, err = parsePositiveOrderInt(input.ExpectedAccountVersion)
+		if err == nil {
+			result, err = handler.orders.AssignAccountTable(ctx, token, orderservice.AssignAccountTableCommand{Key: input.Key, AccountID: input.AccountID, TableID: input.TableID, ExpectedAccountVersion: version})
+		}
+	case "order.draft_line.add":
+		var accountVersion, productVersion, quantity int64
+		accountVersion, err = parsePositiveOrderInt(input.ExpectedAccountVersion)
+		if err == nil {
+			productVersion, err = parsePositiveOrderInt(input.ExpectedProductVersion)
+		}
+		if err == nil {
+			quantity, err = parsePositiveOrderInt(input.Quantity)
+		}
+		if err == nil {
+			selections := make([]orderservice.ChoiceSelection, 0, len(input.Selections))
+			for _, selection := range input.Selections {
+				selections = append(selections, orderservice.ChoiceSelection{GroupID: selection.GroupID, OptionIDs: selection.OptionIDs})
+			}
+			result, err = handler.orders.AddDraftLine(ctx, token, orderservice.AddDraftLineCommand{Key: input.Key, AccountID: input.AccountID, ExpectedAccountVersion: accountVersion, ProductID: input.ProductID, ExpectedProductVersion: productVersion, Quantity: quantity, Selections: selections})
+		}
+	case "order.draft_line.update":
+		var accountVersion, lineVersion, quantity int64
+		accountVersion, err = parsePositiveOrderInt(input.ExpectedAccountVersion)
+		if err == nil {
+			lineVersion, err = parsePositiveOrderInt(input.ExpectedLineVersion)
+		}
+		if err == nil {
+			quantity, err = parsePositiveOrderInt(input.Quantity)
+		}
+		if err == nil {
+			result, err = handler.orders.UpdateDraftLine(ctx, token, orderservice.UpdateDraftLineCommand{Key: input.Key, AccountID: input.AccountID, ExpectedAccountVersion: accountVersion, LineID: input.LineID, ExpectedLineVersion: lineVersion, Quantity: quantity})
+		}
+	default:
+		http.Error(w, "operación inválida", http.StatusBadRequest)
+		return
+	}
+	if err != nil {
+		handler.writeOrderError(w, request, err)
+		return
+	}
+	writeSyntheticJSON(w, http.StatusOK, result)
+}
+
+func (handler *syntheticHandler) reconcileOrders(w http.ResponseWriter, request *http.Request) {
+	if !handler.verifyOrigin(request) || handler.orders == nil || !jsonContentType(request) {
+		http.Error(w, "solicitud no permitida", http.StatusForbidden)
+		return
+	}
+	token, ok := readSessionCookie(request)
+	if !ok {
+		handler.writeOrderError(w, request, authentication.ErrSessionInvalid)
+		return
+	}
+	var input orderMutationRequest
+	decoder := json.NewDecoder(request.Body)
+	decoder.DisallowUnknownFields()
+	var extra any
+	if decoder.Decode(&input) != nil || !errors.Is(decoder.Decode(&extra), io.EOF) {
+		http.Error(w, "solicitud inválida", http.StatusBadRequest)
+		return
+	}
+	if !handler.validateOrderCSRF(w, request, token) {
+		return
+	}
+	parse := func(raw string) (int64, error) {
+		if raw == "" {
+			return 0, nil
+		}
+		return strconv.ParseInt(raw, 10, 64)
+	}
+	av, err := parse(input.ExpectedAccountVersion)
+	if err != nil {
+		http.Error(w, "versión inválida", http.StatusBadRequest)
+		return
+	}
+	pv, err := parse(input.ExpectedProductVersion)
+	if err != nil {
+		http.Error(w, "versión inválida", http.StatusBadRequest)
+		return
+	}
+	q, err := parse(input.Quantity)
+	if err != nil {
+		http.Error(w, "cantidad inválida", http.StatusBadRequest)
+		return
+	}
+	lv, err := parse(input.ExpectedLineVersion)
+	if err != nil {
+		http.Error(w, "versión inválida", http.StatusBadRequest)
+		return
+	}
+	selections := make([]orderservice.ChoiceSelection, 0, len(input.Selections))
+	for _, selection := range input.Selections {
+		selections = append(selections, orderservice.ChoiceSelection{GroupID: selection.GroupID, OptionIDs: selection.OptionIDs})
+	}
+	result, err := handler.orders.ReconcileMutation(request.Context(), token, orderservice.ReconcileCommand{Operation: input.Operation, Key: input.Key, AccountID: input.AccountID, TableID: input.TableID, Modality: input.Modality, Name: input.Name, ExpectedAccountVersion: av, ProductID: input.ProductID, ExpectedProductVersion: pv, Quantity: q, Selections: selections, LineID: input.LineID, ExpectedLineVersion: lv})
+	if err != nil {
+		handler.writeOrderError(w, request, err)
+		return
+	}
+	writeSyntheticJSON(w, http.StatusOK, result)
+}
+
+func (handler *syntheticHandler) validateOrderCSRF(w http.ResponseWriter, request *http.Request, token authentication.SessionToken) bool {
+	err := handler.transactions.Transaction(request.Context(), func(tx *sql.Tx) error {
+		_, err := handler.sessions.ValidateCSRF(request.Context(), tx, token, singleHeaderValue(request, "X-CSRF-Token"))
+		return err
+	})
+	if errors.Is(err, authentication.ErrCSRFInvalid) {
+		http.Error(w, "solicitud no permitida", http.StatusForbidden)
+		return false
+	}
+	if err != nil {
+		handler.writeSessionError(w, request, err)
+		return false
+	}
+	return true
+}
+
+func (handler *syntheticHandler) writeOrderError(w http.ResponseWriter, request *http.Request, err error) {
+	status, code, message := http.StatusBadRequest, "invalid_command", "No se pudo procesar la operación."
+	switch {
+	case errors.Is(err, authentication.ErrSessionInvalid):
+		status, code, message = http.StatusUnauthorized, "session_invalid", "La sesión no está activa."
+	case errors.Is(err, orderservice.ErrForbidden):
+		status, code, message = http.StatusForbidden, "forbidden", "No tienes permiso para esta operación."
+	case errors.Is(err, orderservice.ErrVersionConflict):
+		status, code, message = http.StatusConflict, "version_conflict", "La cuenta o cotización cambió; revisa el estado actual."
+	case errors.Is(err, orderservice.ErrIdempotencyConflict):
+		status, code, message = http.StatusConflict, "idempotency_conflict", "La clave ya se usó para otra intención."
+	case errors.Is(err, orderservice.ErrNotFound):
+		status, code, message = http.StatusNotFound, "not_found", "No se encontró el registro."
+	case errors.Is(err, orderservice.ErrInvalidQuantity):
+		status, code, message = http.StatusBadRequest, "invalid_quantity", "La cantidad debe ser positiva."
+	case err == nil:
+		status, code, message = http.StatusInternalServerError, "internal", "No se pudo procesar la operación."
+	case request.Context().Err() != nil:
+		return
+	default:
+		status, code, message = http.StatusServiceUnavailable, "unavailable", "No se pudo completar la operación."
+	}
+	writeSyntheticJSON(w, status, map[string]string{"code": code, "message": message})
+}
+
+func parsePositiveOrderInt(value string) (int64, error) {
+	parsed, err := strconv.ParseInt(value, 10, 64)
+	if err != nil || parsed <= 0 {
+		return 0, orderservice.ErrInvalidCommand
+	}
+	return parsed, nil
+}
+func jsonContentType(request *http.Request) bool {
+	mediaType, _, err := mime.ParseMediaType(request.Header.Get("Content-Type"))
+	return err == nil && mediaType == "application/json"
 }
 
 func (handler *syntheticHandler) mutateCatalog(w http.ResponseWriter, request *http.Request) {
