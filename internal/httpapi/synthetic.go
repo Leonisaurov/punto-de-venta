@@ -382,6 +382,10 @@ func (handler *syntheticHandler) mutateCatalog(w http.ResponseWriter, request *h
 		}
 		expected = value
 	}
+	if input.Operation == "product.price.modify" && (input.PriceMinor == "" || input.CurrencyCode != "MXN" || input.CurrencyScale != 2 || input.ExpectedVersion == "") {
+		http.Error(w, "precio o versión inválidos", http.StatusBadRequest)
+		return
+	}
 	var minor int64
 	if input.PriceMinor != "" {
 		value, err := strconv.ParseInt(input.PriceMinor, 10, 64)

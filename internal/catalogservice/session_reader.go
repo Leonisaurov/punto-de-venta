@@ -68,6 +68,8 @@ func (reader *SessionReader) Mutate(ctx context.Context, token authentication.Se
 			permission = authorization.PermissionCatalogCreate
 		case "category.update", "product.update":
 			permission = authorization.PermissionCatalogEdit
+		case "product.price.modify":
+			permission = authorization.PermissionCatalogPriceModify
 		case "category.archive", "product.archive":
 			permission = authorization.PermissionCatalogArchive
 		default:
@@ -217,7 +219,7 @@ func applySessionCommand(ctx context.Context, tx *sql.Tx, actor catalog.ID, c Se
 		}
 		err = writeMutationRecords(ctx, tx, actor, "product", item.ID, "catalog.product.created", at, changeDetails{Result: snapshotProduct(item)})
 		value = sessionProductResult(item)
-	case "product.update", "product.archive":
+	case "product.update", "product.archive", "product.price.modify":
 		id, e := parseCommandID(c.ID)
 		if e != nil {
 			return nil, e
@@ -255,6 +257,20 @@ func applySessionCommand(ctx context.Context, tx *sql.Tx, actor catalog.ID, c Se
 				return nil, ErrDuplicateName
 			}
 			item, e = catalog.UpdateProduct(ctx, tx, id, c.ExpectedVersion, name, categoryID)
+		} else if c.Operation == "product.price.modify" {
+			unit := current.BasePrice.Currency()
+			if c.CurrencyCode != unit.Code() || c.CurrencyScale != unit.Scale() {
+				return nil, ErrCurrencyMismatch
+			}
+			if c.Name != "" || c.CategoryID != "" {
+				return nil, ErrInvalidCommand
+			}
+			price, err := money.New(c.PriceMinor, unit)
+			if err != nil || catalog.ValidateBasePrice(price) != nil {
+				return nil, ErrInvalidPrice
+			}
+			action = "catalog.product.price_modified"
+			item, e = catalog.UpdateProductPrice(ctx, tx, id, c.ExpectedVersion, price)
 		} else {
 			action = "catalog.product.archived"
 			item, e = catalog.ArchiveProduct(ctx, tx, id, c.ExpectedVersion)
@@ -340,6 +356,7 @@ func (reader *SessionReader) ReadWithArchived(ctx context.Context, token authent
 		for _, permission := range []authorization.Permission{
 			authorization.PermissionCatalogCreate,
 			authorization.PermissionCatalogEdit,
+			authorization.PermissionCatalogPriceModify,
 			authorization.PermissionCatalogArchive,
 		} {
 			if authorization.Evaluate(policy, &principal, permission).Allowed {

@@ -35,7 +35,24 @@
 	let mutationError = $state("");
 	let draftName = $state("");
 	let draftCategory = $state("");
-	let draftPrice = $state("0.00");
+	let priceTarget = $state<Product | null>(null);
+ let newPrice = $state("");
+
+ async function savePrice(): Promise<void> {
+ const target = priceTarget;
+ if (!target) return;
+ const minor = decimalMinor(newPrice);
+ if (minor === null) {
+ mutationError = "Escribe un precio MXN válido con hasta dos decimales.";
+ return;
+ }
+ if (await mutate("product.price.modify", {
+ id: target.id, expected_version: target.version, price_minor: minor,
+ currency_code: target.currency, currency_scale: 2,
+ })) priceTarget = null;
+ }
+
+ let draftPrice = $state("0.00");
 	let editingProductID = $state("");
 	let editingProductName = $state("");
 	let editingProductCategoryID = $state("");
@@ -140,6 +157,7 @@
 				throw new Error("La respuesta del catálogo no es válida.");
 			}
 			catalog = payload;
+			priceTarget = null;
 			if (!catalog.categories.some((category) => category.id === selectedCategoryID)) {
 				selectedCategoryID = "";
 			}
@@ -168,6 +186,7 @@
 	}
 
 	function startProductEdit(product: Product): void {
+		priceTarget = null;
 		editingProductID = product.id;
 		editingProductName = product.name;
 		editingProductCategoryID = product.category_id;
@@ -193,6 +212,7 @@
 	}
 
 	function startCategoryEdit(category: Category): void {
+		priceTarget = null;
 		editingCategoryID = category.id;
 		editingCategoryName = category.name;
 		editingProductID = "";
@@ -536,6 +556,25 @@
 										<p>{catalog?.categories.find((category) => category.id === product.category_id)?.name ?? "Sin categoría"}</p>
 									</div>
 									<p class="product-price"><span>{product.currency}</span> {product.price}</p>
+									{#if !showArchived && product.active && product.currency === "MXN" && can("catalog.price.modify")}
+										{#if priceTarget?.id === product.id}
+											<form class="inline-edit-form product-edit-form" aria-label={`Cambiar precio de ${product.name}`} onsubmit={(event) => { event.preventDefault(); void savePrice(); }}>
+												<label for={`price-${product.id}`}>Nuevo precio (MXN)</label>
+												<input id={`price-${product.id}`} inputmode="decimal" maxlength="20" bind:value={newPrice} required />
+												<div class="form-actions">
+													<button class="primary-button" type="submit" disabled={busy}>Guardar precio</button>
+													<button class="secondary-button" type="button" onclick={() => { priceTarget = null; mutationError = ""; }} disabled={busy}>Cancelar</button>
+												</div>
+											</form>
+										{:else}
+											<button class="secondary-button" type="button" disabled={busy} onclick={() => {
+												cancelProductEdit();
+												cancelCategoryEdit();
+												priceTarget = product;
+												newPrice = product.price;
+											}}>Cambiar precio</button>
+										{/if}
+									{/if}
 									{#if !showArchived && can("catalog.edit")}
 										{#if editingProductID === product.id}
 											<form class="inline-edit-form product-edit-form" aria-label={`Editar ${product.name}`} onsubmit={(event) => { event.preventDefault(); void saveProductEdit(product); }}>

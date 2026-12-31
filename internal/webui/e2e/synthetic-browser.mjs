@@ -268,6 +268,26 @@ async function main() {
 	}, { productID: await editedRow.getAttribute("data-product-id"), categoryID: archivedCategoryID });
 	assert.equal(archivedDestinationResponse.status, 400, `archived category destination should be rejected: ${archivedDestinationResponse.body}`);
 	await page.screenshot({ path: path.join(screenshotDirectory, "catalog-product-edited.png"), fullPage: true });
+	await editedRow.getByRole("button", { name: "Cambiar precio" }).click();
+	const priceInput = editedRow.getByLabel("Nuevo precio (MXN)");
+	await priceInput.fill("18.375");
+	await editedRow.getByRole("button", { name: "Guardar precio" }).click();
+	await page.getByText("Escribe un precio MXN válido con hasta dos decimales.").waitFor();
+	await editedRow.getByRole("button", { name: "Cancelar" }).click();
+	await editedRow.getByRole("button", { name: "Cambiar precio" }).click();
+	await priceInput.fill("18.37");
+	await page.screenshot({ path: path.join(screenshotDirectory, "price-desktop.png"), fullPage: true });
+	await editedRow.getByRole("button", { name: "Guardar precio" }).click();
+	await editedRow.locator(".product-price").filter({ hasText: "18.37" }).waitFor();
+	assert.equal(await editedRow.locator(".product-description p").innerText(), "Destino Firefox");
+	await page.setViewportSize({ width: 390, height: 844 });
+	await editedRow.getByRole("button", { name: "Cambiar precio" }).click();
+	await priceInput.fill("0");
+	await page.screenshot({ path: path.join(screenshotDirectory, "price-mobile.png"), fullPage: true });
+	assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+	await editedRow.getByRole("button", { name: "Guardar precio" }).click();
+	await editedRow.locator(".product-price").filter({ hasText: "0.00" }).waitFor();
+	await page.setViewportSize({ width: 1280, height: 900 });
 	await editedRow.getByRole("button", { name: "Archivar" }).click();
 	await page.getByRole("heading", { name: "Producto Firefox editado" }).waitFor({ state: "detached" });
 	await page.getByRole("button", { name: "Archivados" }).click();
@@ -314,11 +334,13 @@ async function main() {
 	assert.equal(await page.getByRole("button", { name: "Archivar" }).count(), 0, "read-only user must not see archive controls");
 	assert.equal(await page.getByRole("button", { name: "Renombrar" }).count(), 0, "read-only user must not see category edit controls");
 	await page.screenshot({ path: path.join(screenshotDirectory, "read-only-catalog.png"), fullPage: true });
+	assert.equal(await page.getByRole("button", { name: "Cambiar precio" }).count(), 0);
 	const readOnlyMutationResults = await page.evaluate(async () => {
 		const session = await fetch("/api/session", { credentials: "same-origin", cache: "no-store" }).then((response) => response.json());
 		const before = await fetch("/api/catalog", { credentials: "same-origin", cache: "no-store" }).then((response) => response.json());
 		const product = before.products[0];
 		const requests = [
+			{ operation: "product.price.modify", idempotency_key: crypto.randomUUID(), id: product.id, expected_version: product.version, price_minor: "123", currency_code: "MXN", currency_scale: 2 },
 			{ operation: "category.create", idempotency_key: crypto.randomUUID(), name: "No autorizado" },
 			{ operation: "product.update", idempotency_key: crypto.randomUUID(), id: product.id, expected_version: product.version, name: "No autorizado", category_id: product.category_id },
 			{ operation: "product.archive", idempotency_key: crypto.randomUUID(), id: product.id, expected_version: product.version },
@@ -331,7 +353,7 @@ async function main() {
 		const after = await fetch("/api/catalog", { credentials: "same-origin", cache: "no-store" }).then((response) => response.json());
 		return { statuses, before: { categories: before.categories, products: before.products }, after: { categories: after.categories, products: after.products } };
 	});
-	assert.deepEqual(readOnlyMutationResults.statuses, [403, 403, 403], "read-only HTTPS mutations with valid CSRF must be denied by the server");
+	assert.deepEqual(readOnlyMutationResults.statuses, [403, 403, 403, 403], "read-only HTTPS mutations with valid CSRF must be denied by the server");
 	assert.deepEqual(readOnlyMutationResults.after, readOnlyMutationResults.before, "read-only denials must not change catalog data");
 	await page.getByRole("button", { name: "Cerrar sesión" }).click();
 	await page.getByRole("heading", { name: "Iniciar sesión" }).waitFor({ state: "visible" });

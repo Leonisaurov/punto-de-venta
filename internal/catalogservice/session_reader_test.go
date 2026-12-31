@@ -249,7 +249,77 @@ func TestSessionReaderUsesLeaseTransactionAndCurrentCatalogPermission(t *testing
 		if beforeRejectedCommands != afterRejectedCommands {
 			return errors.New("rejected product edits left partial domain, audit, outbox, or idempotency records")
 		}
-		if _, err := reader.Mutate(ctx, token, SessionCommand{Operation: "product.archive", Key: "product-archive", ID: zeroResult.ID, ExpectedVersion: 2}); err != nil {
+		priceCmd := SessionCommand{Operation: "product.price.modify", Key: "price-one", ID: zeroResult.ID, ExpectedVersion: 2, PriceMinor: 9007199254740993, CurrencyCode: "MXN", CurrencyScale: 2}
+		if _, err := reader.Mutate(ctx, token, priceCmd); !errors.Is(err, ErrForbidden) {
+			return errors.New("edit grant allowed repricing")
+		}
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `INSERT INTO role_permission_grants(role_id,permission_id) VALUES(?,?)`, roleID, string(authorization.PermissionCatalogPriceModify))
+			return err
+		}); err != nil {
+			return err
+		}
+		bad := priceCmd
+		bad.CurrencyCode = "USD"
+		if _, err := reader.Mutate(ctx, token, bad); !errors.Is(err, ErrCurrencyMismatch) {
+			return errors.New("currency mismatch accepted")
+		}
+		bad = priceCmd
+		bad.PriceMinor = -1
+		if _, err := reader.Mutate(ctx, token, bad); !errors.Is(err, ErrInvalidPrice) {
+			return errors.New("negative price accepted")
+		}
+		saved, err := reader.Mutate(ctx, token, priceCmd)
+		if err != nil {
+			return err
+		}
+		if err := json.Unmarshal(saved, &reassignedResult); err != nil {
+			return err
+		}
+		if reassignedResult.Price != "90071992547409.93" || reassignedResult.Version != "3" || reassignedResult.Name != "Artículo gratuito reasignado" || reassignedResult.CategoryID != targetCategoryResult.ID {
+			return errors.New("price update lost precision or changed other fields")
+		}
+		if replay, err := reader.Mutate(ctx, token, priceCmd); err != nil || string(saved) != string(replay) {
+			return errors.New("price replay failed")
+		}
+		bad = priceCmd
+		bad.PriceMinor++
+		if _, err := reader.Mutate(ctx, token, bad); !errors.Is(err, ErrIdempotencyConflict) {
+			return errors.New("changed price intent replayed")
+		}
+		bad.Key = "price-two"
+		if _, err := reader.Mutate(ctx, token, bad); !errors.Is(err, ErrVersionConflict) {
+			return errors.New("stale price accepted")
+		}
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			var audit, event string
+			if err := tx.QueryRowContext(ctx, `SELECT a.details_json,o.payload_json FROM audit_records a JOIN outbox_events o ON a.action=o.event_type AND a.entity_id=o.aggregate_id WHERE a.entity_id=? AND a.action='catalog.product.price_modified' AND o.aggregate_version=3`, priceCmd.ID).Scan(&audit, &event); err != nil {
+				return err
+			}
+			var history struct{ Previous, Result productSnapshot }
+			if audit != event || json.Unmarshal([]byte(audit), &history) != nil || history.Previous.Version != 2 || history.Previous.BasePriceMinor != 0 || history.Result.BasePriceMinor != priceCmd.PriceMinor {
+				return errors.New("price history mismatch")
+			}
+			_, err := tx.ExecContext(ctx, `DELETE FROM role_permission_grants WHERE role_id=? AND permission_id=?`, roleID, string(authorization.PermissionCatalogPriceModify))
+			return err
+		}); err != nil {
+			return err
+		}
+		if _, err := reader.Mutate(ctx, token, priceCmd); !errors.Is(err, ErrForbidden) {
+			return errors.New("revoked price permission replayed")
+		}
+		counts, err := sessionMutationRecordCounts(ctx, lease)
+		if err != nil {
+			return err
+		}
+		want := afterRejectedCommands
+		for i := 2; i < len(want); i++ {
+			want[i]++
+		}
+		if counts != want {
+			return errors.New("expected exactly one price audit, event and replay record")
+		}
+		if _, err := reader.Mutate(ctx, token, SessionCommand{Operation: "product.archive", Key: "product-archive", ID: zeroResult.ID, ExpectedVersion: 3}); err != nil {
 			return err
 		}
 
@@ -279,6 +349,9 @@ func TestSessionReaderUsesLeaseTransactionAndCurrentCatalogPermission(t *testing
 			return errors.New("ordinary Vault store access competed with the active serving lease")
 		}
 		sessions.RevokeSession(token)
+		if _, err := reader.Mutate(ctx, token, priceCmd); !errors.Is(err, authentication.ErrSessionInvalid) {
+			return errors.New("revoked session replayed price")
+		}
 		if _, err := reader.Read(ctx, token); !errors.Is(err, authentication.ErrSessionInvalid) {
 			return errors.New("revoked session remained valid for a catalog read")
 		}

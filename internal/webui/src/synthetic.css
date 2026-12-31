@@ -429,6 +429,7 @@ p {
 }
 
 .product-row {
+	flex-wrap: wrap;
 	min-block-size: 5.25rem;
 	padding: 1rem 0.4rem;
 	display: flex;

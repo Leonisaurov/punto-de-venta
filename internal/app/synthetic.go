@@ -327,6 +327,7 @@ func seedSyntheticIdentity(ctx context.Context, vault *keycustody.Vault, actorID
 				authorization.PermissionCatalogRead,
 				authorization.PermissionCatalogCreate,
 				authorization.PermissionCatalogEdit,
+				authorization.PermissionCatalogPriceModify,
 				authorization.PermissionCatalogArchive,
 			} {
 				if _, err := tx.ExecContext(ctx, `INSERT INTO role_permission_grants (role_id, permission_id) VALUES (?, ?)`, roleID, string(permission)); err != nil {
