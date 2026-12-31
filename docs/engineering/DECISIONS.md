@@ -267,3 +267,9 @@ For each later decision append one compact entry:
 - Final accepted source candidate is `dab085362af9706e5600a020fd888d4b08bac12a`, qualified by hosted run [52856661273](https://github.com/Leonisaurov/punto-de-venta/actions/runs/52856661273). Product edit now submits selected active category and expected version via an accessible cancellable form while omitting price; category rename/archive and responsive access are also qualified.
 - Read-only evidence includes an independent synthetic identity with only `catalog.read`, direct valid-CSRF HTTPS mutation attempts returning 403, and no domain/audit/outbox/idempotency side effects. The trusted Firefox CA/session/CSRF/Host/Origin checks remain intact. Details and artifact are in `EVIDENCE.md`.
 - The code qualification SHA is separate from the later documentation-only commit that records this decision. The feature branch remains unmerged; `develop` remains unchanged. No later phase or release is authorized.
+
+## DEC-1C.6 — Independent synthetic repricing
+
+- The separate price decision is limited to an existing active product in the synthetic HTTPS installation. New synthetic setup explicitly grants the existing `catalog.price.modify` permission to its initial operator. No role was added. Neither ownership, ordinary edit nor read grants confer it.
+- Reuse the current-session transaction, actor-scoped request hash, optimistic version, product price persistence and before/after audit and outbox snapshots. No schema migration, historical sale rewrite, currency conversion or new transport. The UI keeps the original product version and parses decimal input as BigInt before sending minor units as text. Synthetic HTTPS requires MXN scale 2 and a supplied amount, including explicit zero.
+- Follow-up proposal within Phase 1C: expire or revoke access on an already open synthetic page and clear stale views and pending edits. Device enrollment, role administration and production remain separate decisions.
