@@ -214,6 +214,7 @@ async function main() {
 	await w.getByLabel("Cantidad").fill("1");
 	await w.getByRole("button",{name:"Añadir línea"}).click();
 	await w.getByText(new RegExp(`1 × ${plainProduct.name}`)).waitFor();
+	const accountsBeforeSplit=await w.getByLabel("Cuenta seleccionada").locator("option").count();
 	await w.getByRole("checkbox",{name:new RegExp(`Dividir ${plainProduct.name} · 1`)}).check();
 	let attempted=0;
 	let splitKey="";
@@ -233,7 +234,7 @@ async function main() {
  await w.getByText("No tienes permiso vigente para recuperarlo. Se conserva sin reenviar.",{exact:false}).waitFor();
  assert.equal(await w.getByRole("button",{name:"Recuperar o reintentar"}).count(),0);
  assert.equal(await open.isEnabled(),false);
- assert.equal(await w.getByLabel("Cuenta seleccionada").locator("option").count(),1);
+ assert.equal(await w.getByLabel("Cuenta seleccionada").locator("option").count(),accountsBeforeSplit+1,"committed split creates exactly one destination even while edit is revoked");
  await w.getByRole("button",{name:"Actualizar",exact:true}).click();
  await page.waitForTimeout(150);
  assert.equal(attempted,1);
