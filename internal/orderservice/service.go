@@ -382,6 +382,9 @@ func (service *Service) UpdateTableName(ctx context.Context, token authenticatio
 		if table.Version != command.ExpectedVersion {
 			return MutationResult{}, ErrVersionConflict
 		}
+		if err := readTableOccupancy(ctx, tx, &table); err != nil {
+			return MutationResult{}, err
+		}
 		if table.Version == math.MaxInt64 {
 			return MutationResult{}, ErrVersionExhausted
 		}
@@ -498,6 +501,20 @@ func (service *Service) AssignAccountTable(ctx context.Context, token authentica
 				return MutationResult{}, ErrNotFound
 			}
 		}
+		beforeTables := make(map[catalog.ID]DiningTable, 2)
+		for _, changedID := range []*catalog.ID{previous, tableID} {
+			if changedID == nil {
+				continue
+			}
+			if _, seen := beforeTables[*changedID]; seen {
+				continue
+			}
+			before, err := readTableForOccupancy(ctx, tx, *changedID)
+			if err != nil {
+				return MutationResult{}, err
+			}
+			beforeTables[*changedID] = before
+		}
 		if account.Version == math.MaxInt64 {
 			return MutationResult{}, ErrVersionExhausted
 		}
@@ -517,6 +534,38 @@ func (service *Service) AssignAccountTable(ctx context.Context, token authentica
 		result := MutationResult{AccountID: accountID, AccountVersion: account.Version, Account: &account, TotalMinor: total, CurrencyCode: account.CurrencyCode, CurrencyScale: account.CurrencyScale}
 		if err := writeRecords(ctx, tx, actor, accountID, "account", accountID, "orders.account.table_assigned", account.Version, at, previous, result); err != nil {
 			return MutationResult{}, err
+		}
+		// Table occupancy has its own versioned stream. A move touches both
+		// aggregates; assignment and unassignment touch the one existing side.
+		unique := make(map[catalog.ID]struct{}, 2)
+		for _, changedID := range []*catalog.ID{previous, tableID} {
+			if changedID == nil {
+				continue
+			}
+			if _, seen := unique[*changedID]; seen {
+				continue
+			}
+			unique[*changedID] = struct{}{}
+			before := beforeTables[*changedID]
+			if err := ensureTableEventBaseline(ctx, tx, actor, before, at); err != nil {
+				return MutationResult{}, err
+			}
+			if before.Version == math.MaxInt64 {
+				return MutationResult{}, ErrVersionExhausted
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE dining_tables SET version=version+1,updated_at=? WHERE id=? AND version=?`, at, before.ID, before.Version); err != nil {
+				return MutationResult{}, persistenceError(ctx)
+			}
+			table := before
+			table.Version++
+			table.UpdatedAt = at
+			if err := readTableOccupancy(ctx, tx, &table); err != nil {
+				return MutationResult{}, err
+			}
+			occupancyResult := MutationResult{Table: &table}
+			if err := writeRecords(ctx, tx, actor, table.ID, "dining_table", table.ID, "orders.table.occupancy_changed", table.Version, at, before, occupancyResult); err != nil {
+				return MutationResult{}, err
+			}
 		}
 		return result, nil
 	})
@@ -1409,20 +1458,64 @@ func writeRecords(ctx context.Context, tx *sql.Tx, actor, accountID catalog.ID, 
 		return ErrIdentifierGeneration
 	}
 	payload, err := json.Marshal(struct {
-		ActorID catalog.ID     `json:"actor_id"`
-		Result  MutationResult `json:"result"`
-	}{actor, result})
+		ActorID  catalog.ID     `json:"actor_id"`
+		Previous any            `json:"previous,omitempty"`
+		Result   MutationResult `json:"result"`
+	}{actor, previous, result})
 	if err != nil {
 		return ErrPersistence
 	}
-	aggregateType := "account"
-	if entityType == "product_inventory" {
-		aggregateType = "product_inventory"
+	aggregateType := entityType
+	if aggregateType == "order_draft_line" {
+		aggregateType = "account"
 	}
 	if _, err = tx.ExecContext(ctx, `INSERT INTO outbox_events(id,event_type,aggregate_type,aggregate_id,aggregate_version,occurred_at,payload_json) VALUES(?,?,?,?,?,?,?)`, outboxID, event, aggregateType, accountID, version, at, string(payload)); err != nil {
 		return persistenceError(ctx)
 	}
 	return nil
+}
+
+func readTableOccupancy(ctx context.Context, tx *sql.Tx, table *DiningTable) error {
+	if table == nil {
+		return ErrPersistence
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM order_accounts WHERE table_id=? AND status='open'`, table.ID).Scan(&table.OpenAccounts); err != nil {
+		return persistenceError(ctx)
+	}
+	return nil
+}
+
+func readTableForOccupancy(ctx context.Context, tx *sql.Tx, id catalog.ID) (DiningTable, error) {
+	var table DiningTable
+	if err := tx.QueryRowContext(ctx, `SELECT id,display_name,status,version,created_by,created_at,updated_at FROM dining_tables WHERE id=?`, id).Scan(&table.ID, &table.Name, &table.Status, &table.Version, &table.CreatedBy, &table.CreatedAt, &table.UpdatedAt); errors.Is(err, sql.ErrNoRows) {
+		return DiningTable{}, ErrNotFound
+	} else if err != nil {
+		return DiningTable{}, persistenceError(ctx)
+	}
+	if err := readTableOccupancy(ctx, tx, &table); err != nil {
+		return DiningTable{}, err
+	}
+	return table, nil
+}
+
+// ensureTableEventBaseline creates a one-time starting point for v11 table
+// rows, whose old table events were stored in the legacy account stream. It
+// leaves every historical audit/outbox record intact and makes the new dining
+// table stream version explicit before the first occupancy transition.
+func ensureTableEventBaseline(ctx context.Context, tx *sql.Tx, actor catalog.ID, table DiningTable, at string) error {
+	var count int64
+	var last sql.NullInt64
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*),MAX(aggregate_version) FROM outbox_events WHERE aggregate_type='dining_table' AND aggregate_id=?`, table.ID).Scan(&count, &last); err != nil {
+		return persistenceError(ctx)
+	}
+	if count != 0 {
+		if !last.Valid || last.Int64 != table.Version {
+			return ErrPersistence
+		}
+		return nil
+	}
+	checkpoint := MutationResult{Table: &table}
+	return writeRecords(ctx, tx, actor, table.ID, "dining_table", table.ID, "orders.table.stream_checkpoint", table.Version, at, nil, checkpoint)
 }
 
 // ensureInventoryEventBaseline starts the canonical product_inventory outbox

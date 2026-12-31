@@ -1,5 +1,12 @@
 # Engineering evidence log
 
+## Phase 2B — table occupancy stream correction (synthetic; candidate)
+
+- Scope: corrected the v11 table event aggregate, exact occupancy snapshots and assignment/unassignment table version transitions. New table records use `aggregate_type=dining_table`; legacy v11 events remain immutable in their original account stream. The first new occupancy write for a table without a canonical table stream adds one version checkpoint. The same transaction updates the account pointer/version and table version, then appends account and table audit/outbox records. Outbox now carries the prior and resulting snapshots so the occupancy transition itself is durable and reviewable.
+- Independent regression adopted: two operators concurrently assigned separate accounts to one table; the stream captured `0→1`, `1→2`, rename preserved count `2` and exact replay returned the same count without an extra event; unassign emitted `2→1` and `1→0`; archive with one attached account was rejected. A v11-style legacy account aggregate stayed untouched and gained a table stream checkpoint on first use. An injected occupancy-outbox failure rolled the account pointer/version and table version back.
+- Local validation on Go 1.27.5: `$ GOCACHE=/tmp/pdv-gocache GOPATH=/tmp/pdv-gopath /tmp/go/bin/go test ./...` — PASS, all packages; `$ GOCACHE=/tmp/pdv-gocache GOPATH=/tmp/pdv-gopath CGO_ENABLED=1 /tmp/go/bin/go test -race ./internal/orderservice` — PASS; `$ GOCACHE=/tmp/pdv-gocache GOPATH=/tmp/pdv-gopath /tmp/go/bin/go vet ./...` — PASS. Hosted exact-SHA qualification is pending in this candidate entry; historical 2030b8e hosted runs do not qualify this change.
+- Limits: no UI or new HTTP routes, table layout, account move/split/join, SSE publisher, payments, delivery, production or real data. A synthetic account UI still depends on protected account routes and preserving the exact key/intent through disconnects, then reconciling the existing idempotency result after the same actor reconnects. Current catalog-only browser screenshots do not qualify an account flow.
+
 ## Phase 1C.5 — authorized interactive catalog management (qualified synthetic scope)
 
 - Branch `codex/phase-1c5-authorized-catalog` is pushed at `2163ebc171f4fd7a17bc8cd83854098607701ed0`; `git ls-remote` confirmed the same remote feature SHA. Remote `develop` remains `e4f86fb88534b29c030242f2df8bd95c6237f668`. No merge or release occurred.

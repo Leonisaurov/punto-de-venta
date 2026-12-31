@@ -120,7 +120,7 @@ func (fixture *orderFixture) withServices(t *testing.T, fn func(context.Context,
 	err := fixture.vault.WithStoreLease(ctx, func(lease *keycustody.StoreLease) error {
 		verifier, err := credential.NewLeaseVerifier(lease, credential.CandidateOWASP9MiB, 1, 0)
 		if err != nil {
-			return err
+			return fmt.Errorf("create fixture verifier: %w", err)
 		}
 		if fixture.credentialA == "" {
 			fixture.credentialA, err = verifier.CreatePasswordCredential(ctx, fixture.actorA, "synthetic operator alpha password")
@@ -142,16 +142,16 @@ func (fixture *orderFixture) withServices(t *testing.T, fn func(context.Context,
 		config.InstallationScope = installationID
 		sessions, err := authentication.NewService(verifier, config)
 		if err != nil {
-			return err
+			return fmt.Errorf("create fixture auth service: %w", err)
 		}
 		defer sessions.Close()
 		tokenA, err := sessions.Login(ctx, fixture.credentialA, "synthetic operator alpha password", authentication.SessionOptions{AbsoluteLifetime: 8 * time.Hour, InactivityLifetime: 30 * time.Minute})
 		if err != nil {
-			return err
+			return fmt.Errorf("login fixture actor A: %w", err)
 		}
 		tokenB, err := sessions.Login(ctx, fixture.credentialB, "synthetic operator beta password", authentication.SessionOptions{AbsoluteLifetime: 8 * time.Hour, InactivityLifetime: 30 * time.Minute})
 		if err != nil {
-			return err
+			return fmt.Errorf("login fixture actor B: %w", err)
 		}
 		currency, err := money.NewCurrency("MXN", 2)
 		if err != nil {
@@ -168,7 +168,7 @@ func (fixture *orderFixture) withServices(t *testing.T, fn func(context.Context,
 		return fn(ctx, lease, service, catalogReader, tokenA, tokenB)
 	})
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("order fixture setup failed: %v", err)
 	}
 }
 
@@ -1571,7 +1571,17 @@ func TestModalityPersistsExactCurrentTotalAndReplay(t *testing.T) {
 		if len(tables) != 1 || tables[0].OpenAccounts != 2 {
 			return fmt.Errorf("multiple accounts on table: %+v", tables)
 		}
-		if _, err := service.ArchiveTable(ctx, token, ArchiveTableCommand{Key: "table-archive-busy", TableID: table.ID.String(), ExpectedVersion: 1}); !errors.Is(err, ErrVersionConflict) {
+		occupiedRenameCommand := UpdateTableCommand{Key: "table-occupied-rename", TableID: table.ID.String(), Name: "Mesa ocupada", ExpectedVersion: tables[0].Version}
+		occupiedRename, err := service.UpdateTableName(ctx, tokenB, occupiedRenameCommand)
+		if err != nil || occupiedRename.OpenAccounts != 2 {
+			return fmt.Errorf("rename occupied table=%+v err=%v", occupiedRename, err)
+		}
+		occupiedReplay, err := service.UpdateTableName(ctx, tokenB, occupiedRenameCommand)
+		if err != nil || occupiedReplay.OpenAccounts != 2 || occupiedReplay.Version != occupiedRename.Version {
+			return fmt.Errorf("rename replay=%+v err=%v", occupiedReplay, err)
+		}
+		table.Version = occupiedRename.Version
+		if _, err := service.ArchiveTable(ctx, token, ArchiveTableCommand{Key: "table-archive-busy", TableID: table.ID.String(), ExpectedVersion: table.Version}); !errors.Is(err, ErrVersionConflict) {
 			return fmt.Errorf("occupied table archive err=%v", err)
 		}
 		if _, err := service.AssignAccountTable(ctx, token, AssignAccountTableCommand{Key: "table-unassign-first", AccountID: account.ID.String(), ExpectedAccountVersion: 4}); err != nil {
@@ -1580,7 +1590,11 @@ func TestModalityPersistsExactCurrentTotalAndReplay(t *testing.T) {
 		if _, err := service.AssignAccountTable(ctx, tokenB, AssignAccountTableCommand{Key: "table-unassign-second", AccountID: second.ID.String(), ExpectedAccountVersion: 4}); err != nil {
 			return err
 		}
-		renamed, err := service.UpdateTableName(ctx, token, UpdateTableCommand{Key: "table-rename", TableID: table.ID.String(), Name: "Terraza 2", ExpectedVersion: 1})
+		currentTables, err := service.ListTables(ctx, token)
+		if err != nil || len(currentTables) != 1 {
+			return fmt.Errorf("read table before rename: tables=%d err=%v", len(currentTables), err)
+		}
+		renamed, err := service.UpdateTableName(ctx, token, UpdateTableCommand{Key: "table-rename", TableID: table.ID.String(), Name: "Terraza 2", ExpectedVersion: currentTables[0].Version})
 		if err != nil {
 			return err
 		}
@@ -1600,7 +1614,119 @@ func TestModalityPersistsExactCurrentTotalAndReplay(t *testing.T) {
 		if retained != 4 {
 			return fmt.Errorf("retained assignment event count=%d", retained)
 		}
-		rollbackAccount, err := service.OpenAccount(ctx, token, "modality-rollback-open")
+		var diningTableEvents, occupancyEvents int
+		var occupancyPayloads []string
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM outbox_events WHERE aggregate_type='dining_table' AND aggregate_id=?`, table.ID).Scan(&diningTableEvents); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM outbox_events WHERE event_type='orders.table.occupancy_changed' AND aggregate_type='dining_table' AND aggregate_id=?`, table.ID).Scan(&occupancyEvents); err != nil {
+				return err
+			}
+			rows, err := tx.QueryContext(ctx, `SELECT payload_json FROM outbox_events WHERE event_type='orders.table.occupancy_changed' AND aggregate_type='dining_table' AND aggregate_id=? ORDER BY aggregate_version`, table.ID)
+			if err != nil {
+				return err
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var payload string
+				if err := rows.Scan(&payload); err != nil {
+					return err
+				}
+				occupancyPayloads = append(occupancyPayloads, payload)
+			}
+			return rows.Err()
+		}); err != nil {
+			return err
+		}
+		if diningTableEvents < 7 || occupancyEvents != 4 {
+			return fmt.Errorf("table event stream count=%d occupancy events=%d", diningTableEvents, occupancyEvents)
+		}
+		transitions := map[[2]int]bool{}
+		for _, payload := range occupancyPayloads {
+			var wire struct {
+				Previous struct {
+					OpenAccounts int `json:"open_accounts"`
+				} `json:"previous"`
+				Result struct {
+					Table *DiningTable `json:"table"`
+				} `json:"result"`
+			}
+			if err := json.Unmarshal([]byte(payload), &wire); err != nil {
+				return err
+			}
+			if wire.Result.Table == nil {
+				return errors.New("occupancy event omitted table snapshot")
+			}
+			transitions[[2]int{wire.Previous.OpenAccounts, wire.Result.Table.OpenAccounts}] = true
+		}
+		for _, expected := range [][2]int{{0, 1}, {1, 2}, {2, 1}, {1, 0}} {
+			if !transitions[expected] {
+				return fmt.Errorf("occupancy event missing exact transition %v; observed=%v payloads=%v", expected, transitions, occupancyPayloads)
+			}
+		}
+		legacyID, err := catalog.NewID()
+		if err != nil {
+			return err
+		}
+		legacyAt := time.Now().UTC().Format(time.RFC3339Nano)
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO dining_tables(id,display_name,status,version,created_by,created_at,updated_at) VALUES(?,?,'active',1,?,?,?)`, legacyID, "Legacy v11", account.OpenedBy, legacyAt, legacyAt); err != nil {
+				return err
+			}
+			legacyOutboxID, err := catalog.NewID()
+			if err != nil {
+				return err
+			}
+			_, err = tx.ExecContext(ctx, `INSERT INTO outbox_events(id,event_type,aggregate_type,aggregate_id,aggregate_version,occurred_at,payload_json) VALUES(?,?,?,?,?,?,?)`, legacyOutboxID, "orders.table.created", "account", legacyID, 1, legacyAt, `{"legacy_v11":true}`)
+			return err
+		}); err != nil {
+			return err
+		}
+		if _, err := service.AssignAccountTable(ctx, token, AssignAccountTableCommand{Key: "legacy-table-assignment", AccountID: account.ID.String(), TableID: legacyID.String(), ExpectedAccountVersion: 5}); err != nil {
+			return err
+		}
+		var checkpoint, immutableLegacy int
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM outbox_events WHERE aggregate_type='dining_table' AND aggregate_id=? AND event_type='orders.table.stream_checkpoint' AND aggregate_version=1`, legacyID).Scan(&checkpoint); err != nil {
+				return err
+			}
+			return tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM outbox_events WHERE aggregate_type='account' AND aggregate_id=? AND event_type='orders.table.created'`, legacyID).Scan(&immutableLegacy)
+		}); err != nil {
+			return err
+		}
+		if checkpoint != 1 || immutableLegacy != 1 {
+			return fmt.Errorf("v11 table checkpoint=%d preserved legacy row=%d", checkpoint, immutableLegacy)
+		}
+		rollbackTable, err := service.CreateTable(ctx, token, CreateTableCommand{Key: "table-rollback-create", Name: "Rollback target"})
+		if err != nil {
+			return err
+		}
+		rollbackAccount, err := service.OpenAccount(ctx, token, "table-rollback-open")
+		if err != nil {
+			return err
+		}
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `CREATE TRIGGER table_occupancy_test_fail BEFORE INSERT ON outbox_events WHEN NEW.event_type='orders.table.occupancy_changed' BEGIN SELECT RAISE(ABORT,'synthetic occupancy failure'); END`)
+			return err
+		}); err != nil {
+			return err
+		}
+		_, assignmentErr := service.AssignAccountTable(ctx, token, AssignAccountTableCommand{Key: "table-rollback-assign", AccountID: rollbackAccount.ID.String(), TableID: rollbackTable.ID.String(), ExpectedAccountVersion: 1})
+		if assignmentErr == nil {
+			return errors.New("assignment survived synthetic occupancy event failure")
+		}
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `DROP TRIGGER table_occupancy_test_fail`)
+			return err
+		}); err != nil {
+			return err
+		}
+		rollbackView, err := service.ReadAccount(ctx, token, rollbackAccount.ID.String())
+		if err != nil || rollbackView.Account.TableID != nil || rollbackView.Account.Version != 1 {
+			return fmt.Errorf("assignment rollback account=%+v err=%v", rollbackView.Account, err)
+		}
+		modalityRollbackAccount, err := service.OpenAccount(ctx, token, "modality-rollback-open")
 		if err != nil {
 			return err
 		}
@@ -1610,7 +1736,7 @@ func TestModalityPersistsExactCurrentTotalAndReplay(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		if _, err := service.SetAccountModality(ctx, token, SetAccountModalityCommand{Key: "modality-rollback", AccountID: rollbackAccount.ID.String(), ExpectedAccountVersion: 1, Modality: ModalityDelivery}); err == nil {
+		if _, err := service.SetAccountModality(ctx, token, SetAccountModalityCommand{Key: "modality-rollback", AccountID: modalityRollbackAccount.ID.String(), ExpectedAccountVersion: 1, Modality: ModalityDelivery}); err == nil {
 			return fmt.Errorf("modality outbox failure was accepted")
 		}
 		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
@@ -1619,12 +1745,12 @@ func TestModalityPersistsExactCurrentTotalAndReplay(t *testing.T) {
 		}); err != nil {
 			return err
 		}
-		rollbackView, err := service.ReadAccount(ctx, token, rollbackAccount.ID.String())
+		modalityRollbackView, err := service.ReadAccount(ctx, token, modalityRollbackAccount.ID.String())
 		if err != nil {
 			return err
 		}
-		if rollbackView.Account.Modality != ModalityUnassigned || rollbackView.Account.Version != 1 {
-			return fmt.Errorf("failed modality mutation persisted: %+v", rollbackView.Account)
+		if modalityRollbackView.Account.Modality != ModalityUnassigned || modalityRollbackView.Account.Version != 1 {
+			return fmt.Errorf("failed modality mutation persisted: %+v", modalityRollbackView.Account)
 		}
 		return nil
 	})
