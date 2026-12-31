@@ -88,6 +88,48 @@ async function fixtureLogin(fixture, credentialID, password) {
 	return { cookie, csrf: result.json.csrf_token };
 }
 
+async function qualifyOwnSessions(fixture, page) {
+	const sameActor = await fixtureLogin(fixture, fixture.credential_id, fixture.password);
+	const foreign = await fixtureLogin(fixture, fixture.read_only_credential_id, fixture.read_only_password);
+	const panel = page.getByRole("region", { name: "Mis sesiones activas" });
+	await page.getByRole("button", { name: "Mis sesiones", exact: true }).click();
+	await panel.getByText("Esta sesión", { exact: true }).waitFor();
+	assert.equal(await panel.locator(".session-card").count(), 2, "only own sessions displayed");
+	assert.equal(await panel.getByRole("button", { name: "Revocar sesión 1" }).count(), 1);
+	assert.equal(await panel.getByText("Actual", { exact: true }).count(), 1);
+	await panel.screenshot({ path: path.join(screenshotDirectory, "own-sessions-desktop.png") });
+	await page.setViewportSize({ width: 390, height: 844 });
+	assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "mobile page must not overflow");
+	await panel.screenshot({ path: path.join(screenshotDirectory, "own-sessions-mobile.png") });
+	const revoke = panel.getByRole("button", { name: "Revocar sesión 1" });
+	await revoke.click();
+	const confirm = page.getByRole("dialog", { name: "¿Revocar esta sesión?" });
+	await confirm.waitFor();
+	assert.equal(await confirm.getByRole("button", { name: "Cancelar" }).evaluate(el => document.activeElement === el), true, "safe initial keyboard focus");
+	await confirm.screenshot({ path: path.join(screenshotDirectory, "own-sessions-confirm.png") });
+	await page.keyboard.press("Escape");
+	await confirm.waitFor({ state: "hidden" });
+	assert.equal(await revoke.evaluate(el => document.activeElement === el), true, "native dialog restores invoker focus");
+	assert.equal((await fixtureRequest(fixture, "/api/session", sameActor)).status, 200);
+	await revoke.click();
+	await confirm.getByRole("button", { name: "Cancelar" }).click();
+	await confirm.waitFor({ state: "hidden" });
+	assert.equal((await fixtureRequest(fixture, "/api/session", sameActor)).status, 200);
+	await revoke.click();
+	await confirm.getByRole("button", { name: "Revocar sesión", exact: true }).click();
+	await panel.getByText("La solicitud se completó. Revisa las sesiones activas.").waitFor();
+	assert.equal(await panel.locator(".session-card").count(), 1);
+	assert.equal((await fixtureRequest(fixture, "/api/session", sameActor)).status, 401);
+	assert.equal((await fixtureRequest(fixture, "/api/session", foreign)).status, 200);
+	assert.equal(await panel.getByText("Esta sesión", { exact: true }).count(), 1);
+	await panel.screenshot({ path: path.join(screenshotDirectory, "own-sessions-revoked.png") });
+	await page.getByRole("button", { name: "Ocultar mis sesiones" }).click();
+	assert.equal(await page.locator(".session-card").count(), 0, "closed panel clears session data");
+	await page.setViewportSize({ width: 1440, height: 900 });
+	assert.equal((await fixtureRequest(fixture, "/api/logout", { ...foreign, method: "POST" })).status, 204);
+	console.log("PASS: Firefox own-session inventory, mobile fit, safe confirm focus, Escape and cancel no-op, selected revoke, other actor preserved.");
+}
+
 async function qualifySelectiveShiftEnd(fixture, page, loginButton) {
 	const bootstrap = await fixtureRequest(fixture, "/api/csrf");
 	const forged = await fixtureRequest(fixture, "/api/login", {
@@ -103,9 +145,12 @@ async function qualifySelectiveShiftEnd(fixture, page, loginButton) {
 	assert.equal(before.status, 200);
 	assert.deepEqual(before.json.permissions, ["catalog.read"]);
 	await page.locator("#new-product").fill("Borrador de jornada");
+	await page.getByRole("button", { name: "Mis sesiones", exact: true }).click();
+	await page.getByRole("button", { name: "Revocar sesión 1" }).click();
+	await page.getByRole("dialog", { name: "¿Revocar esta sesión?" }).waitFor();
 	fixtureProcess.stdin.write("end-shift-a\n");
 	await page.getByText("La sesión terminó. Vuelve a iniciar sesión para consultar el catálogo.").waitFor({ timeout: 8000 });
-	assert.equal(await page.locator(".product-row, #new-product").count(), 0);
+	assert.equal(await page.locator(".product-row, #new-product, .session-card, dialog[open]").count(), 0, "shift invalidation clears inventory and open confirmation");
 	assert.equal((await fixtureRequest(fixture, "/api/session", sameShift)).status, 401);
 	assert.equal((await fixtureRequest(fixture, "/api/catalog", sameShift)).status, 401);
 	const denied = await fixtureRequest(fixture, "/api/catalog/mutations", {
@@ -125,7 +170,7 @@ async function qualifySelectiveShiftEnd(fixture, page, loginButton) {
 	await loginButton.click();
 	await page.getByRole("heading", { name: "Agua de jamaica" }).waitFor({ state: "visible" });
 	assert.equal(await page.locator("#new-product").inputValue(), "");
-	console.log("PASS: two sessions in ended shift rejected, former CSRF mutation denied, other shift preserved, open Firefox cleared draft.");
+	console.log("PASS: two sessions in ended shift rejected, former CSRF mutation denied, other shift preserved, open Firefox cleared draft, session inventory and confirmation.");
 }
 
 async function main() {
@@ -264,6 +309,7 @@ async function main() {
 		return response.status;
 	});
 	assert.equal(rejectedMutation,403,"catalog mutation must reject invalid CSRF before processing");
+	await qualifyOwnSessions(fixture, page);
 	await qualifySelectiveShiftEnd(fixture, page, loginButton);
 	await page.screenshot({ path: path.join(screenshotDirectory, "desktop-catalog.png"), fullPage: true });
 	await page.getByLabel("Nombre", { exact: true }).first().fill("Categoría Firefox");
@@ -455,6 +501,13 @@ async function main() {
 	assert.equal(await page.getByRole("button", { name: "Archivar" }).count(), 0, "read-only user must not see archive controls");
 	assert.equal(await page.getByRole("button", { name: "Renombrar" }).count(), 0, "read-only user must not see category edit controls");
 	await page.screenshot({ path: path.join(screenshotDirectory, "read-only-catalog.png"), fullPage: true });
+	await page.getByRole("button", { name: "Mis sesiones", exact: true }).click();
+	const readOnlySessions = page.getByRole("region", { name: "Mis sesiones activas" });
+	await readOnlySessions.getByText("Esta sesión", { exact: true }).waitFor();
+	assert.equal(await readOnlySessions.locator(".session-card").count(), 1);
+	assert.equal(await readOnlySessions.getByRole("button", { name: /Revocar sesión/ }).count(), 0);
+	await readOnlySessions.screenshot({ path: path.join(screenshotDirectory, "own-sessions-read-only.png") });
+	await page.getByRole("button", { name: "Ocultar mis sesiones" }).click();
 	assert.equal(await page.getByRole("button", { name: "Cambiar precio" }).count(), 0);
 	const readOnlyMutationResults = await page.evaluate(async () => {
 		const session = await fetch("/api/session", { credentials: "same-origin", cache: "no-store" }).then((response) => response.json());

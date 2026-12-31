@@ -1,4 +1,4 @@
-name: Phase 1C.8 synthetic selective shift revocation qualification
+name: Phase 1C.9 synthetic own-session qualification
 
 on:
   push:
@@ -170,7 +170,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: phase-1c8-synthetic-browser-screenshots
+          name: phase-1c9-synthetic-browser-screenshots
           path: ${{ runner.temp }}/pvd-synthetic-browser-screenshots
           if-no-files-found: warn
           retention-days: 1

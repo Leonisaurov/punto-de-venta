@@ -1,5 +1,5 @@
 <script lang="ts">
-	import { onMount } from "svelte";
+	import { onMount, tick } from "svelte";
 
 	type Category = { id: string; name: string; active: boolean; version: string };
 	type Product = {
@@ -14,6 +14,7 @@
 	type Catalog = { categories: Category[]; products: Product[]; permissions: string[] };
 	type SessionResponse = { authenticated: true; csrf_token: string };
 	type CSRFResponse = { csrf_token: string };
+	type OwnSession = { id: string; current: boolean; created_at: string; last_activity: string };
 	type View = "loading" | "login" | "catalog" | "locked";
 
 	let view = $state<View>("loading");
@@ -131,12 +132,124 @@
 	let observedSession = "";
 	let retryLogout = $state(false);
 	let archiveTarget = $state("");
+	let sessionsOpen = $state(false);
+	let ownSessions = $state<OwnSession[]>([]);
+	let sessionsLoading = $state(false);
+	let sessionRevoking = $state(false);
+	let sessionsNotice = $state("");
+	let sessionSequence = 0;
+	let sessionTarget = $state<OwnSession | null>(null);
+	let sessionDialog = $state<HTMLDialogElement>();
+	const sessionDate = new Intl.DateTimeFormat("es-MX", { dateStyle: "medium", timeStyle: "medium" });
+
+	function resetOwnSessions(): void {
+		sessionSequence++;
+		sessionsOpen = sessionsLoading = sessionRevoking = false;
+		ownSessions = [];
+		sessionsNotice = "";
+		sessionTarget = null;
+		if (sessionDialog?.open) {
+			sessionDialog.returnValue = "";
+			sessionDialog.close();
+		}
+	}
+
+	function isOwnSessionResponse(value: unknown): value is { sessions: OwnSession[] } {
+		if (!isRecord(value) || !Array.isArray(value.sessions) || value.sessions.length > 1024) return false;
+		const rows = value.sessions;
+		return rows.every(row => isRecord(row) && typeof row.id === "string" && /^[A-Za-z0-9_-]{22}$/.test(row.id) &&
+			typeof row.current === "boolean" && typeof row.created_at === "string" && Number.isFinite(Date.parse(row.created_at)) &&
+			typeof row.last_activity === "string" && Number.isFinite(Date.parse(row.last_activity))) &&
+			rows.filter(row => row.current).length === 1 && new Set(rows.map(row => row.id)).size === rows.length;
+	}
+
+	async function loadOwnSessions(): Promise<void> {
+		if (!sessionsOpen || !csrfToken || view !== "catalog") return;
+		const version = epoch, sequence = ++sessionSequence;
+		const current = () => version === epoch && sequence === sessionSequence && sessionsOpen;
+		sessionsLoading = true;
+		try {
+			const response = await fetch("/api/sessions", {
+				cache: "no-store", credentials: "same-origin", signal: AbortSignal.timeout(5000),
+				headers: { "X-CSRF-Token": csrfToken },
+			});
+			if (!current()) return;
+			if (response.status === 401 || response.status === 403) return requireLogin(true);
+			if (!response.ok) throw new Error();
+			const payload: unknown = await response.json();
+			if (!current()) return;
+			if (!isOwnSessionResponse(payload)) throw new Error();
+			ownSessions = payload.sessions;
+		} catch {
+			if (current()) disconnected();
+		} finally {
+			if (current()) sessionsLoading = false;
+		}
+	}
+
+	function toggleOwnSessions(): void {
+		if (sessionsOpen) resetOwnSessions();
+		else {
+			sessionsOpen = true;
+			void loadOwnSessions();
+		}
+	}
+
+	async function confirmSessionRevoke(session: OwnSession): Promise<void> {
+		if (session.current || sessionsLoading || sessionRevoking || sessionTarget || !sessionsOpen) return;
+		const version = epoch;
+		sessionTarget = session;
+		await tick();
+		if (version !== epoch || !sessionsOpen || sessionTarget?.id !== session.id || !sessionDialog) return;
+		sessionDialog.returnValue = "";
+		sessionDialog.showModal();
+	}
+
+	function finishSessionConfirmation(event: Event): void {
+		const dialog = event.currentTarget as HTMLDialogElement;
+		const choice = dialog.returnValue;
+		dialog.returnValue = "";
+		const target = sessionTarget;
+		sessionTarget = null;
+		if (choice === "revoke" && target && sessionsOpen) void revokeOwnSession(target);
+	}
+
+	async function revokeOwnSession(target: OwnSession): Promise<void> {
+		if (!sessionsOpen || sessionRevoking || !csrfToken || target.current ||
+			!ownSessions.some(row => row.id === target.id && !row.current)) return;
+		const version = epoch;
+		sessionRevoking = true;
+		sessionsNotice = "";
+		try {
+			const response = await fetch("/api/sessions/revoke", {
+				method: "POST", cache: "no-store", credentials: "same-origin", signal: AbortSignal.timeout(5000),
+				headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
+				body: JSON.stringify({ id: target.id }),
+			});
+			if (version !== epoch || !sessionsOpen) return;
+			if (response.status === 401 || response.status === 403) return requireLogin(true);
+			if (response.status !== 204) throw new Error();
+			await loadOwnSessions();
+			if (version === epoch && sessionsOpen) {
+				sessionsNotice = "La solicitud se completó. Revisa las sesiones activas.";
+				sessionRevoking = false;
+				await tick();
+				if (version === epoch && sessionsOpen) document.getElementById("refresh-own-sessions")?.focus();
+			}
+		} catch {
+			if (version === epoch) disconnected();
+		} finally {
+			if (version === epoch) sessionRevoking = false;
+		}
+	}
+
 
 	function clearProtected(): number {
 		epoch++;
 		readSequence++;
 		probing = busy = catalogLoading = false;
 		catalog = null;
+		resetOwnSessions();
 		archiveTarget = "";
 		csrfToken = credentialID = password = search = selectedCategoryID = "";
 		draftName = draftCategory = newPrice = pendingKey = pendingIntent = "";
@@ -557,11 +670,55 @@
 					<button class="secondary-button" type="button" onclick={() => loadCatalog()} disabled={catalogLoading || busy}>
 						{catalogLoading ? "Actualizando…" : "Actualizar catálogo"}
 					</button>
+					<button class="secondary-button" type="button" onclick={toggleOwnSessions} aria-expanded={sessionsOpen} aria-controls="own-sessions-panel" disabled={busy || sessionRevoking}>
+						{sessionsOpen ? "Ocultar mis sesiones" : "Mis sesiones"}
+					</button>
 					<button class="secondary-button logout-button" type="button" onclick={logout} disabled={busy}>
 						Cerrar sesión
 					</button>
 				</div>
 			</div>
+			<section id="own-sessions-panel" class="session-panel" aria-labelledby="own-sessions-title" hidden={!sessionsOpen}>
+				{#if sessionsOpen}
+					<div class="session-panel-heading">
+						<div>
+							<h2 id="own-sessions-title">Mis sesiones activas</h2>
+							<p>Consulta los accesos de tu propia cuenta. No se muestran datos de otros usuarios ni identificadores de dispositivos.</p>
+						</div>
+						<button id="refresh-own-sessions" class="secondary-button" type="button" onclick={() => { sessionsNotice = ""; void loadOwnSessions(); }} disabled={sessionsLoading || sessionRevoking}>Actualizar sesiones</button>
+					</div>
+					{#if sessionsLoading && ownSessions.length === 0}
+						<p class="inline-status">Consultando sesiones…</p>
+					{:else}
+						<ul class="session-list" aria-busy={sessionsLoading || sessionRevoking}>
+							{#each ownSessions as session, index (session.id)}
+								<li class="session-card">
+									<div>
+										<h3>{session.current ? "Esta sesión" : "Otra sesión " + index}</h3>
+										<dl>
+											<div><dt>Inicio</dt><dd><time datetime={session.created_at}>{sessionDate.format(new Date(session.created_at))}</time></dd></div>
+											<div><dt>Última actividad</dt><dd><time datetime={session.last_activity}>{sessionDate.format(new Date(session.last_activity))}</time></dd></div>
+										</dl>
+									</div>
+									{#if session.current}<span class="session-badge">Actual</span>
+									{:else}<button class="secondary-button" type="button" onclick={() => confirmSessionRevoke(session)} disabled={sessionsLoading || sessionRevoking}>Revocar sesión {index}</button>{/if}
+								</li>
+							{/each}
+						</ul>
+					{/if}
+					<p class="session-status" role="status">{sessionsNotice}</p>
+				{/if}
+			</section>
+			<dialog bind:this={sessionDialog} class="session-confirm" aria-labelledby="revoke-session-title" aria-describedby="revoke-session-description" onclose={finishSessionConfirmation}>
+				<h2 id="revoke-session-title">¿Revocar esta sesión?</h2>
+				<p id="revoke-session-description">Se cerrará el otro acceso. Tu sesión actual permanecerá activa.</p>
+				{#if sessionTarget}<p>Inicio: <time datetime={sessionTarget.created_at}>{sessionDate.format(new Date(sessionTarget.created_at))}</time>.</p>{/if}
+				<form method="dialog" class="catalog-actions">
+					<button class="session-danger-button" value="revoke">Revocar sesión</button>
+					<!-- svelte-ignore a11y_autofocus (safe initial focus inside a native destructive confirmation) -->
+					<button class="secondary-button" value="cancel" autofocus>Cancelar</button>
+				</form>
+			</dialog>
 			<div class="catalog-actions" aria-label="Estado del catálogo">
 				<button class="secondary-button" aria-pressed={!showArchived} onclick={() => setArchived(false)} type="button">Activos</button>
 				<button class="secondary-button" aria-pressed={showArchived} onclick={() => setArchived(true)} type="button">Archivados</button>
