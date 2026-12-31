@@ -234,7 +234,14 @@ func (application *Application) RunWithReady(ctx context.Context, onReady func(S
 	return application.serveSynthetic(ctx, onReady, nil)
 }
 
-func (application *Application) serveSynthetic(ctx context.Context, onReady func(SyntheticInfo) error, fixture func(*keycustody.StoreLease, *authentication.Config, SyntheticInfo)) error {
+// syntheticFixtureHooks are supplied only by the build-tagged test fixture.
+// Normal synthetic serving does not associate a session with a test shift.
+type syntheticFixtureHooks struct {
+	shiftScopes map[credential.CredentialID]string
+	start       func(*authentication.Service)
+}
+
+func (application *Application) serveSynthetic(ctx context.Context, onReady func(SyntheticInfo) error, fixture func(*keycustody.StoreLease, *authentication.Config, SyntheticInfo) syntheticFixtureHooks) error {
 	if application == nil || ctx == nil {
 		return ErrInvalidConfig
 	}
@@ -289,14 +296,18 @@ func (application *Application) serveSynthetic(ctx context.Context, onReady func
 		}
 		authConfig := authentication.SyntheticConfig()
 		authConfig.InstallationScope = "synthetic-" + installationID
+		var fixtureHooks syntheticFixtureHooks
 		if fixture != nil {
-			fixture(lease, &authConfig, info)
+			fixtureHooks = fixture(lease, &authConfig, info)
 		}
 		sessions, err := authentication.NewService(verifier, authConfig)
 		if err != nil {
 			return err
 		}
 		defer sessions.Close()
+		if fixtureHooks.start != nil {
+			fixtureHooks.start(sessions)
+		}
 		reader, err := catalogservice.NewSessionReader(lease, sessions)
 		if err != nil {
 			return err
@@ -304,6 +315,7 @@ func (application *Application) serveSynthetic(ctx context.Context, onReady func
 		host := listener.Addr().String()
 		handler, err := httpapi.NewSyntheticHandler(httpapi.SyntheticConfig{
 			ExpectedHost: host, Transactions: lease, Sessions: sessions, Catalog: reader,
+			FixtureShiftScopes: fixtureHooks.shiftScopes,
 			SessionPolicy: authentication.SessionOptions{
 				AbsoluteLifetime: authConfig.MaxAbsoluteLifetime, InactivityLifetime: authConfig.MaxInactivityLifetime,
 			},

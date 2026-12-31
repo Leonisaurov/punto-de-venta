@@ -411,6 +411,54 @@ func TestSessionActivityCannotExtendAbsoluteExpiryAndInactiveSessionsExpire(t *t
 	}
 }
 
+func TestShiftEndRevokesAllMatchingSessionsOnly(t *testing.T) {
+	fixture := newTestFixture(t, func(config *Config) {
+		config.MaxSessions = 4
+		config.MaxSessionsPerActor = 4
+	})
+	proof := fixture.verified(t)
+	issue := func(scope string) SessionToken {
+		t.Helper()
+		options := defaultSessionOptions()
+		options.ShiftScope = scope
+		token, err := fixture.service.issueSession(context.Background(), proof, options)
+		if err != nil {
+			t.Fatalf("issue session for test scope %q: %v", scope, err)
+		}
+		return token
+	}
+	first, second := issue("fixture-shift-a"), issue("fixture-shift-a")
+	other, unscoped := issue("fixture-shift-b"), issue("")
+	for _, token := range []SessionToken{first, second, other, unscoped} {
+		if _, err := fixture.validate(token); err != nil {
+			t.Fatalf("session unexpectedly invalid before shift end: %v", err)
+		}
+	}
+	if count := fixture.service.RevokeShiftSessions(""); count != 0 {
+		t.Fatalf("empty scope revoked %d sessions", count)
+	}
+	if count := fixture.service.RevokeShiftSessions("fixture-shift-unknown"); count != 0 {
+		t.Fatalf("unknown scope revoked %d sessions", count)
+	}
+	if count := fixture.service.RevokeShiftSessions("fixture-shift-a"); count != 2 {
+		t.Fatalf("end of shift revoked %d sessions; want 2", count)
+	}
+	if count := fixture.service.RevokeShiftSessions("fixture-shift-a"); count != 0 {
+		t.Fatalf("repeated shift end revoked %d sessions", count)
+	}
+	for _, token := range []SessionToken{first, second} {
+		if _, err := fixture.validate(token); !errors.Is(err, ErrSessionInvalid) {
+			t.Fatalf("ended shift token validation error = %v; want invalid session", err)
+		}
+	}
+	for i, token := range []SessionToken{other, unscoped} {
+		identity, err := fixture.validate(token)
+		if err != nil || identity.ShiftScope != []string{"fixture-shift-b", ""}[i] {
+			t.Fatalf("unaffected scope should remain valid: %v", err)
+		}
+	}
+}
+
 func TestSessionCapacityAndExplicitRevocationScopes(t *testing.T) {
 	fixture := newTestFixture(t, func(config *Config) {
 		config.MaxSessions = 3

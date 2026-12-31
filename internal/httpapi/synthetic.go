@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"maps"
 	"mime"
 	"net"
 	"net/http"
@@ -41,16 +42,20 @@ type SyntheticConfig struct {
 	Sessions      *authentication.Service
 	Catalog       *catalogservice.SessionReader
 	SessionPolicy authentication.SessionOptions
+	// FixtureShiftScopes is server-owned test configuration. The login body
+	// never accepts a shift, and the normal synthetic app leaves this nil.
+	FixtureShiftScopes map[credential.CredentialID]string
 }
 
 type syntheticHandler struct {
-	expectedHost   string
-	expectedOrigin string
-	bootstrapCSRF  string
-	transactions   TransactionRunner
-	sessions       *authentication.Service
-	catalog        *catalogservice.SessionReader
-	sessionPolicy  authentication.SessionOptions
+	expectedHost       string
+	expectedOrigin     string
+	bootstrapCSRF      string
+	transactions       TransactionRunner
+	sessions           *authentication.Service
+	catalog            *catalogservice.SessionReader
+	sessionPolicy      authentication.SessionOptions
+	fixtureShiftScopes map[credential.CredentialID]string
 }
 
 type loginRequest struct {
@@ -109,6 +114,7 @@ func NewSyntheticHandler(config SyntheticConfig) (http.Handler, error) {
 		expectedHost: config.ExpectedHost, expectedOrigin: "https://" + config.ExpectedHost,
 		bootstrapCSRF: bootstrapCSRF, transactions: config.Transactions, sessions: config.Sessions,
 		catalog: config.Catalog, sessionPolicy: config.SessionPolicy,
+		fixtureShiftScopes: maps.Clone(config.FixtureShiftScopes),
 	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /api/csrf", handler.getCSRF)
@@ -190,7 +196,13 @@ func (handler *syntheticHandler) login(w http.ResponseWriter, request *http.Requ
 		http.Error(w, "solicitud inválida", http.StatusBadRequest)
 		return
 	}
-	token, csrfToken, err := handler.sessions.LoginWithCSRF(request.Context(), credential.CredentialID(input.CredentialID), input.Password, handler.sessionPolicy)
+	credentialID := credential.CredentialID(input.CredentialID)
+	policy := handler.sessionPolicy
+	if scope, ok := handler.fixtureShiftScopes[credentialID]; ok {
+		policy.ShiftScope = scope
+	}
+	// Login still verifies the exact credential before assigning the server's scope.
+	token, csrfToken, err := handler.sessions.LoginWithCSRF(request.Context(), credentialID, input.Password, policy)
 	if err != nil {
 		if request.Context().Err() != nil {
 			return

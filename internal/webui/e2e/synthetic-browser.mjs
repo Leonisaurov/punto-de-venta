@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn, execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync } from "node:fs";
+import https from "node:https";
 import os from "node:os";
 import path from "node:path";
 import { firefox } from "playwright";
@@ -34,6 +35,97 @@ function waitForFixture(processHandle) {
 			if (!ready) reject(new Error(`synthetic fixture exited before readiness (${code})`));
 		});
 	});
+}
+
+// Independent cookie jars share the same verified loopback HTTPS server,
+// without starting extra browser processes. Firefox exercises the open page;
+// these clients prove simultaneous server-side sessions in both shift scopes.
+function fixtureRequest(fixture, pathname, { method = "GET", cookie, csrf, body } = {}) {
+	return new Promise((resolve, reject) => {
+		const url = new URL(pathname, fixture.url);
+		assert.equal(url.origin, new URL(fixture.url).origin);
+		const headers = { Origin: url.origin, "Cache-Control": "no-store" };
+		if (cookie) headers.Cookie = cookie;
+		if (csrf) headers["X-CSRF-Token"] = csrf;
+		const payload = body === undefined ? undefined : JSON.stringify(body);
+		if (payload !== undefined) {
+			headers["Content-Type"] = "application/json";
+			headers["Content-Length"] = Buffer.byteLength(payload);
+		}
+		const request = https.request(url, {
+			method, headers, ca: readFileSync(fixture.root_certificate_path),
+			rejectUnauthorized: true, timeout: 5000,
+		}, (response) => {
+			const chunks = [];
+			response.on("data", (chunk) => chunks.push(chunk));
+			response.on("error", reject);
+			response.on("end", () => {
+				try {
+					assert.match(response.headers["cache-control"] ?? "", /no-store/);
+					const content = Buffer.concat(chunks).toString("utf8");
+					resolve({ status: response.statusCode, headers: response.headers,
+						json: response.headers["content-type"]?.includes("application/json") ? JSON.parse(content) : null });
+				} catch (error) { reject(error); }
+			});
+		});
+		request.on("timeout", () => request.destroy(new Error("synthetic HTTPS request timed out")));
+		request.on("error", reject);
+		request.end(payload);
+	});
+}
+
+async function fixtureLogin(fixture, credentialID, password) {
+	const bootstrap = await fixtureRequest(fixture, "/api/csrf");
+	assert.equal(bootstrap.status, 200);
+	const result = await fixtureRequest(fixture, "/api/login", {
+		method: "POST", csrf: bootstrap.json.csrf_token,
+		body: { credential_id: credentialID, password },
+	});
+	assert.equal(result.status, 200);
+	const cookie = result.headers["set-cookie"]?.find(value => value.startsWith("__Host-pvd_session="))?.split(";", 1)[0];
+	assert.ok(cookie, "fixture login must return a session cookie");
+	assert.ok(result.json?.csrf_token, "fixture login must return CSRF synchronizer");
+	return { cookie, csrf: result.json.csrf_token };
+}
+
+async function qualifySelectiveShiftEnd(fixture, page, loginButton) {
+	const bootstrap = await fixtureRequest(fixture, "/api/csrf");
+	const forged = await fixtureRequest(fixture, "/api/login", {
+		method: "POST", csrf: bootstrap.json.csrf_token,
+		body: { credential_id: fixture.credential_id, password: fixture.password, shift_scope: "fixture-shift-b" },
+	});
+	assert.equal(forged.status, 400, "login must not accept a client-selected shift scope");
+	const sameShift = await fixtureLogin(fixture, fixture.credential_id, fixture.password);
+	const otherShift = await fixtureLogin(fixture, fixture.read_only_credential_id, fixture.read_only_password);
+	assert.ok(sameShift.cookie !== otherShift.cookie, "independent sessions must have distinct opaque tokens");
+	assert.equal((await fixtureRequest(fixture, "/api/session", sameShift)).status, 200);
+	const before = await fixtureRequest(fixture, "/api/catalog", otherShift);
+	assert.equal(before.status, 200);
+	assert.deepEqual(before.json.permissions, ["catalog.read"]);
+	await page.locator("#new-product").fill("Borrador de jornada");
+	fixtureProcess.stdin.write("end-shift-a\n");
+	await page.getByText("La sesión terminó. Vuelve a iniciar sesión para consultar el catálogo.").waitFor({ timeout: 8000 });
+	assert.equal(await page.locator(".product-row, #new-product").count(), 0);
+	assert.equal((await fixtureRequest(fixture, "/api/session", sameShift)).status, 401);
+	assert.equal((await fixtureRequest(fixture, "/api/catalog", sameShift)).status, 401);
+	const denied = await fixtureRequest(fixture, "/api/catalog/mutations", {
+		...sameShift, method: "POST", body: { operation: "category.create", idempotency_key: "ended-fixture-shift", name: "No debe crearse" },
+	});
+	assert.equal(denied.status, 401, "revoked same-shift token with former CSRF must not mutate");
+	assert.equal((await fixtureRequest(fixture, "/api/session", otherShift)).status, 200);
+	const after = await fixtureRequest(fixture, "/api/catalog", otherShift);
+	assert.equal(after.status, 200);
+	assert.deepEqual(after.json, before.json, "other shift keeps read access and no mutation leaks from revoked shift");
+	await page.screenshot({ path: path.join(screenshotDirectory, "shift-ended.png"), fullPage: true });
+	assert.equal((await fixtureRequest(fixture, "/api/logout", { ...otherShift, method: "POST" })).status, 204);
+	// The fixture deliberately has fixed scopes, not real shift admission rules.
+	// A new login is only used to continue the remaining independent E2E cases.
+	await page.getByLabel("Identificador de acceso").fill(fixture.credential_id);
+	await page.getByLabel("Contraseña").fill(fixture.password);
+	await loginButton.click();
+	await page.getByRole("heading", { name: "Agua de jamaica" }).waitFor({ state: "visible" });
+	assert.equal(await page.locator("#new-product").inputValue(), "");
+	console.log("PASS: two sessions in ended shift rejected, former CSRF mutation denied, other shift preserved, open Firefox cleared draft.");
 }
 
 async function main() {
@@ -172,6 +264,7 @@ async function main() {
 		return response.status;
 	});
 	assert.equal(rejectedMutation,403,"catalog mutation must reject invalid CSRF before processing");
+	await qualifySelectiveShiftEnd(fixture, page, loginButton);
 	await page.screenshot({ path: path.join(screenshotDirectory, "desktop-catalog.png"), fullPage: true });
 	await page.getByLabel("Nombre", { exact: true }).first().fill("Categoría Firefox");
 	await page.getByRole("button", { name: "Crear categoría" }).click();

@@ -279,3 +279,7 @@ For each later decision append one compact entry:
 - Use passive server inspection and bounded polling for the synthetic HTTPS client. This does not select the Phase 1D event transport. Preserve authorization before idempotency lookup, atomic money changes and independent price permission.
 - Discard protected content, pending intents and drafts when invalidated. Ignore responses belonging to an earlier session epoch or superseded read. Keep the password and bearer out of browser storage. Explicit confirmation and cancellation now precede both archive commands.
 - Next proposed Phase 1C step under master v0.4 §11 SEC-02: bind synthetic sessions to an explicit shift and exercise the existing RevokeShiftSessions hook across simultaneous sessions, including unaffected scopes. No commercial shift accounting, role editor, LAN enrollment or production administration.
+
+## Phase 1C.8 candidate — server-owned test shift assignment
+
+For SEC-02, exercise the existing session manager's selective revocation rather than introducing a second token or a public shift-close route. A `browserfixture`-only stdin control revokes a fixed synthetic scope; normal HTTP login accepts the existing credential and password only. The other fixture identity and unscoped sessions must remain valid. Keep real jornada lifecycle, accounting, administrator policy and production admission separate. No schema or dependency change.
