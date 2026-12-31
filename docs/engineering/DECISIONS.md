@@ -295,3 +295,8 @@ Extend the existing synthetic catalog shell rather than adding a separate identi
 ## Phase 1C.10 candidate — user session lifetime restriction
 
 The existing server policy is the maximum, not client-editable configuration. Permit an optional pair of integer-second limits only for this login; reject malformed and excessive quantities before issuance, preserve current binding and CSRF, and match cookie Max-Age to selected absolute lifetime. Do not persist the preference or modify any other session. A collapsed native form group displays safe options; no change to real-data access, session authority, role administration or enrollment.
+
+
+## Phase 1C.11A candidate — invitation lifecycle, not enrollment
+
+SEC-02 and CREDENTIAL-AUTH-PLAN §3 require a temporary revocable single-use invitation separate from credentials, permissions and owner authority. Implement only the process-local synthetic primitive on the existing verified candidate. Use OS CSPRNG, digest-only storage, a fixed installation and distinct intended enrollment, bounded TTL/capacity, explicit revocation and atomic consumption. Do not wire it into application or transport until the attended primary-computer confirmation, authenticated identity, trusted binding and revocation contracts are reviewed. An invitation is not a business token. No production policy or device-enrollment claim; cumulative hosted gates remain open.

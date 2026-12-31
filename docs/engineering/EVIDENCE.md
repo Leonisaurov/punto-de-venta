@@ -458,3 +458,20 @@ Synthetic Firefox flow passed: trusted HTTPS, login, authorized catalog, respons
 ```
 
 Guard exits 0: focused test 200.3 MiB sampled peak; frontend 436.9/230.0 MiB; build 292.5 MiB; Firefox 258.5 MiB; Go regression 237.1 MiB. 31 authentic screenshots privately saved, including `session-limits-desktop.png`, `session-limits-mobile.png`, `short-session-expired.png` and previous regressions. Synthetic five-minute clock advancement is a fixture-only action, not a real five-minute wait. Actual browser selected max age 3600, idle 300; malformed and excessive limits rejected, no cookie issued, other actor unaffected, default controls restored. The earlier absolute expiry regression remains, not a new physical timing qualification. No schema, dependency, production policy, or hosted platform changes. Hosted exact-SHA CI and real devices NOT TESTED.
+
+
+### Phase 1C.11A candidate — isolated invitation lifecycle (2026-12-31 UTC)
+
+Source `4109e52dc8bac006c9dd2c93305f05cfc47739db` on `codex/phase-1c11a-invitations`; cumulative 1C.8–1C.10 retained. Changed `internal/enrollment/invitation.go` and `invitation_test.go`. Go 1.27.5 isolated Linux, owned sampled guard with one worker, 2,560 MiB host reserve, peak 259.5 MiB complete targeted test process group.
+
+```text
+$ go test -p=1 -parallel=1 -timeout=60s -tags browserfixture ./internal/enrollment ./internal/authentication ./internal/app ./internal/httpapi ./internal/catalogservice -count=1
+ok      github.com/Leonisaurov/punto-de-venta/internal/enrollment  0.002s
+ok      github.com/Leonisaurov/punto-de-venta/internal/authentication  1.799s
+ok      github.com/Leonisaurov/punto-de-venta/internal/app  2.903s
+ok      github.com/Leonisaurov/punto-de-venta/internal/httpapi  0.010s
+ok      github.com/Leonisaurov/punto-de-venta/internal/catalogservice  7.664s
+$ go vet ./internal/enrollment
+```
+
+Vet exited 0 (guard peak 129.4 MiB). Seven tests cover exact installation and intended enrollment, malformed/canonical and replay, digest record/redacted formatting, capacity/no eviction, exclusive expiry, selective repeated revoke, backward/zero clock, restart/close, 32 concurrent consumes (exactly one), concurrent issue/revoke and bounded configuration. No real device, browser route, QR, production, or actor enrollment. No UI modifications; previous 1C.10 actual Firefox evidence remains valid for that source. Full hosted Windows/Linux/Firefox and race-detector gates NOT TESTED on this new SHA.
