@@ -207,6 +207,13 @@
 	}
 
 	function openAccount(): void { void send("account.open", {}); }
+	function selectAccount(id: string): void {
+		selected = id;
+		selectedTransferLines = [];
+		transferSelectionScope = id && snapshot.accounts.find(item => item.account.id === id)
+			? `${id}:${snapshot.accounts.find(item => item.account.id === id)!.account.version}` : "";
+		joinTargetID = "";
+	}
 	function setModality(account: Account, modality: string): void { void send("account.modality.set", { account_id: account.id, expected_account_version: account.version, modality }); }
 	function assign(account: Account, tableID: string): void { void send("account.table.assign", { account_id: account.id, expected_account_version: account.version, table_id: tableID }); }
 	function createTable(): void { if (!permits("table.create")) return; void send("table.create", { name: tableName }); tableName = ""; }
@@ -273,7 +280,7 @@
 			{#if !permissions.includes(draftPermission)}<p>Solo puedes consultar las cuentas; no tienes permiso para editarlas.</p>{/if}
 			{#if !permissions.includes(tableAssignPermission)}<p>No tienes permiso para asignar mesas.</p>{/if}
 			<button class="primary-button" type="button" onclick={openAccount} disabled={!permits("account.open") || busy || !online || blockedIdentity || !storageReady || !!pending}>Abrir cuenta</button>
-			{#if snapshot.accounts.length === 0}<p>No hay cuentas abiertas.</p>{:else}<label for="account-select">Cuenta seleccionada</label><select id="account-select" bind:value={selected}>{#each snapshot.accounts as row (row.account.id)}<option value={row.account.id}>Cuenta {row.account.id.slice(0, 8)} · {row.draft_lines.length} líneas</option>{/each}</select>{/if}
+			{#if snapshot.accounts.length === 0}<p>No hay cuentas abiertas.</p>{:else}<label for="account-select">Cuenta seleccionada</label><select id="account-select" value={selected} onchange={(event) => selectAccount(event.currentTarget.value)}>{#each snapshot.accounts as row (row.account.id)}<option value={row.account.id}>Cuenta {row.account.id.slice(0, 8)} · {row.draft_lines.length} líneas</option>{/each}</select>{/if}
 		{#if selectedView}
 				<div class="orders-account"><p><strong>Modalidad:</strong> {selectedView.account.modality} · <strong>Total:</strong> {selectedView.account.currency_code} {minorDecimal(selectedView.total_minor, selectedView.account.currency_scale)}</p>
 					<label for="modality">Modalidad</label><select id="modality" value={selectedView.account.modality} onchange={(event) => setModality(selectedView.account, (event.currentTarget as HTMLSelectElement).value)} disabled={!permits("account.modality.set") || busy || !online || blockedIdentity || !storageReady || !!pending}><option value="unassigned" disabled>Sin asignar</option><option value="dine_in">En mesa</option><option value="takeaway">Para llevar</option><option value="counter">Mostrador</option><option value="delivery">Entrega</option><option value="preorder">Preorden</option></select>

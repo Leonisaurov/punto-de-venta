@@ -499,6 +499,8 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 	assert.equal(await workspace.getByRole("button", { name: "Dividir líneas seleccionadas" }).isDisabled(), true, "selection from another account may not enable split");
 	assert.equal(await workspace.getByRole("checkbox", { name: /Dividir/ }).isChecked(), false, "foreign selected line is not shown as selected");
 	await workspace.getByLabel("Mesa", { exact: true }).selectOption(table.json.tables.find(item => item.name === "Mesa Firefox").id);
+	await page.getByText("Cambio guardado.", { exact: true }).waitFor();
+	await workspace.getByText(/Mesa Firefox · active · 1 cuentas/).waitFor();
 	assert.equal(await workspace.getByLabel("Integrar esta cuenta en").locator("option").count(), 1, "table-assigned source has no incompatible join destination");
 	assert.equal(await workspace.getByRole("button", { name: "Integrar cuenta" }).isDisabled(), true);
 	await workspace.screenshot({ path: path.join(screenshotDirectory, "orders-transfer-selection-scoped.png"), fullPage: true });
