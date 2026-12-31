@@ -684,8 +684,24 @@ func TestChoiceReplacementRequiresCurrentCatalogAndPricePermissions(t *testing.T
 		if result, err := catalogReader.Reconcile(ctx, tokenA, catalogservice.SessionCommand{Operation: "product.choices.replace", Key: "choice-dual-permission", ID: fixture.productID.String(), ExpectedVersion: 1, ChoiceGroups: []catalogservice.ChoiceGroupInput{{Name: "Default con precio", MinSelections: 1, MaxSelections: 1, Options: []catalogservice.ChoiceOptionInput{{Name: "Más", PriceDeltaMinor: 200, Default: true}}}}}); !errors.Is(err, catalogservice.ErrForbidden) || result.State != catalogservice.ReconciliationInconclusive {
 			return fmt.Errorf("replay reconciliation bypassed current price permission: state=%v err=%v", result.State, err)
 		}
-		if _, err := catalogReader.Mutate(ctx, tokenA, catalogservice.SessionCommand{Operation: "product.choices.replace", Key: "choice-dual-permission", ID: fixture.productID.String(), ExpectedVersion: 1, ChoiceGroups: []catalogservice.ChoiceGroupInput{{Name: "Default con precio", MinSelections: 1, MaxSelections: 1, Options: []catalogservice.ChoiceOptionInput{{Name: "Más", PriceDeltaMinor: 200, Default: true}}}}}); !errors.Is(err, catalogservice.ErrForbidden) {
+		committed := catalogservice.SessionCommand{Operation: "product.choices.replace", Key: "choice-dual-permission", ID: fixture.productID.String(), ExpectedVersion: 1, ChoiceGroups: []catalogservice.ChoiceGroupInput{{Name: "Default con precio", MinSelections: 1, MaxSelections: 1, Options: []catalogservice.ChoiceOptionInput{{Name: "Más", PriceDeltaMinor: 200, Default: true}}}}}
+		if _, err := catalogReader.Mutate(ctx, tokenA, committed); !errors.Is(err, catalogservice.ErrForbidden) {
 			return fmt.Errorf("exact replay bypassed current price permission: %v", err)
+		}
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO role_permission_grants(role_id,permission_id) VALUES(?,?)`, orderTestRoleA, string(authorization.PermissionCatalogPriceModify)); err != nil {
+				return err
+			}
+			_, err := tx.ExecContext(ctx, `DELETE FROM role_permission_grants WHERE role_id=? AND permission_id=?`, orderTestRoleA, string(authorization.PermissionCatalogEdit))
+			return err
+		}); err != nil {
+			return err
+		}
+		if _, err := catalogReader.Mutate(ctx, tokenA, committed); !errors.Is(err, catalogservice.ErrForbidden) {
+			return fmt.Errorf("exact replay bypassed current catalog.edit permission: %v", err)
+		}
+		if result, err := catalogReader.Reconcile(ctx, tokenA, committed); !errors.Is(err, catalogservice.ErrForbidden) || result.State != catalogservice.ReconciliationInconclusive {
+			return fmt.Errorf("reconciliation bypassed current catalog.edit permission: state=%v err=%v", result.State, err)
 		}
 		return nil
 	})
