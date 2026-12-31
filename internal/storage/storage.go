@@ -15,7 +15,7 @@ import (
 
 const (
 	databaseKeySize      = 32
-	currentSchemaVersion = 11
+	currentSchemaVersion = 12
 )
 
 var (
@@ -356,6 +356,9 @@ func migrate(ctx context.Context, db *sql.DB, allowUninitialized bool) error {
 		case 10:
 			statements = schemaV11Migration
 			nextVersion = 11
+		case 11:
+			statements = schemaV12Migration
+			nextVersion = 12
 		default:
 			return ErrUnsupportedSchema
 		}
@@ -706,6 +709,20 @@ var schemaV11Migration = []string{
 	`CREATE TRIGGER dining_tables_no_delete BEFORE DELETE ON dining_tables BEGIN SELECT RAISE(ABORT,'table history is retained'); END`,
 	`ALTER TABLE order_accounts ADD COLUMN table_id TEXT REFERENCES dining_tables(id) ON UPDATE RESTRICT ON DELETE RESTRICT`,
 	`CREATE INDEX order_accounts_table_status ON order_accounts(table_id,status,id)`,
+}
+
+// schemaV12Migration retains account joins without rewriting immutable v11
+// account rows. A joined source remains readable as history but is excluded
+// from active account listings and can no longer accept draft mutations.
+var schemaV12Migration = []string{
+	`CREATE TABLE order_account_closures (
+		source_account_id TEXT NOT NULL PRIMARY KEY REFERENCES order_accounts(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		destination_account_id TEXT NOT NULL REFERENCES order_accounts(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		closed_by TEXT NOT NULL REFERENCES actors(actor_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		closed_at TEXT NOT NULL CHECK(typeof(closed_at)='text' AND length(closed_at)>0),
+		CHECK(source_account_id <> destination_account_id)
+	)`,
+	`CREATE INDEX order_account_closures_destination ON order_account_closures(destination_account_id)`,
 }
 
 func applyMigration(ctx context.Context, db *sql.DB, statements []string, nextVersion int) error {

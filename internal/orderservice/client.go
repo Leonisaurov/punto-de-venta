@@ -103,7 +103,7 @@ func (service *Service) withOrdersRead(ctx context.Context, token authentication
 }
 
 func listOpenAccounts(ctx context.Context, tx *sql.Tx) ([]AccountView, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT id FROM order_accounts WHERE status='open' ORDER BY opened_at,id`)
+	rows, err := tx.QueryContext(ctx, `SELECT a.id FROM order_accounts a WHERE a.status='open' AND NOT EXISTS(SELECT 1 FROM order_account_closures c WHERE c.source_account_id=a.id) ORDER BY a.opened_at,a.id`)
 	if err != nil {
 		return nil, persistenceError(ctx)
 	}

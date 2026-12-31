@@ -267,7 +267,7 @@ func TestTLSIdentityV4ToV6MigrationPreservesDataAndRollsBackAtomically(t *testin
 		if _, err := tx.ExecContext(ctx, `DROP TABLE product_choice_groups`); err != nil {
 			return err
 		}
-		for _, statement := range []string{`DROP INDEX IF EXISTS order_accounts_table_status`, `DROP TABLE IF EXISTS dining_tables`, `DROP TABLE order_accounts`} {
+		for _, statement := range []string{`DROP TABLE IF EXISTS order_account_closures`, `DROP INDEX IF EXISTS order_accounts_table_status`, `DROP TABLE IF EXISTS dining_tables`, `DROP TABLE order_accounts`} {
 			if _, err := tx.ExecContext(ctx, statement); err != nil {
 				return err
 			}
@@ -371,7 +371,7 @@ func TestTLSIdentityV4ToV6MigrationPreservesDataAndRollsBackAtomically(t *testin
 		if _, err := tx.ExecContext(ctx, `DROP TABLE product_choice_groups`); err != nil {
 			return err
 		}
-		for _, statement := range []string{`DROP INDEX IF EXISTS order_accounts_table_status`, `DROP TABLE IF EXISTS dining_tables`, `DROP TABLE order_accounts`} {
+		for _, statement := range []string{`DROP TABLE IF EXISTS order_account_closures`, `DROP INDEX IF EXISTS order_accounts_table_status`, `DROP TABLE IF EXISTS dining_tables`, `DROP TABLE order_accounts`} {
 			if _, err := tx.ExecContext(ctx, statement); err != nil {
 				return err
 			}
@@ -445,7 +445,7 @@ func TestOwnerBindingV5ToV6MigrationPreservesTLSAndHistoryWithoutBinding(t *test
 		if _, err := tx.ExecContext(ctx, `DROP TABLE product_choice_groups`); err != nil {
 			return err
 		}
-		for _, statement := range []string{`DROP INDEX IF EXISTS order_accounts_table_status`, `DROP TABLE IF EXISTS dining_tables`, `DROP TABLE order_accounts`} {
+		for _, statement := range []string{`DROP TABLE IF EXISTS order_account_closures`, `DROP INDEX IF EXISTS order_accounts_table_status`, `DROP TABLE IF EXISTS dining_tables`, `DROP TABLE order_accounts`} {
 			if _, err := tx.ExecContext(ctx, statement); err != nil {
 				return err
 			}
@@ -942,7 +942,7 @@ func TestDraftOrderSchemaV6ToV7MigrationRollsBackAndRetries(t *testing.T) {
 		if _, err := tx.ExecContext(ctx, `DROP TABLE product_choice_groups`); err != nil {
 			return err
 		}
-		for _, statement := range []string{`DROP INDEX IF EXISTS order_accounts_table_status`, `DROP TABLE IF EXISTS dining_tables`, `DROP TABLE order_accounts`} {
+		for _, statement := range []string{`DROP TABLE IF EXISTS order_account_closures`, `DROP INDEX IF EXISTS order_accounts_table_status`, `DROP TABLE IF EXISTS dining_tables`, `DROP TABLE order_accounts`} {
 			if _, err := tx.ExecContext(ctx, statement); err != nil {
 				return err
 			}
@@ -988,7 +988,7 @@ func TestDraftOrderSchemaV6ToV7MigrationRollsBackAndRetries(t *testing.T) {
 		if _, err := tx.ExecContext(ctx, `DROP TABLE product_choice_groups`); err != nil {
 			return err
 		}
-		for _, statement := range []string{`DROP INDEX IF EXISTS order_accounts_table_status`, `DROP TABLE IF EXISTS dining_tables`, `DROP TABLE order_accounts`} {
+		for _, statement := range []string{`DROP TABLE IF EXISTS order_account_closures`, `DROP INDEX IF EXISTS order_accounts_table_status`, `DROP TABLE IF EXISTS dining_tables`, `DROP TABLE order_accounts`} {
 			if _, err := tx.ExecContext(ctx, statement); err != nil {
 				return err
 			}
@@ -1097,7 +1097,7 @@ func TestChoiceSchemaV7ToV8MigrationRollsBackAndRetries(t *testing.T) {
 }
 
 func dropSchemaV9(ctx context.Context, tx *sql.Tx) error {
-	for _, statement := range []string{`DROP INDEX IF EXISTS order_accounts_table_status`, `DROP TABLE IF EXISTS dining_tables`, `DROP TABLE inventory_reservations`, `DROP TABLE order_confirmation_lines`, `DROP TABLE order_confirmations`, `DROP TABLE product_inventory_state`, `ALTER TABLE order_accounts DROP COLUMN modality_code`, `ALTER TABLE order_accounts DROP COLUMN table_id`} {
+	for _, statement := range []string{`DROP TABLE IF EXISTS order_account_closures`, `DROP INDEX IF EXISTS order_accounts_table_status`, `DROP TABLE IF EXISTS dining_tables`, `DROP TABLE inventory_reservations`, `DROP TABLE order_confirmation_lines`, `DROP TABLE order_confirmations`, `DROP TABLE product_inventory_state`, `ALTER TABLE order_accounts DROP COLUMN modality_code`, `ALTER TABLE order_accounts DROP COLUMN table_id`} {
 		if _, err := tx.ExecContext(ctx, statement); err != nil {
 			return err
 		}

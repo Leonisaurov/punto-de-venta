@@ -15,19 +15,23 @@ import (
 )
 
 type ReconcileCommand struct {
-	Operation              string
-	Key                    string
-	AccountID              string
-	TableID                string
-	Modality               string
-	Name                   string
-	ExpectedAccountVersion int64
-	ProductID              string
-	ExpectedProductVersion int64
-	Quantity               int64
-	Selections             []ChoiceSelection
-	LineID                 string
-	ExpectedLineVersion    int64
+	Operation                  string
+	Key                        string
+	AccountID                  string
+	TableID                    string
+	Modality                   string
+	Name                       string
+	ExpectedAccountVersion     int64
+	ProductID                  string
+	ExpectedProductVersion     int64
+	Quantity                   int64
+	Selections                 []ChoiceSelection
+	LineID                     string
+	ExpectedLineVersion        int64
+	ExpectedDestinationVersion int64
+	SourceAccountID            string
+	DestinationAccountID       string
+	LineIDs                    []string
 }
 
 // ReconcileMutation performs read-only, exact-fingerprint recovery for the
@@ -135,6 +139,48 @@ func (service *Service) ReconcileMutation(ctx context.Context, token authenticat
 			ExpectedLineVersion    int64      `json:"expected_line_version"`
 			Quantity               int64      `json:"quantity"`
 		}{command.Key, accountID, command.ExpectedAccountVersion, lineID, command.ExpectedLineVersion, command.Quantity}
+	case "account.draft.split":
+		accountID, err = parseID(command.SourceAccountID)
+		if err != nil || command.ExpectedAccountVersion <= 0 || len(command.LineIDs) == 0 || len(command.LineIDs) > 100 {
+			return ReconciliationResult{}, ErrInvalidCommand
+		}
+		lineIDs := make([]catalog.ID, 0, len(command.LineIDs))
+		seen := make(map[catalog.ID]struct{}, len(command.LineIDs))
+		for _, raw := range command.LineIDs {
+			id, parseErr := parseID(raw)
+			if parseErr != nil {
+				return ReconciliationResult{}, ErrInvalidCommand
+			}
+			if _, ok := seen[id]; ok {
+				return ReconciliationResult{}, ErrInvalidCommand
+			}
+			seen[id] = struct{}{}
+			lineIDs = append(lineIDs, id)
+		}
+		permission = authorization.PermissionOrdersDraftEdit
+		intent = struct {
+			Key     string       `json:"key"`
+			Source  catalog.ID   `json:"source_account_id"`
+			Version int64        `json:"expected_source_version"`
+			Lines   []catalog.ID `json:"line_ids"`
+		}{command.Key, accountID, command.ExpectedAccountVersion, lineIDs}
+	case "account.draft.join":
+		accountID, err = parseID(command.SourceAccountID)
+		if err != nil {
+			return ReconciliationResult{}, ErrInvalidCommand
+		}
+		destinationID, parseErr := parseID(command.DestinationAccountID)
+		if parseErr != nil || accountID == destinationID || command.ExpectedAccountVersion <= 0 || command.ExpectedDestinationVersion <= 0 {
+			return ReconciliationResult{}, ErrInvalidCommand
+		}
+		permission = authorization.PermissionOrdersDraftEdit
+		intent = struct {
+			Key                string     `json:"key"`
+			Source             catalog.ID `json:"source_account_id"`
+			Destination        catalog.ID `json:"destination_account_id"`
+			SourceVersion      int64      `json:"expected_source_version"`
+			DestinationVersion int64      `json:"expected_destination_version"`
+		}{command.Key, accountID, destinationID, command.ExpectedAccountVersion, command.ExpectedDestinationVersion}
 	default:
 		return ReconciliationResult{}, ErrInvalidCommand
 	}

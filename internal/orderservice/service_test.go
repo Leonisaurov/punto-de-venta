@@ -747,7 +747,7 @@ func TestV7IdempotencyResultsSurviveV8MigrationAndReconcileReadOnly(t *testing.T
 			if err != nil {
 				return err
 			}
-			for _, statement := range []string{`DROP INDEX IF EXISTS order_accounts_table_status`, `DROP TABLE IF EXISTS dining_tables`, `ALTER TABLE order_accounts DROP COLUMN table_id`, `DROP TABLE inventory_reservations`, `DROP TABLE order_confirmation_lines`, `DROP TABLE order_confirmations`, `DROP TABLE product_inventory_state`, `DROP TABLE product_choice_options`, `DROP TABLE product_choice_groups`, `ALTER TABLE order_draft_lines DROP COLUMN applied_options_json`, `ALTER TABLE order_accounts DROP COLUMN modality_code`, `PRAGMA user_version=7`} {
+			for _, statement := range []string{`DROP TABLE IF EXISTS order_account_closures`, `DROP INDEX IF EXISTS order_accounts_table_status`, `DROP TABLE IF EXISTS dining_tables`, `ALTER TABLE order_accounts DROP COLUMN table_id`, `DROP TABLE inventory_reservations`, `DROP TABLE order_confirmation_lines`, `DROP TABLE order_confirmations`, `DROP TABLE product_inventory_state`, `DROP TABLE product_choice_options`, `DROP TABLE product_choice_groups`, `ALTER TABLE order_draft_lines DROP COLUMN applied_options_json`, `ALTER TABLE order_accounts DROP COLUMN modality_code`, `PRAGMA user_version=7`} {
 				if _, err := tx.ExecContext(ctx, statement); err != nil {
 					return err
 				}
@@ -772,7 +772,7 @@ func TestV7IdempotencyResultsSurviveV8MigrationAndReconcileReadOnly(t *testing.T
 	fixture.withServices(t, func(ctx context.Context, lease *keycustody.StoreLease, service *Service, _ *catalogservice.SessionReader, tokenA, _ authentication.SessionToken) error {
 		var version int
 		err := lease.Transaction(ctx, func(tx *sql.Tx) error { return tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version) })
-		if err != nil || version != 11 {
+		if err != nil || version != 12 {
 			return fmt.Errorf("schema after v7->v8 migration=%d err=%v", version, err)
 		}
 		account, err := service.OpenAccount(ctx, tokenA, "audit-v7-open")
@@ -1081,13 +1081,29 @@ func triggerName(name string) string {
 }
 
 func TestConfirmDraftReservesTrackedInventoryAndSnapshotsUntrackedLines(t *testing.T) {
-	fixture := newOrderFixture(t, 125, 0)
-	fixture.withServices(t, func(ctx context.Context, lease *keycustody.StoreLease, service *Service, _ *catalogservice.SessionReader, token authentication.SessionToken, _ authentication.SessionToken) error {
+	fixture := newOrderFixture(t, 4200, 0)
+	fixture.withServices(t, func(ctx context.Context, lease *keycustody.StoreLease, service *Service, catalogReader *catalogservice.SessionReader, token, tokenB authentication.SessionToken) error {
+		if _, err := catalogReader.Mutate(ctx, token, catalogservice.SessionCommand{Operation: "product.choices.replace", Key: "confirm-choice-rules", ID: fixture.productID.String(), ExpectedVersion: 1, ChoiceGroups: []catalogservice.ChoiceGroupInput{{Name: "Preparación", MinSelections: 0, MaxSelections: 1, Options: []catalogservice.ChoiceOptionInput{{Name: "Extra", PriceDeltaMinor: 500}}}}}); err != nil {
+			return err
+		}
+		state, err := catalogReader.Read(ctx, token)
+		if err != nil {
+			return err
+		}
+		var group catalogservice.ChoiceGroup
+		for _, item := range state.ChoiceGroups {
+			if item.Name == "Preparación" && item.ProductID == fixture.productID {
+				group = item
+			}
+		}
+		if group.ID == "" || len(group.Options) != 1 {
+			return errors.New("configured lifecycle options missing")
+		}
 		account, err := service.OpenAccount(ctx, token, "confirm-open")
 		if err != nil {
 			return err
 		}
-		if _, err := service.AddDraftLine(ctx, token, AddDraftLineCommand{Key: "confirm-tracked", AccountID: string(account.ID), ExpectedAccountVersion: 1, ProductID: string(fixture.productID), ExpectedProductVersion: 1, Quantity: 2}); err != nil {
+		if _, err := service.AddDraftLine(ctx, token, AddDraftLineCommand{Key: "confirm-tracked", AccountID: string(account.ID), ExpectedAccountVersion: 1, ProductID: string(fixture.productID), ExpectedProductVersion: 2, Quantity: 2, Selections: []ChoiceSelection{{GroupID: group.ID.String(), OptionIDs: []string{}}}}); err != nil {
 			return err
 		}
 		if _, err := service.AddDraftLine(ctx, token, AddDraftLineCommand{Key: "confirm-untracked", AccountID: string(account.ID), ExpectedAccountVersion: 2, ProductID: string(fixture.freeID), ExpectedProductVersion: 1, Quantity: 1}); err != nil {
@@ -1109,7 +1125,7 @@ func TestConfirmDraftReservesTrackedInventoryAndSnapshotsUntrackedLines(t *testi
 			return fmt.Errorf("new confirmation key error=%v", err)
 		}
 		view, err := service.ReadAccount(ctx, token, string(account.ID))
-		if err != nil || view.Account.Status != "confirmed" || view.Account.Version != 5 || view.TotalMinor != 250 || view.Account.Modality != ModalityDineIn {
+		if err != nil || view.Account.Status != "confirmed" || view.Account.Version != 5 || view.TotalMinor != 8400 || view.Account.Modality != ModalityDineIn {
 			return fmt.Errorf("confirmed view=%+v err=%v", view, err)
 		}
 		var onHand, reserved, reservations, snapshots int64
@@ -1127,8 +1143,140 @@ func TestConfirmDraftReservesTrackedInventoryAndSnapshotsUntrackedLines(t *testi
 		if onHand != 3 || reserved != 2 || reservations != 1 || snapshots != 2 {
 			return fmt.Errorf("on hand=%d reserved=%d reservations=%d snapshots=%d", onHand, reserved, reservations, snapshots)
 		}
-		return nil
+		return exerciseDraftSplitJoin(ctx, lease, service, fixture, token, tokenB, account, group)
 	})
+}
+
+func exerciseDraftSplitJoin(ctx context.Context, lease *keycustody.StoreLease, service *Service, fixture *orderFixture, tokenA, tokenB authentication.SessionToken, confirmed Account, group catalogservice.ChoiceGroup) error {
+	confirmedView, err := service.ReadAccount(ctx, tokenA, confirmed.ID.String())
+	if err != nil || !confirmedView.Confirmed || confirmedView.TotalMinor != 8400 || len(confirmedView.Lines) != 2 || len(confirmedView.Lines[0].AppliedOptions) != 0 {
+		return fmt.Errorf("confirmed source snapshot changed: %+v err=%v", confirmedView, err)
+	}
+	if _, err := service.SplitDraftLines(ctx, tokenA, SplitAccountCommand{Key: "lifecycle-confirmed-denial", SourceAccountID: confirmed.ID.String(), ExpectedSourceVersion: confirmedView.Account.Version, LineIDs: []string{confirmedView.Lines[0].ID.String()}}); !errors.Is(err, ErrAlreadyConfirmed) {
+		return fmt.Errorf("confirmed line split error=%v", err)
+	}
+	var reserved int64
+	if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT reserved_units FROM product_inventory_state WHERE product_id=?`, fixture.productID).Scan(&reserved)
+	}); err != nil || reserved != 2 {
+		return fmt.Errorf("reservation before lifecycle=%d err=%v", reserved, err)
+	}
+	draft, err := service.OpenAccount(ctx, tokenB, "lifecycle-draft-open")
+	if err != nil {
+		return err
+	}
+	added, err := service.AddDraftLine(ctx, tokenB, AddDraftLineCommand{Key: "lifecycle-draft-line", AccountID: draft.ID.String(), ExpectedAccountVersion: 1, ProductID: fixture.productID.String(), ExpectedProductVersion: 2, Quantity: 1, Selections: []ChoiceSelection{{GroupID: group.ID.String(), OptionIDs: []string{group.Options[0].ID.String()}}}})
+	if err != nil {
+		return err
+	}
+	lineID := added.Line.ID
+	if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `CREATE TRIGGER split_rollback_outbox BEFORE INSERT ON outbox_events WHEN NEW.event_type='orders.account.draft_split' BEGIN SELECT RAISE(ABORT,'synthetic split outbox failure'); END`)
+		return err
+	}); err != nil {
+		return err
+	}
+	if _, err := service.SplitDraftLines(ctx, tokenA, SplitAccountCommand{Key: "lifecycle-split-rollback", SourceAccountID: draft.ID.String(), ExpectedSourceVersion: 2, LineIDs: []string{lineID.String()}}); !errors.Is(err, ErrPersistence) {
+		return fmt.Errorf("outbox failure split error=%v", err)
+	}
+	if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `DROP TRIGGER split_rollback_outbox`)
+		return err
+	}); err != nil {
+		return err
+	}
+	unchanged, err := service.ReadAccount(ctx, tokenA, draft.ID.String())
+	if err != nil || unchanged.Account.Version != 2 || unchanged.TotalMinor != 4700 || len(unchanged.Lines) != 1 {
+		return fmt.Errorf("outbox rollback changed source=%+v err=%v", unchanged, err)
+	}
+	split, err := service.SplitDraftLines(ctx, tokenA, SplitAccountCommand{Key: "lifecycle-split", SourceAccountID: draft.ID.String(), ExpectedSourceVersion: 2, LineIDs: []string{lineID.String()}})
+	if err != nil {
+		return err
+	}
+	if split.TotalMinor != 0 || len(split.RelatedAccounts) != 1 || len(split.MovedLineIDs) != 1 || len(split.MovedLines) != 1 || split.MovedLines[0].UnitPriceMinor != 4700 {
+		return fmt.Errorf("split result=%+v", split)
+	}
+	separateID := split.RelatedAccounts[0].ID
+	moved, err := service.ReadAccount(ctx, tokenA, separateID.String())
+	if err != nil || moved.TotalMinor != 4700 || len(moved.Lines) != 1 || moved.Lines[0].ID != lineID || moved.Lines[0].UnitPriceMinor != 4700 || len(moved.Lines[0].AppliedOptions) != 1 || moved.Lines[0].AppliedOptions[0].OptionID != group.Options[0].ID {
+		return fmt.Errorf("split line snapshot=%+v err=%v", moved, err)
+	}
+	if _, err := service.JoinDraftAccounts(ctx, tokenB, JoinAccountsCommand{Key: "lifecycle-stale-join", SourceAccountID: separateID.String(), DestinationAccountID: draft.ID.String(), ExpectedSourceVersion: 1, ExpectedDestinationVersion: 999}); !errors.Is(err, ErrVersionConflict) {
+		return fmt.Errorf("stale join error=%v", err)
+	}
+	stillThere, err := service.ReadAccount(ctx, tokenA, separateID.String())
+	if err != nil || stillThere.TotalMinor != 4700 {
+		return fmt.Errorf("stale destination changed source=%+v err=%v", stillThere, err)
+	}
+	staleDestination, err := service.ReadAccount(ctx, tokenA, draft.ID.String())
+	if err != nil || staleDestination.TotalMinor != 0 || staleDestination.Account.Version != 3 || len(staleDestination.Lines) != 0 {
+		return fmt.Errorf("stale destination changed account=%+v err=%v", staleDestination, err)
+	}
+	joinedCommand := JoinAccountsCommand{Key: "lifecycle-join", SourceAccountID: separateID.String(), DestinationAccountID: draft.ID.String(), ExpectedSourceVersion: 1, ExpectedDestinationVersion: 3}
+	joined, err := service.JoinDraftAccounts(ctx, tokenB, joinedCommand)
+	if err != nil {
+		return err
+	}
+	replay, err := service.JoinDraftAccounts(ctx, tokenB, joinedCommand)
+	if err != nil {
+		return fmt.Errorf("exact join replay: %w", err)
+	}
+	reconciled, err := service.ReconcileMutation(ctx, tokenB, ReconcileCommand{Operation: "account.draft.join", Key: joinedCommand.Key, SourceAccountID: joinedCommand.SourceAccountID, DestinationAccountID: joinedCommand.DestinationAccountID, ExpectedAccountVersion: joinedCommand.ExpectedSourceVersion, ExpectedDestinationVersion: joinedCommand.ExpectedDestinationVersion})
+	var recovered MutationResult
+	if err != nil || !reconciled.Confirmed || decodeMutationResult(string(reconciled.Result), &recovered) != nil || len(recovered.MovedLines) != 1 || recovered.MovedLines[0].ID != lineID {
+		return fmt.Errorf("join reconciliation confirmed=%v result=%s err=%v", reconciled.Confirmed, reconciled.Result, err)
+	}
+	finalDraft, err := service.ReadAccount(ctx, tokenA, draft.ID.String())
+	if err != nil {
+		return err
+	}
+	if joined.TotalMinor != 4700 || replay.TotalMinor != 4700 || len(joined.MovedLines) != 1 || len(replay.MovedLines) != 1 || joined.MovedLines[0].ID != lineID || len(finalDraft.Lines) != 1 || finalDraft.Lines[0].ID != lineID || finalDraft.Lines[0].AppliedOptions[0].OptionName != "Extra" {
+		return fmt.Errorf("joined result/replay/view=%+v/%+v/%+v", joined, replay, finalDraft)
+	}
+	joinedSource, err := service.ReadAccount(ctx, tokenA, separateID.String())
+	if err != nil || joinedSource.Account.Status != "joined" {
+		return fmt.Errorf("joined source remains active: %+v err=%v", joinedSource, err)
+	}
+	openAccounts, err := service.ListOpenAccounts(ctx, tokenA)
+	if err != nil {
+		return err
+	}
+	for _, candidate := range openAccounts {
+		if candidate.Account.ID == separateID {
+			return errors.New("joined source appears in active account list")
+		}
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			var splits, joins, closures int
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM outbox_events WHERE event_type='orders.account.draft_split'`).Scan(&splits); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM outbox_events WHERE event_type='orders.account.draft_joined'`).Scan(&joins); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM order_account_closures WHERE source_account_id=?`, separateID).Scan(&closures); err != nil {
+				return err
+			}
+			if splits != 1 || joins != 1 || closures != 1 {
+				return fmt.Errorf("split/join/closure rows=%d/%d/%d", splits, joins, closures)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+	}
+	confirmedAgain, err := service.ReadAccount(ctx, tokenA, confirmed.ID.String())
+	if err != nil || confirmedAgain.TotalMinor != 8400 || !confirmedAgain.Confirmed {
+		return fmt.Errorf("confirmed account changed after draft lifecycle: %+v err=%v", confirmedAgain, err)
+	}
+	if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, `SELECT reserved_units FROM product_inventory_state WHERE product_id=?`, fixture.productID).Scan(&reserved)
+	}); err != nil || reserved != 2 {
+		return fmt.Errorf("reservation after lifecycle=%d err=%v", reserved, err)
+	}
+	if confirmedAgain.TotalMinor+finalDraft.TotalMinor != 13100 {
+		return fmt.Errorf("combined exact total=%d", confirmedAgain.TotalMinor+finalDraft.TotalMinor)
+	}
+	return nil
 }
 
 func TestConfirmDraftInsufficientStockRollsBackAllConfirmationEffects(t *testing.T) {

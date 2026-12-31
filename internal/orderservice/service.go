@@ -36,6 +36,7 @@ var (
 	ErrCurrencyMismatch     = errors.New("order product currency does not match account currency")
 	ErrIdempotencyConflict  = errors.New("order idempotency key was used for a different command")
 	ErrAlreadyConfirmed     = errors.New("account is already confirmed")
+	ErrAccountJoined        = errors.New("account was joined into another account")
 	ErrInsufficientStock    = errors.New("tracked product has insufficient available stock")
 	ErrInventoryReserved    = errors.New("tracked inventory cannot be disabled while units are reserved")
 	ErrChoiceRequired       = errors.New("a required product choice is missing")
@@ -112,15 +113,29 @@ type AppliedOptionSnapshot struct {
 }
 
 type MutationResult struct {
-	AccountID      catalog.ID         `json:"account_id"`
-	AccountVersion int64              `json:"account_version"`
-	TotalMinor     int64              `json:"total_minor,string"`
-	CurrencyCode   string             `json:"currency_code"`
-	CurrencyScale  uint8              `json:"currency_scale"`
-	Line           *DraftLine         `json:"line,omitempty"`
-	Account        *Account           `json:"account,omitempty"`
-	Inventory      *InventorySnapshot `json:"inventory,omitempty"`
-	Table          *DiningTable       `json:"table,omitempty"`
+	AccountID       catalog.ID         `json:"account_id"`
+	AccountVersion  int64              `json:"account_version"`
+	TotalMinor      int64              `json:"total_minor,string"`
+	CurrencyCode    string             `json:"currency_code"`
+	CurrencyScale   uint8              `json:"currency_scale"`
+	Line            *DraftLine         `json:"line,omitempty"`
+	Account         *Account           `json:"account,omitempty"`
+	Inventory       *InventorySnapshot `json:"inventory,omitempty"`
+	Table           *DiningTable       `json:"table,omitempty"`
+	RelatedAccounts []Account          `json:"related_accounts,omitempty"`
+	MovedLineIDs    []catalog.ID       `json:"moved_line_ids,omitempty"`
+	MovedLines      []DraftLine        `json:"moved_lines,omitempty"`
+}
+
+type SplitAccountCommand struct {
+	Key, SourceAccountID  string
+	ExpectedSourceVersion int64
+	LineIDs               []string
+}
+
+type JoinAccountsCommand struct {
+	Key, SourceAccountID, DestinationAccountID        string
+	ExpectedSourceVersion, ExpectedDestinationVersion int64
 }
 
 // DiningTable is an independently versioned service table. Occupancy is a
@@ -328,6 +343,195 @@ func validAccountModality(value string) bool {
 	default:
 		return false
 	}
+}
+
+// SplitDraftLines moves selected, unconfirmed draft lines to a new account.
+// Existing line IDs and immutable price/choice snapshots are retained. The
+// operation is deliberately limited to unassigned-table accounts until table
+// occupancy can be changed as part of a dedicated lifecycle contract.
+func (service *Service) SplitDraftLines(ctx context.Context, token authentication.SessionToken, command SplitAccountCommand) (MutationResult, error) {
+	sourceID, err := parseID(command.SourceAccountID)
+	if err != nil || !validKey(command.Key) || command.ExpectedSourceVersion <= 0 || len(command.LineIDs) == 0 || len(command.LineIDs) > 100 {
+		return MutationResult{}, ErrInvalidCommand
+	}
+	lineIDs := make([]catalog.ID, 0, len(command.LineIDs))
+	seen := make(map[catalog.ID]struct{}, len(command.LineIDs))
+	for _, raw := range command.LineIDs {
+		id, parseErr := parseID(raw)
+		if parseErr != nil {
+			return MutationResult{}, ErrInvalidCommand
+		}
+		if _, ok := seen[id]; ok {
+			return MutationResult{}, ErrInvalidCommand
+		}
+		seen[id] = struct{}{}
+		lineIDs = append(lineIDs, id)
+	}
+	intent := struct {
+		Key     string       `json:"key"`
+		Source  catalog.ID   `json:"source_account_id"`
+		Version int64        `json:"expected_source_version"`
+		Lines   []catalog.ID `json:"line_ids"`
+	}{command.Key, sourceID, command.ExpectedSourceVersion, lineIDs}
+	return service.execute(ctx, token, authorization.PermissionOrdersDraftEdit, "account.draft.split", command.Key, intent,
+		func(ctx context.Context, tx *sql.Tx, actor catalog.ID, at string) (MutationResult, error) {
+			source, err := readOpenAccount(ctx, tx, sourceID, command.ExpectedSourceVersion)
+			if err != nil {
+				return MutationResult{}, err
+			}
+			if source.TableID != nil {
+				return MutationResult{}, ErrInvalidCommand
+			}
+			originalTotal, err := accountTotal(ctx, tx, sourceID)
+			if err != nil {
+				return MutationResult{}, err
+			}
+			allLines, err := listDraftLines(ctx, tx, sourceID)
+			if err != nil {
+				return MutationResult{}, err
+			}
+			movedLines := make([]DraftLine, 0, len(lineIDs))
+			for _, line := range allLines {
+				if _, ok := seen[line.ID]; ok {
+					movedLines = append(movedLines, line)
+				}
+			}
+			for _, id := range lineIDs {
+				var present int
+				if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM order_draft_lines WHERE id=? AND account_id=?`, id, sourceID).Scan(&present); err != nil {
+					return MutationResult{}, persistenceError(ctx)
+				}
+				if present != 1 {
+					return MutationResult{}, ErrNotFound
+				}
+			}
+			targetID, err := catalog.NewID()
+			if err != nil {
+				return MutationResult{}, ErrIdentifierGeneration
+			}
+			target := Account{ID: targetID, Status: "open", Version: 1, CurrencyCode: source.CurrencyCode, CurrencyScale: source.CurrencyScale, Modality: source.Modality, OpenedBy: actor, OpenedAt: at}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO order_accounts(id,status,version,currency_code,currency_scale,modality_code,opened_by,opened_at) VALUES(?,?,?,?,?,?,?,?)`, target.ID, target.Status, target.Version, target.CurrencyCode, target.CurrencyScale, target.Modality, target.OpenedBy, target.OpenedAt); err != nil {
+				return MutationResult{}, persistenceError(ctx)
+			}
+			for _, id := range lineIDs {
+				res, err := tx.ExecContext(ctx, `UPDATE order_draft_lines SET account_id=? WHERE id=? AND account_id=?`, targetID, id, sourceID)
+				if err != nil {
+					return MutationResult{}, persistenceError(ctx)
+				}
+				changed, _ := res.RowsAffected()
+				if changed != 1 {
+					return MutationResult{}, ErrVersionConflict
+				}
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE order_accounts SET version=version+1 WHERE id=? AND version=?`, sourceID, source.Version); err != nil {
+				return MutationResult{}, persistenceError(ctx)
+			}
+			source.Version++
+			sourceTotal, err := accountTotal(ctx, tx, sourceID)
+			if err != nil {
+				return MutationResult{}, err
+			}
+			result := MutationResult{AccountID: sourceID, AccountVersion: source.Version, TotalMinor: sourceTotal, CurrencyCode: source.CurrencyCode, CurrencyScale: source.CurrencyScale, Account: &source, RelatedAccounts: []Account{target}, MovedLineIDs: lineIDs, MovedLines: movedLines}
+			previous := struct {
+				Source           Account `json:"source"`
+				Destination      Account `json:"destination"`
+				SourceTotal      int64   `json:"source_total_minor,string"`
+				DestinationTotal int64   `json:"destination_total_minor,string"`
+			}{Account{ID: sourceID, Status: "open", Version: command.ExpectedSourceVersion, CurrencyCode: source.CurrencyCode, CurrencyScale: source.CurrencyScale, Modality: source.Modality, OpenedBy: source.OpenedBy, OpenedAt: source.OpenedAt}, target, originalTotal, 0}
+			if err := writeRecords(ctx, tx, actor, sourceID, "account", sourceID, "orders.account.draft_split", source.Version, at, previous, result); err != nil {
+				return MutationResult{}, err
+			}
+			return result, nil
+		})
+}
+
+// JoinDraftAccounts moves all unconfirmed draft lines from source into
+// destination. Both account versions are checked in the same transaction;
+// exact replay is served from the existing actor-scoped idempotency record.
+func (service *Service) JoinDraftAccounts(ctx context.Context, token authentication.SessionToken, command JoinAccountsCommand) (MutationResult, error) {
+	sourceID, err := parseID(command.SourceAccountID)
+	if err != nil {
+		return MutationResult{}, ErrInvalidCommand
+	}
+	destinationID, err := parseID(command.DestinationAccountID)
+	if err != nil || sourceID == destinationID || !validKey(command.Key) || command.ExpectedSourceVersion <= 0 || command.ExpectedDestinationVersion <= 0 {
+		return MutationResult{}, ErrInvalidCommand
+	}
+	intent := struct {
+		Key                string     `json:"key"`
+		Source             catalog.ID `json:"source_account_id"`
+		Destination        catalog.ID `json:"destination_account_id"`
+		SourceVersion      int64      `json:"expected_source_version"`
+		DestinationVersion int64      `json:"expected_destination_version"`
+	}{command.Key, sourceID, destinationID, command.ExpectedSourceVersion, command.ExpectedDestinationVersion}
+	return service.execute(ctx, token, authorization.PermissionOrdersDraftEdit, "account.draft.join", command.Key, intent,
+		func(ctx context.Context, tx *sql.Tx, actor catalog.ID, at string) (MutationResult, error) {
+			source, err := readOpenAccount(ctx, tx, sourceID, command.ExpectedSourceVersion)
+			if err != nil {
+				return MutationResult{}, err
+			}
+			destination, err := readOpenAccount(ctx, tx, destinationID, command.ExpectedDestinationVersion)
+			if err != nil {
+				return MutationResult{}, err
+			}
+			if source.TableID != nil || destination.TableID != nil || source.CurrencyCode != destination.CurrencyCode || source.CurrencyScale != destination.CurrencyScale || source.Modality != destination.Modality {
+				return MutationResult{}, ErrInvalidCommand
+			}
+			sourceTotal, err := accountTotal(ctx, tx, sourceID)
+			if err != nil {
+				return MutationResult{}, err
+			}
+			destinationTotal, err := accountTotal(ctx, tx, destinationID)
+			if err != nil {
+				return MutationResult{}, err
+			}
+			movedLines, err := listDraftLines(ctx, tx, sourceID)
+			if err != nil {
+				return MutationResult{}, err
+			}
+			lineIDs := make([]catalog.ID, 0, len(movedLines))
+			for _, line := range movedLines {
+				lineIDs = append(lineIDs, line.ID)
+			}
+			if len(lineIDs) == 0 {
+				return MutationResult{}, ErrInvalidCommand
+			}
+			res, err := tx.ExecContext(ctx, `UPDATE order_draft_lines SET account_id=? WHERE account_id=?`, destinationID, sourceID)
+			if err != nil {
+				return MutationResult{}, persistenceError(ctx)
+			}
+			changed, err := res.RowsAffected()
+			if err != nil || changed != int64(len(lineIDs)) {
+				return MutationResult{}, persistenceError(ctx)
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE order_accounts SET version=version+1 WHERE id=? AND version=?`, sourceID, source.Version); err != nil {
+				return MutationResult{}, persistenceError(ctx)
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE order_accounts SET version=version+1 WHERE id=? AND version=?`, destinationID, destination.Version); err != nil {
+				return MutationResult{}, persistenceError(ctx)
+			}
+			source.Version++
+			destination.Version++
+			if _, err := tx.ExecContext(ctx, `INSERT INTO order_account_closures(source_account_id,destination_account_id,closed_by,closed_at) VALUES(?,?,?,?)`, sourceID, destinationID, actor, at); err != nil {
+				return MutationResult{}, persistenceError(ctx)
+			}
+			source.Status = "joined"
+			total, err := accountTotal(ctx, tx, destinationID)
+			if err != nil {
+				return MutationResult{}, err
+			}
+			result := MutationResult{AccountID: destinationID, AccountVersion: destination.Version, TotalMinor: total, CurrencyCode: destination.CurrencyCode, CurrencyScale: destination.CurrencyScale, Account: &destination, RelatedAccounts: []Account{source}, MovedLineIDs: lineIDs, MovedLines: movedLines}
+			previous := struct {
+				Source           Account `json:"source"`
+				Destination      Account `json:"destination"`
+				SourceTotal      int64   `json:"source_total_minor,string"`
+				DestinationTotal int64   `json:"destination_total_minor,string"`
+			}{Account{ID: source.ID, Status: "open", Version: command.ExpectedSourceVersion, CurrencyCode: source.CurrencyCode, CurrencyScale: source.CurrencyScale, Modality: source.Modality, OpenedBy: source.OpenedBy, OpenedAt: source.OpenedAt}, Account{ID: destination.ID, Status: "open", Version: command.ExpectedDestinationVersion, CurrencyCode: destination.CurrencyCode, CurrencyScale: destination.CurrencyScale, Modality: destination.Modality, OpenedBy: destination.OpenedBy, OpenedAt: destination.OpenedAt}, sourceTotal, destinationTotal}
+			if err := writeRecords(ctx, tx, actor, destinationID, "account", sourceID, "orders.account.draft_joined", destination.Version, at, previous, result); err != nil {
+				return MutationResult{}, err
+			}
+			return result, nil
+		})
 }
 
 // CreateTable adds a named active table under the current actor's table
@@ -1180,14 +1384,17 @@ func decodeLegacyDraftLine(raw json.RawMessage) (*DraftLine, error) {
 
 func decodeMutationResult(raw string, result *MutationResult) error {
 	var wire struct {
-		AccountID      catalog.ID      `json:"account_id"`
-		AccountVersion int64           `json:"account_version"`
-		TotalMinor     json.RawMessage `json:"total_minor"`
-		CurrencyCode   string          `json:"currency_code"`
-		CurrencyScale  uint8           `json:"currency_scale"`
-		Line           json.RawMessage `json:"line"`
-		Account        *Account        `json:"account"`
-		Table          *DiningTable    `json:"table"`
+		AccountID       catalog.ID      `json:"account_id"`
+		AccountVersion  int64           `json:"account_version"`
+		TotalMinor      json.RawMessage `json:"total_minor"`
+		CurrencyCode    string          `json:"currency_code"`
+		CurrencyScale   uint8           `json:"currency_scale"`
+		Line            json.RawMessage `json:"line"`
+		Account         *Account        `json:"account"`
+		Table           *DiningTable    `json:"table"`
+		RelatedAccounts []Account       `json:"related_accounts"`
+		MovedLineIDs    []catalog.ID    `json:"moved_line_ids"`
+		MovedLines      []DraftLine     `json:"moved_lines"`
 	}
 	if err := json.Unmarshal([]byte(raw), &wire); err != nil {
 		return err
@@ -1204,7 +1411,7 @@ func decodeMutationResult(raw string, result *MutationResult) error {
 		// v7/v8/v9 OpenAccount idempotency results predate the modality field.
 		wire.Account.Modality = ModalityUnassigned
 	}
-	*result = MutationResult{AccountID: wire.AccountID, AccountVersion: wire.AccountVersion, TotalMinor: total, CurrencyCode: wire.CurrencyCode, CurrencyScale: wire.CurrencyScale, Line: line, Account: wire.Account, Table: wire.Table}
+	*result = MutationResult{AccountID: wire.AccountID, AccountVersion: wire.AccountVersion, TotalMinor: total, CurrencyCode: wire.CurrencyCode, CurrencyScale: wire.CurrencyScale, Line: line, Account: wire.Account, Table: wire.Table, RelatedAccounts: wire.RelatedAccounts, MovedLineIDs: wire.MovedLineIDs, MovedLines: wire.MovedLines}
 	return nil
 }
 
@@ -1214,6 +1421,9 @@ func readOpenAccount(ctx context.Context, tx *sql.Tx, id catalog.ID, expected in
 		return Account{}, err
 	}
 	if account.Status != "open" {
+		if account.Status == "joined" {
+			return Account{}, ErrAccountJoined
+		}
 		return Account{}, ErrAlreadyConfirmed
 	}
 	if expected <= 0 {
@@ -1231,7 +1441,7 @@ func readOpenAccount(ctx context.Context, tx *sql.Tx, id catalog.ID, expected in
 func readAccount(ctx context.Context, tx *sql.Tx, id catalog.ID) (Account, error) {
 	var account Account
 	var tableID sql.NullString
-	err := tx.QueryRowContext(ctx, `SELECT id,CASE WHEN EXISTS(SELECT 1 FROM order_confirmations c WHERE c.account_id=order_accounts.id) THEN 'confirmed' ELSE status END,version,currency_code,currency_scale,modality_code,table_id,opened_by,opened_at FROM order_accounts WHERE id=?`, id).Scan(&account.ID, &account.Status, &account.Version, &account.CurrencyCode, &account.CurrencyScale, &account.Modality, &tableID, &account.OpenedBy, &account.OpenedAt)
+	err := tx.QueryRowContext(ctx, `SELECT id,CASE WHEN EXISTS(SELECT 1 FROM order_account_closures j WHERE j.source_account_id=order_accounts.id) THEN 'joined' WHEN EXISTS(SELECT 1 FROM order_confirmations c WHERE c.account_id=order_accounts.id) THEN 'confirmed' ELSE status END,version,currency_code,currency_scale,modality_code,table_id,opened_by,opened_at FROM order_accounts WHERE id=?`, id).Scan(&account.ID, &account.Status, &account.Version, &account.CurrencyCode, &account.CurrencyScale, &account.Modality, &tableID, &account.OpenedBy, &account.OpenedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return Account{}, ErrNotFound
 	}
@@ -1481,7 +1691,7 @@ func readTableOccupancy(ctx context.Context, tx *sql.Tx, table *DiningTable) err
 	if table == nil {
 		return ErrPersistence
 	}
-	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM order_accounts WHERE table_id=? AND status='open'`, table.ID).Scan(&table.OpenAccounts); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM order_accounts a WHERE a.table_id=? AND a.status='open' AND NOT EXISTS(SELECT 1 FROM order_account_closures c WHERE c.source_account_id=a.id)`, table.ID).Scan(&table.OpenAccounts); err != nil {
 		return persistenceError(ctx)
 	}
 	return nil
