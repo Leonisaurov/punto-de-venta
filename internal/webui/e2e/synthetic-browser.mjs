@@ -405,16 +405,38 @@ async function main() {
 	assert.equal(await page.locator("#new-product").inputValue(), "");
 	await page.getByRole("heading", { name: "Producto duplicado" }).waitFor();
 	await page.locator("#new-product").fill("No restaurar");
-	const other = await browserContext.newPage();
-	await other.bringToFront();
-	await page.waitForFunction(() => document.hidden, null, { polling: 100, timeout: 5000 });
+	// Headless Firefox can keep both tabs visible. Drive only the visibility
+	// transition, leaving the browser network, cookies and server untouched.
+	await page.evaluate(() => {
+		Object.defineProperty(document, "hidden", { configurable: true, value: true });
+		document.dispatchEvent(new Event("visibilitychange"));
+	});
+	await page.locator("#new-product").waitFor({ state: "detached" });
 	assert.equal(await page.locator(".product-row, #new-product").count(), 0);
-	await page.bringToFront();
-	await other.close();
+	await page.evaluate(() => {
+		delete document.hidden;
+		document.dispatchEvent(new Event("visibilitychange"));
+	});
 	await agua.waitFor();
 	assert.equal(await page.locator("#new-product").inputValue(), "");
+	// Another login replaces the shared cookie while the operator has a draft.
+	await page.locator("#new-product").fill("No transferir a otra identidad");
+	const switched = await page.evaluate(async ({credential_id, password}) => {
+		const csrf = await fetch("/api/csrf", {cache:"no-store"}).then(r => r.json());
+		const result = await fetch("/api/login", {
+			method:"POST", credentials:"same-origin", cache:"no-store",
+			headers:{"Content-Type":"application/json","X-CSRF-Token":csrf.csrf_token},
+			body: JSON.stringify({credential_id, password}),
+		});
+		window.dispatchEvent(new Event("focus"));
+		return result.status;
+	}, {credential_id:fixture.read_only_credential_id, password:fixture.read_only_password});
+	assert.equal(switched, 200);
+	await page.getByRole("heading", {name:"Iniciar sesión"}).waitFor({timeout:8000});
+	assert.equal(await page.locator(".product-row, #new-product").count(), 0);
 	await page.reload();
 	await agua.waitFor();
+	assert.equal(await page.locator("#new-product").count(), 0);
 	await page.goto(fixture.url + "/?history=1");
 	await agua.waitFor();
 	await page.getByRole("button", { name: "Cerrar sesión" }).click();
@@ -452,7 +474,7 @@ async function main() {
 	await loginButton.click();
 	await agua.waitFor();
 	assert.equal(await page.locator("#new-category").count(), 0);
-	console.log("PASS: idle expiry, delayed response, identity isolation, offline recovery, visibility, reload/back, permission and credential revocation.");
+	console.log("PASS: idle expiry, delayed response, identity isolation, offline recovery, simulated visibility, cookie switch, reload/back, permission and credential revocation.");
 	await page.getByRole("button", { name: "Cerrar sesión" }).click();
 	await page.getByRole("heading", { name: "Iniciar sesión" }).waitFor({ state: "visible" });
 	assert.equal((await browserContext.cookies(fixture.url)).some((cookie) => cookie.name === "__Host-pvd_session"), false);

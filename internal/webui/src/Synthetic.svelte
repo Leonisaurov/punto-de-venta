@@ -127,6 +127,8 @@
 	let readSequence = 0;
 	let probing = false;
 	let suspended = false;
+	// Never silently adopt a different cookie in an already-open catalog.
+	let observedSession = "";
 	let retryLogout = $state(false);
 	let archiveTarget = $state("");
 
@@ -155,6 +157,7 @@
 
 	async function requireLogin(expired: boolean): Promise<void> {
 		const version = clearProtected();
+		observedSession = "";
 		retryLogout = false;
 		logoutToken = "";
 		sessionExpired = expired;
@@ -309,7 +312,7 @@
 				cache: "no-store", credentials: "same-origin", signal: AbortSignal.timeout(5000),
 			});
 			if (version !== epoch) return;
-			if (response.status === 401) return requireLogin(!initial);
+			if (response.status === 401) return requireLogin(!initial || observedSession !== "");
 			if (!response.ok) throw new Error();
 			const payload: unknown = await response.json();
 			if (version !== epoch) return;
@@ -320,7 +323,8 @@
 				csrfToken = payload.csrf_token;
 				return logout();
 			}
-			if (!initial && payload.csrf_token !== csrfToken) return requireLogin(true);
+			if (observedSession && payload.csrf_token !== observedSession) return requireLogin(true);
+			observedSession = payload.csrf_token;
 			csrfToken = payload.csrf_token;
 			if (!payload.permissions.includes("catalog.read")) {
 				if (!catalogError) denyCatalog();
@@ -425,7 +429,7 @@
 			if (!isSessionResponse(payload)) {
 				throw new Error("La respuesta de sesión no es válida.");
 			}
-			csrfToken = payload.csrf_token;
+			observedSession = csrfToken = payload.csrf_token;
 			sessionExpired = false;
 			view = "loading";
 			await loadCatalog();
