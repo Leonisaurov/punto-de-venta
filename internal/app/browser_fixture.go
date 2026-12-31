@@ -52,10 +52,13 @@ func (application *Application) RunBrowserFixture(ctx context.Context, ready fun
 							if command == "seed-paid-default" {
 								return seedBrowserFixtureChoices(ctx, tx)
 							}
+							if command == "seed-confirmed-line-move" {
+								return seedBrowserFixtureConfirmedLineMove(ctx, tx, info.ActorID)
+							}
 							var result sql.Result
 							var err error
 							switch command {
-							case "catalog.price.modify", "catalog.read", "orders.table.manage", "orders.table.assign", "orders.draft.edit":
+							case "catalog.price.modify", "catalog.read", "orders.table.manage", "orders.table.assign", "orders.draft.edit", "orders.confirmed_line.move":
 								result, err = tx.ExecContext(ctx, `DELETE FROM role_permission_grants WHERE role_id=(SELECT role_id FROM actors WHERE actor_id=?) AND permission_id=?`, info.ActorID, command)
 							case "revoke":
 								result, err = tx.ExecContext(ctx, `UPDATE actor_password_credentials SET state='revoked', revoked_at=?, generation=generation+1 WHERE credential_id=?`, time.Now().UTC().Format(time.RFC3339Nano), info.CredentialID)
@@ -78,6 +81,52 @@ func (application *Application) RunBrowserFixture(ctx context.Context, ready fun
 			},
 		}
 	})
+}
+
+// seedBrowserFixtureConfirmedLineMove creates two confirmed synthetic accounts
+// for the trusted Firefox flow. It is available only in the browserfixture
+// build and does not ship as an HTTP operation or production setup path.
+func seedBrowserFixtureConfirmedLineMove(ctx context.Context, tx *sql.Tx, actorID string) error {
+	var productID catalog.ID
+	var productName, currency string
+	var productVersion int64
+	var scale int
+	if err := tx.QueryRowContext(ctx, `SELECT id,name,version,currency_code,currency_scale FROM products WHERE is_active=1 ORDER BY name,id LIMIT 1`).Scan(&productID, &productName, &productVersion, &currency, &scale); err != nil {
+		return err
+	}
+	var roleID string
+	if err := tx.QueryRowContext(ctx, `SELECT role_id FROM actors WHERE actor_id=? AND is_enabled=1`, actorID).Scan(&roleID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO role_permission_grants(role_id,permission_id) VALUES(?,?)`, roleID, "orders.confirmed_line.move"); err != nil {
+		return err
+	}
+	confirmedAt := time.Now().UTC().Format(time.RFC3339Nano)
+	for i := 0; i < 2; i++ {
+		accountID, err := catalog.NewID()
+		if err != nil {
+			return err
+		}
+		lineID, err := catalog.NewID()
+		if err != nil {
+			return err
+		}
+		quantity := int64(1 + i)
+		lineTotal := quantity * 125
+		if _, err := tx.ExecContext(ctx, `INSERT INTO order_accounts(id,status,version,currency_code,currency_scale,opened_by,opened_at,modality_code,table_id) VALUES(?,'open',2,?,?,?,?,?,NULL)`, accountID, currency, scale, actorID, confirmedAt, "takeaway"); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO order_draft_lines(id,account_id,product_id,product_version,product_name_snapshot,quantity,unit_price_minor,currency_code,currency_scale,line_total_minor,version,created_by,updated_by,created_at,updated_at,applied_options_json) VALUES(?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?)`, lineID, accountID, productID, productVersion, "Movimiento confirmado sintético", quantity, 125, currency, scale, lineTotal, actorID, actorID, confirmedAt, confirmedAt, "[]"); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO order_confirmations(account_id,confirmed_by,confirmed_at,account_version,total_minor,currency_code,currency_scale,modality_code) VALUES(?,?,?,2,?,?,?,?)`, accountID, actorID, confirmedAt, lineTotal, currency, scale, "takeaway"); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO order_confirmation_lines(confirmation_account_id,line_id,product_id,product_name_snapshot,quantity,unit_price_minor,line_total_minor,currency_code,currency_scale,applied_options_json) VALUES(?,?,?,?,?,?,?,?,?,?)`, accountID, lineID, productID, "Movimiento confirmado sintético", quantity, 125, lineTotal, currency, scale, "[]"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Browser fixture only: establish exact paid-default and optional choice

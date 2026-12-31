@@ -509,6 +509,102 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 	assert.equal(joinedWrite.status, 409);
 	assert.equal(joinedWrite.json.code, "account_joined");
 	await workspace.screenshot({ path: path.join(screenshotDirectory, "orders-transfer-joined.png"), fullPage: true });
+	// Seed two confirmed synthetic accounts and exercise the protected service
+	// through the actual HTTPS workspace. First recover a committed response loss
+	// in another tab; then revoke the specific permission while a second move is
+	// pending and verify that recovery stays blocked without another mutation.
+	fixtureProcess.stdin.write("seed-confirmed-line-move\n");
+	let confirmedFixture;
+	for (let attempt = 0; attempt < 50; attempt++) {
+		confirmedFixture = await page.evaluate(async () => fetch("/api/orders", { cache: "no-store" }).then(response => response.json()));
+		if (confirmedFixture.accounts.filter(item => item.confirmed && item.draft_lines.some(line => line.product_name === "Movimiento confirmado sintético")).length === 2) break;
+		await page.waitForTimeout(100);
+	}
+	const confirmedAccounts = confirmedFixture.accounts.filter(item => item.confirmed && item.draft_lines.some(line => line.product_name === "Movimiento confirmado sintético"));
+	assert.equal(confirmedAccounts.length, 2, "browser-only fixture must seed two confirmed accounts");
+	const confirmedSource = confirmedAccounts[0];
+	const confirmedDestination = confirmedAccounts[1];
+	await workspace.getByRole("button", { name: "Actualizar", exact: true }).click();
+	await workspace.getByLabel("Cuenta seleccionada").selectOption(confirmedSource.account.id);
+	await workspace.getByRole("checkbox", { name: /Mover línea confirmada Movimiento confirmado sintético/ }).check();
+	await workspace.getByLabel("Mover líneas confirmadas a").selectOption(confirmedDestination.account.id);
+	let confirmedMoveBody;
+	let confirmedMoveCommit;
+	let confirmedMoveDropped = false;
+	await page.route("**/api/orders/mutations", async route => {
+		const body = route.request().postDataJSON();
+		if (body.operation !== "account.confirmed_lines.move") return route.continue();
+		confirmedMoveBody = body;
+		const headers = await route.request().allHeaders();
+		confirmedMoveCommit = await fixtureRequest(fixture, "/api/orders/mutations", { method: "POST", cookie: headers.cookie, csrf: headers["x-csrf-token"], body });
+		assert.equal(confirmedMoveCommit.status, 200, "confirmed-line move should commit before its response is dropped");
+		confirmedMoveDropped = true;
+		await route.abort("failed");
+	});
+	await workspace.getByRole("button", { name: "Mover líneas confirmadas" }).click();
+	await workspace.getByRole("alert").filter({ hasText: "La intención quedó guardada" }).waitFor();
+	await page.unroute("**/api/orders/mutations");
+	assert.equal(confirmedMoveDropped, true);
+	const confirmedPeer = await page.context().newPage();
+	let confirmedPeerMutationPosts = 0;
+	await confirmedPeer.route("**/api/orders/mutations", async route => { confirmedPeerMutationPosts++; await route.continue(); });
+	await confirmedPeer.goto(fixture.url, { waitUntil: "networkidle" });
+	await confirmedPeer.getByRole("button", { name: "Cuentas y mesas" }).click();
+	const confirmedPeerWorkspace = confirmedPeer.getByRole("region", { name: "Cuentas y mesas" });
+	await confirmedPeerWorkspace.getByText("Se recuperó el resultado confirmado.").waitFor();
+	assert.equal(confirmedPeerMutationPosts, 0, "confirmed move recovery must not POST a second mutation");
+	const movedConfirmedState = await confirmedPeer.evaluate(async () => fetch("/api/orders", { cache: "no-store" }).then(response => response.json()));
+	assert.equal(movedConfirmedState.accounts.find(item => item.account.id === confirmedSource.account.id).draft_lines.length, 0);
+	assert.equal(movedConfirmedState.accounts.find(item => item.account.id === confirmedDestination.account.id).draft_lines.length, 2);
+	await confirmedPeerWorkspace.screenshot({ path: path.join(screenshotDirectory, "orders-confirmed-line-move-recovered.png"), fullPage: true });
+	await confirmedPeer.close();
+	console.log("PASS: confirmed-line move committed over trusted HTTPS; peer tab recovered exact pending key read-only, one line assignment changed.");
+
+	await workspace.getByRole("button", { name: "Actualizar", exact: true }).click();
+	const reverseSource = confirmedDestination.account.id;
+	const reverseDestination = confirmedSource.account.id;
+	await workspace.getByLabel("Cuenta seleccionada").selectOption(reverseSource);
+	await workspace.getByRole("checkbox", { name: /Mover línea confirmada Movimiento confirmado sintético/ }).first().check();
+	await workspace.getByLabel("Mover líneas confirmadas a").selectOption(reverseDestination);
+	let revokedMoveBody;
+	let revokedMoveCommit;
+	await page.route("**/api/orders/mutations", async route => {
+		const body = route.request().postDataJSON();
+		if (body.operation !== "account.confirmed_lines.move") return route.continue();
+		revokedMoveBody = body;
+		const headers = await route.request().allHeaders();
+		revokedMoveCommit = await fixtureRequest(fixture, "/api/orders/mutations", { method: "POST", cookie: headers.cookie, csrf: headers["x-csrf-token"], body });
+		assert.equal(revokedMoveCommit.status, 200);
+		await route.abort("failed");
+	});
+	await workspace.getByRole("button", { name: "Mover líneas confirmadas" }).click();
+	await workspace.getByRole("alert").filter({ hasText: "La intención quedó guardada" }).waitFor();
+	await page.unroute("**/api/orders/mutations");
+	fixtureProcess.stdin.write("orders.confirmed_line.move\n");
+	let revokedStatus = 200;
+	for (let attempt = 0; attempt < 50; attempt++) {
+		revokedStatus = (await fixtureRequest(fixture, "/api/orders", await fixtureLogin(fixture, fixture.credential_id, fixture.password))).status;
+		if (revokedStatus === 403) break;
+		await page.waitForTimeout(100);
+	}
+	assert.equal(revokedStatus, 403, "fixture permission must be revoked before recovery");
+	const revokedPeer = await page.context().newPage();
+	let revokedPeerMutationPosts = 0;
+	await revokedPeer.route("**/api/orders/mutations", async route => { revokedPeerMutationPosts++; await route.continue(); });
+	await revokedPeer.goto(fixture.url, { waitUntil: "networkidle" });
+	await revokedPeer.getByRole("button", { name: "Cuentas y mesas" }).click();
+	const revokedPeerWorkspace = revokedPeer.getByRole("region", { name: "Cuentas y mesas" });
+	await revokedPeerWorkspace.getByText("No tienes permiso vigente para recuperarlo. Se conserva sin reenviar.").waitFor();
+	await revokedPeerWorkspace.getByRole("button", { name: "Actualizar", exact: true }).click();
+	assert.equal(revokedPeerMutationPosts, 0, "revoked confirmed-line move must not be retried by another tab");
+	const revokedState = await revokedPeer.evaluate(async () => fetch("/api/orders", { cache: "no-store" }).then(response => response.json()));
+	assert.equal(revokedState.accounts.find(item => item.account.id === reverseSource).draft_lines.length, 1, "revocation must not mutate account state after commit");
+	assert.equal(revokedState.accounts.find(item => item.account.id === reverseDestination).draft_lines.length, 1);
+	await revokedPeerWorkspace.screenshot({ path: path.join(screenshotDirectory, "orders-confirmed-line-move-revoked.png"), fullPage: true });
+	assert.ok(revokedMoveBody?.idempotency_key);
+	assert.equal(revokedMoveCommit.json.moved_lines[0].account_id, reverseDestination);
+	await revokedPeer.close();
+	console.log("PASS: confirmed-line move permission revocation blocks pending replay/reconciliation in peer tab; no duplicate mutation or account change.");
 	await transferPeer.close();
 	console.log("PASS: HTTPS Firefox split/join, durable same-key split recovery in peer tab, no duplicate POST, exact line/account snapshots and definitive joined-source 409.");
 }

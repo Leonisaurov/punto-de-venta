@@ -140,6 +140,10 @@ type orderMutationRequest struct {
 	LineIDs                    []string `json:"line_ids,omitempty"`
 	DestinationAccountID       string   `json:"destination_account_id,omitempty"`
 	ExpectedDestinationVersion string   `json:"expected_destination_version,omitempty"`
+	Lines                      []struct {
+		LineID              string `json:"line_id"`
+		ExpectedLineVersion string `json:"expected_line_version"`
+	} `json:"lines,omitempty"`
 }
 
 func NewSyntheticHandler(config SyntheticConfig) (http.Handler, error) {
@@ -689,6 +693,27 @@ func (handler *syntheticHandler) mutateOrders(w http.ResponseWriter, request *ht
 		if err == nil {
 			result, err = handler.orders.JoinDraftAccounts(ctx, token, orderservice.JoinAccountsCommand{Key: input.Key, SourceAccountID: input.AccountID, DestinationAccountID: input.DestinationAccountID, ExpectedSourceVersion: sourceVersion, ExpectedDestinationVersion: destinationVersion})
 		}
+	case "account.confirmed_lines.move":
+		var sourceVersion, destinationVersion int64
+		sourceVersion, err = parsePositiveOrderInt(input.ExpectedAccountVersion)
+		if err == nil {
+			destinationVersion, err = parsePositiveOrderInt(input.ExpectedDestinationVersion)
+		}
+		lines := make([]orderservice.ConfirmedLineMove, 0, len(input.Lines))
+		for _, item := range input.Lines {
+			if err != nil {
+				break
+			}
+			lineVersion, parseErr := parsePositiveOrderInt(item.ExpectedLineVersion)
+			if parseErr != nil {
+				err = parseErr
+				break
+			}
+			lines = append(lines, orderservice.ConfirmedLineMove{LineID: item.LineID, ExpectedLineVersion: lineVersion})
+		}
+		if err == nil {
+			result, err = handler.orders.MoveConfirmedLines(ctx, token, orderservice.MoveConfirmedLinesCommand{Key: input.Key, SourceAccountID: input.AccountID, DestinationAccountID: input.DestinationAccountID, ExpectedSourceVersion: sourceVersion, ExpectedDestinationVersion: destinationVersion, Lines: lines})
+		}
 	default:
 		http.Error(w, "operación inválida", http.StatusBadRequest)
 		return
@@ -756,7 +781,16 @@ func (handler *syntheticHandler) reconcileOrders(w http.ResponseWriter, request 
 	for _, selection := range input.Selections {
 		selections = append(selections, orderservice.ChoiceSelection{GroupID: selection.GroupID, OptionIDs: selection.OptionIDs})
 	}
-	result, err := handler.orders.ReconcileMutation(request.Context(), token, orderservice.ReconcileCommand{Operation: input.Operation, Key: input.Key, AccountID: input.AccountID, SourceAccountID: input.AccountID, TableID: input.TableID, Modality: input.Modality, Name: input.Name, ExpectedAccountVersion: av, ProductID: input.ProductID, ExpectedProductVersion: pv, Quantity: q, Selections: selections, LineID: input.LineID, ExpectedLineVersion: lv, LineIDs: input.LineIDs, DestinationAccountID: input.DestinationAccountID, ExpectedDestinationVersion: dv})
+	confirmedLines := make([]orderservice.ConfirmedLineMove, 0, len(input.Lines))
+	for _, item := range input.Lines {
+		lineVersion, parseErr := parse(item.ExpectedLineVersion)
+		if parseErr != nil {
+			http.Error(w, "versión inválida", http.StatusBadRequest)
+			return
+		}
+		confirmedLines = append(confirmedLines, orderservice.ConfirmedLineMove{LineID: item.LineID, ExpectedLineVersion: lineVersion})
+	}
+	result, err := handler.orders.ReconcileMutation(request.Context(), token, orderservice.ReconcileCommand{Operation: input.Operation, Key: input.Key, AccountID: input.AccountID, SourceAccountID: input.AccountID, TableID: input.TableID, Modality: input.Modality, Name: input.Name, ExpectedAccountVersion: av, ProductID: input.ProductID, ExpectedProductVersion: pv, Quantity: q, Selections: selections, LineID: input.LineID, ExpectedLineVersion: lv, LineIDs: input.LineIDs, DestinationAccountID: input.DestinationAccountID, ExpectedDestinationVersion: dv, Lines: confirmedLines})
 	if err != nil {
 		handler.writeOrderError(w, request, err)
 		return

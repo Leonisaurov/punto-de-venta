@@ -12,12 +12,14 @@
 	const draftPermission = "orders.draft.edit";
 	const tableAssignPermission = "orders.table.assign";
 	const tableManagePermission = "orders.table.manage";
+	const confirmedMovePermission = "orders.confirmed_line.move";
 	function permits(operation: unknown): boolean {
 		switch (operation) {
 			case "account.open": case "account.modality.set":
 			case "order.draft_line.add": case "order.draft_line.update":
 			case "account.draft.split": case "account.draft.join":
 				return permissions.includes(draftPermission);
+			case "account.confirmed_lines.move": return permissions.includes(confirmedMovePermission);
 			case "account.table.assign": return permissions.includes(tableAssignPermission);
 			case "table.create": case "table.rename": case "table.archive":
 				return permissions.includes(tableManagePermission);
@@ -55,6 +57,9 @@
 	let tableName = $state("");
 	let selectedTransferLines = $state<string[]>([]);
 	let transferSelectionScope = $state("");
+	let selectedConfirmedLines = $state<{ line_id: string; expected_line_version: string }[]>([]);
+	let confirmedSelectionScope = $state("");
+	let confirmedMoveTargetID = $state("");
 	let joinTargetID = $state("");
 	let message = $state("");
 	let error = $state("");
@@ -71,12 +76,22 @@
 		? snapshot.accounts.filter(item => item.account.id !== selectedView.account.id && item.account.status === "open" && !item.confirmed && !item.account.table_id && item.account.modality === selectedView.account.modality && item.account.currency_code === selectedView.account.currency_code && item.account.currency_scale === selectedView.account.currency_scale)
 		: []);
 	let transferSelectionValid = $derived(!!selectedView && transferSelectionScope === currentTransferScope && selectedTransferLines.length > 0 && selectedTransferLines.every(id => selectedView.draft_lines.some(line => line.id === id)));
+	let currentConfirmedScope = $derived(selectedView?.confirmed ? `${selectedView.account.id}:${selectedView.account.version}` : "");
+	let confirmedMoveTargets = $derived(selectedView?.confirmed
+		? snapshot.accounts.filter(item => item.account.id !== selectedView.account.id && item.account.status === "confirmed" && item.confirmed && item.account.modality === selectedView.account.modality && item.account.currency_code === selectedView.account.currency_code && item.account.currency_scale === selectedView.account.currency_scale && (item.account.table_id ?? "") === (selectedView.account.table_id ?? ""))
+		: []);
+	let confirmedSelectionValid = $derived(!!selectedView?.confirmed && confirmedSelectionScope === currentConfirmedScope && selectedConfirmedLines.length > 0 && selectedConfirmedLines.every(item => selectedView.draft_lines.some(line => line.id === item.line_id && line.version === item.expected_line_version)));
 	$effect(() => {
 		const scope = currentTransferScope;
 		if (scope !== transferSelectionScope) {
 			selectedTransferLines = [];
 			transferSelectionScope = scope;
 		}
+		if (currentConfirmedScope !== confirmedSelectionScope) {
+			selectedConfirmedLines = [];
+			confirmedSelectionScope = currentConfirmedScope;
+		}
+		if (!confirmedMoveTargets.some(item => item.account.id === confirmedMoveTargetID)) confirmedMoveTargetID = "";
 		if (!joinTargets.some(item => item.account.id === joinTargetID)) joinTargetID = "";
 	});
 	const esc = (value: string) => encodeURIComponent(value);
@@ -210,6 +225,7 @@
 	function selectAccount(id: string): void {
 		selected = id;
 		selectedTransferLines = [];
+		selectedConfirmedLines = [];
 		transferSelectionScope = id && snapshot.accounts.find(item => item.account.id === id)
 			? `${id}:${snapshot.accounts.find(item => item.account.id === id)!.account.version}` : "";
 		joinTargetID = "";
@@ -232,6 +248,20 @@
 		if (!selectedView || !target) return;
 		void send("account.draft.join", { account_id: selectedView.account.id, expected_account_version: selectedView.account.version, destination_account_id: target.id, expected_destination_version: target.version });
 		joinTargetID = "";
+	}
+	function toggleConfirmedLine(line: Line, checked: boolean): void {
+		if (!selectedView?.confirmed) return;
+		confirmedSelectionScope = currentConfirmedScope;
+		selectedConfirmedLines = checked
+			? [...selectedConfirmedLines.filter(item => item.line_id !== line.id), { line_id: line.id, expected_line_version: line.version }]
+			: selectedConfirmedLines.filter(item => item.line_id !== line.id);
+	}
+	function moveConfirmedSelected(): void {
+		const target = confirmedMoveTargets.find(item => item.account.id === confirmedMoveTargetID)?.account;
+		if (!selectedView?.confirmed || !target || !confirmedSelectionValid) return;
+		void send("account.confirmed_lines.move", { account_id: selectedView.account.id, expected_account_version: selectedView.account.version, destination_account_id: target.id, expected_destination_version: target.version, lines: selectedConfirmedLines.map(item => ({ ...item })) });
+		selectedConfirmedLines = [];
+		confirmedMoveTargetID = "";
 	}
  function addLine(account: Account): void {
   const product=preparedProduct;
@@ -285,10 +315,13 @@
 				<div class="orders-account"><p><strong>Modalidad:</strong> {selectedView.account.modality} · <strong>Total:</strong> {selectedView.account.currency_code} {minorDecimal(selectedView.total_minor, selectedView.account.currency_scale)}</p>
 					<label for="modality">Modalidad</label><select id="modality" value={selectedView.account.modality} onchange={(event) => setModality(selectedView.account, (event.currentTarget as HTMLSelectElement).value)} disabled={!permits("account.modality.set") || busy || !online || blockedIdentity || !storageReady || !!pending}><option value="unassigned" disabled>Sin asignar</option><option value="dine_in">En mesa</option><option value="takeaway">Para llevar</option><option value="counter">Mostrador</option><option value="delivery">Entrega</option><option value="preorder">Preorden</option></select>
 					<label for="table-select">Mesa</label><select id="table-select" value={selectedView.account.table_id ?? ""} onchange={(event) => assign(selectedView.account, (event.currentTarget as HTMLSelectElement).value)} disabled={!permits("account.table.assign") || busy || !online || blockedIdentity || !storageReady || !!pending}><option value="">Sin mesa</option>{#each snapshot.tables.filter((table) => table.status === "active") as table (table.id)}<option value={table.id}>{table.name} · {table.open_accounts} cuentas</option>{/each}</select>
-					<ul class="order-lines">{#each selectedView.draft_lines as line (line.id)}<li><span>{line.quantity} × {line.product_name} · {selectedView.account.currency_code} {minorDecimal(line.line_total_minor, selectedView.account.currency_scale)}{#if line.applied_options?.length}<small class="line-options">{line.applied_options.map(option=>option.option_name).join(" · ")}</small>{/if}</span><button type="button" class="secondary-button" onclick={() => editLine(selectedView.account, line)} disabled={!permits("order.draft_line.update") || busy || !online || blockedIdentity || !storageReady || !!pending}>Editar cantidad</button>{#if !selectedView.confirmed}<label class="transfer-line-choice"><input type="checkbox" checked={transferSelectionValid && selectedTransferLines.includes(line.id)} onchange={(event) => toggleTransferLine(line.id, event.currentTarget.checked)} disabled={!permits("account.draft.split") || busy || !online || blockedIdentity || !storageReady || !!pending} /> Dividir {line.product_name} · {line.quantity}</label>{/if}</li>{/each}</ul>
+					<ul class="order-lines">{#each selectedView.draft_lines as line (line.id)}<li><span>{line.quantity} × {line.product_name} · {selectedView.account.currency_code} {minorDecimal(line.line_total_minor, selectedView.account.currency_scale)}{#if line.applied_options?.length}<small class="line-options">{line.applied_options.map(option=>option.option_name).join(" · ")}</small>{/if}</span><button type="button" class="secondary-button" onclick={() => editLine(selectedView.account, line)} disabled={!permits("order.draft_line.update") || busy || !online || blockedIdentity || !storageReady || !!pending}>Editar cantidad</button>{#if !selectedView.confirmed}<label class="transfer-line-choice"><input type="checkbox" checked={transferSelectionValid && selectedTransferLines.includes(line.id)} onchange={(event) => toggleTransferLine(line.id, event.currentTarget.checked)} disabled={!permits("account.draft.split") || busy || !online || blockedIdentity || !storageReady || !!pending} /> Dividir {line.product_name} · {line.quantity}</label>{:else}<label class="transfer-line-choice"><input type="checkbox" checked={confirmedSelectionValid && selectedConfirmedLines.some(item => item.line_id === line.id)} onchange={(event) => toggleConfirmedLine(line, event.currentTarget.checked)} disabled={!permits("account.confirmed_lines.move") || busy || !online || blockedIdentity || !storageReady || !!pending} /> Mover línea confirmada {line.product_name} · {line.quantity}</label>{/if}</li>{/each}</ul>
 					{#if !selectedView.confirmed && selectedView.draft_lines.length > 0 && permits("account.draft.split")}<button class="secondary-button" type="button" onclick={splitSelected} disabled={!transferSelectionValid || busy || !online || blockedIdentity || !storageReady || !!pending}>Dividir líneas seleccionadas</button>{/if}
 					{#if !selectedView.confirmed && selectedView.draft_lines.length > 0 && permits("account.draft.join")}
 						<label for="join-target">Integrar esta cuenta en</label><select id="join-target" bind:value={joinTargetID} disabled={busy || !online || blockedIdentity || !storageReady || !!pending}><option value="">Selecciona otra cuenta compatible</option>{#each joinTargets as candidate (candidate.account.id)}<option value={candidate.account.id}>Cuenta {candidate.account.id.slice(0, 8)} · {minorDecimal(candidate.total_minor, candidate.account.currency_scale)}</option>{/each}</select><button class="secondary-button" type="button" onclick={joinSelected} disabled={!joinTargetID || busy || !online || blockedIdentity || !storageReady || !!pending}>Integrar cuenta</button>
+					{/if}
+					{#if selectedView.confirmed && selectedView.draft_lines.length > 0 && permits("account.confirmed_lines.move")}
+						<label for="confirmed-move-target">Mover líneas confirmadas a</label><select id="confirmed-move-target" bind:value={confirmedMoveTargetID} disabled={busy || !online || blockedIdentity || !storageReady || !!pending}><option value="">Selecciona otra cuenta confirmada compatible</option>{#each confirmedMoveTargets as candidate (candidate.account.id)}<option value={candidate.account.id}>Cuenta {candidate.account.id.slice(0, 8)} · {minorDecimal(candidate.total_minor, candidate.account.currency_scale)}</option>{/each}</select><button class="secondary-button" type="button" onclick={moveConfirmedSelected} disabled={!confirmedMoveTargetID || !confirmedSelectionValid || busy || !online || blockedIdentity || !storageReady || !!pending}>Mover líneas confirmadas</button>
 					{/if}
 					{#if !selectedView.confirmed && permissions.includes(draftPermission)}
      <form aria-label="Añadir producto a cuenta" onsubmit={(event) => { event.preventDefault(); addLine(selectedView.account); }}>
