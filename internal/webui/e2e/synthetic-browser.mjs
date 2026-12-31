@@ -533,9 +533,14 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 	await loginButton.click();
 	await page.getByRole("heading", { name: "Catálogo" }).waitFor();
 	await page.getByRole("button", { name: "Cuentas y mesas" }).click();
+	const confirmedSession = await page.evaluate(async () => fetch("/api/session", { cache: "no-store" }).then(response => response.json()));
+	assert.ok(confirmedSession.permissions.includes("orders.confirmed_line.move"), `fresh session permissions missing move grant: ${JSON.stringify(confirmedSession.permissions)}`);
 	await workspace.getByRole("button", { name: "Actualizar", exact: true }).click();
 	await workspace.getByLabel("Cuenta seleccionada").selectOption(confirmedSource.account.id);
-	await workspace.getByRole("checkbox", { name: /Mover línea confirmada Movimiento confirmado sintético/ }).check();
+	const confirmedLineCheckbox = workspace.getByRole("checkbox", { name: /Mover línea confirmada Movimiento confirmado sintético/ });
+	for (let attempt = 0; attempt < 50 && !(await confirmedLineCheckbox.isEnabled()); attempt++) await page.waitForTimeout(100);
+	assert.equal(await confirmedLineCheckbox.isEnabled(), true, "confirmed-line control should unlock after exact account refresh, with no pending intent");
+	await confirmedLineCheckbox.check();
 	await workspace.getByLabel("Mover líneas confirmadas a").selectOption(confirmedDestination.account.id);
 	let confirmedMoveBody;
 	let confirmedMoveCommit;
