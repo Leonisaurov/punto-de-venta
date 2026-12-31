@@ -223,6 +223,58 @@ async function qualifySelectiveShiftEnd(fixture, page, loginButton) {
 	console.log("PASS: two sessions in ended shift rejected, former CSRF mutation denied, other shift preserved, open Firefox cleared draft, session inventory and confirmation.");
 }
 
+async function qualifyStaleEdits(fixture, page) {
+	await page.getByRole("button", { name: "Todos los productos" }).click();
+	const concurrent = await fixtureLogin(fixture, fixture.credential_id, fixture.password);
+	let catalog = await fixtureRequest(fixture, "/api/catalog", concurrent);
+	const water = catalog.json.products.find(item => item.name === "Agua de jamaica");
+	assert.ok(water);
+	const row = page.locator(`.product-row[data-product-id="${water.id}"]`);
+	await row.getByRole("button", { name: "Editar nombre/categoría" }).click();
+	await row.getByLabel("Nombre del producto").fill("Borrador antiguo operador A");
+	const updated = await fixtureRequest(fixture, "/api/catalog/mutations", {
+		...concurrent, method: "POST", body: { operation: "product.update", id: water.id, idempotency_key: crypto.randomUUID(), expected_version: water.version, name: "Confirmado operador B", category_id: water.category_id },
+	});
+	assert.equal(updated.status, 200);
+	await page.getByRole("button", { name: "Actualizar catálogo" }).click();
+	await row.getByRole("alert").filter({ hasText: "El producto cambió" }).waitFor();
+	assert.equal(await row.getByLabel("Nombre del producto").inputValue(), "Borrador antiguo operador A");
+	let pending = page.waitForResponse(r => r.url().endsWith("/api/catalog/mutations") && r.request().method() === "POST");
+	await row.getByRole("button", { name: "Guardar cambios" }).click();
+	assert.equal((await pending).status(), 409);
+	catalog = await fixtureRequest(fixture, "/api/catalog", concurrent);
+	const saved = catalog.json.products.find(item => item.id === water.id);
+	assert.equal(saved.name, "Confirmado operador B");
+	assert.equal(saved.price, water.price);
+	await row.getByRole("button", { name: "Empezar con la versión actual" }).click();
+	await row.getByRole("button", { name: "Cancelar", exact: true }).click();
+	await row.screenshot({ path: path.join(screenshotDirectory, "stale-product-conflict.png") });
+
+	const category = catalog.json.categories.find(item => item.name === "Bebidas");
+	assert.ok(category);
+	const categoryRow = page.locator(".category-item", { has: page.locator(`[data-category-id="${category.id}"]`) });
+	await categoryRow.getByRole("button", { name: "Renombrar" }).click();
+	await categoryRow.getByLabel("Nuevo nombre de categoría").fill("Borrador categoría operador A");
+	const categoryUpdated = await fixtureRequest(fixture, "/api/catalog/mutations", {
+		...concurrent, method: "POST", body: { operation: "category.update", id: category.id, idempotency_key: crypto.randomUUID(), expected_version: category.version, name: "Categoría confirmada operador B" },
+	});
+	assert.equal(categoryUpdated.status, 200);
+	await page.getByRole("button", { name: "Actualizar catálogo" }).click();
+	const refreshed = page.locator(".category-item", { has: page.locator(`[data-category-id="${category.id}"]`) });
+	await refreshed.getByRole("alert").filter({ hasText: "La categoría cambió" }).waitFor();
+	assert.equal(await refreshed.getByLabel("Nuevo nombre de categoría").inputValue(), "Borrador categoría operador A");
+	pending = page.waitForResponse(r => r.url().endsWith("/api/catalog/mutations") && r.request().method() === "POST");
+	await refreshed.getByRole("button", { name: "Guardar nombre" }).click();
+	assert.equal((await pending).status(), 409);
+	catalog = await fixtureRequest(fixture, "/api/catalog", concurrent);
+	assert.equal(catalog.json.categories.find(item => item.id === category.id).name, "Categoría confirmada operador B");
+	await refreshed.getByRole("button", { name: "Empezar con la versión actual" }).click();
+	await refreshed.getByRole("button", { name: "Cancelar", exact: true }).click();
+	await refreshed.screenshot({ path: path.join(screenshotDirectory, "stale-category-conflict.png") });
+	assert.equal((await fixtureRequest(fixture, "/api/logout", { ...concurrent, method: "POST" })).status, 204);
+	console.log("PASS: stale product and category edits return 409, preserve drafts and confirmed exact price.");
+}
+
 async function main() {
 	const fixture = await waitForFixture(fixtureProcess);
 	assert.match(fixture.url, /^https:\/\/127\.0\.0\.1:\d+$/);
@@ -496,6 +548,18 @@ async function main() {
 
 	await page.getByRole("button", { name: "Panadería" }).click();
 	await page.getByRole("heading", { name: "Concha" }).waitFor({ state: "visible" });
+	await qualifyStaleEdits(fixture, page);
+	await page.locator("#new-category").fill("Borrador categoría independiente");
+	await page.locator("#new-product").fill("Producto independiente");
+	await page.locator("#new-product-category").selectOption({ label: "Panadería" });
+	await page.getByLabel("Precio inicial (MXN)").fill("1.23");
+	await page.getByRole("button", { name: "Crear categoría" }).click();
+	await page.getByRole("heading", { name: "Borrador categoría independiente" }).waitFor();
+	assert.equal(await page.locator("#new-product").inputValue(), "Producto independiente");
+	await page.getByRole("button", { name: "Crear producto" }).click();
+	await page.getByRole("heading", { name: "Producto independiente" }).waitFor();
+	assert.equal(await page.locator("#new-category").inputValue(), "");
+	console.log("PASS: category and product creation drafts are independent.");
 	assert.equal(await page.getByRole("heading", { name: "Agua de jamaica" }).isVisible(), false);
 	await page.getByRole("button", { name: "Todos los productos" }).click();
 	const search = page.getByPlaceholder("Ej. Café de olla");

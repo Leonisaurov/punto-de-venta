@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -679,5 +680,70 @@ func TestPassiveInspectionDoesNotRenewInactivity(t *testing.T) {
 		if i == 4 && !errors.Is(err, ErrSessionInvalid) {
 			t.Fatalf("passive inspection extended idle lifetime: %v", err)
 		}
+	}
+}
+
+func TestConcurrentClockSamplingDoesNotLogout(t *testing.T) {
+	base := time.Now()
+	sampled, release := make(chan struct{}), make(chan struct{})
+	secondSampled := make(chan struct{})
+	var calls atomic.Int32
+	now := func() time.Time {
+		n := calls.Add(1)
+		instant := base.Add(time.Duration(n) * time.Millisecond)
+		if n == 1 {
+			close(sampled)
+			<-release
+		} else if n == 2 {
+			close(secondSampled)
+		}
+		return instant
+	}
+	makeToken := func(seed byte) SessionToken {
+		bytes := make([]byte, 32)
+		bytes[0] = seed
+		return SessionToken(base64.RawURLEncoding.EncodeToString(bytes))
+	}
+	first, second := makeToken(1), makeToken(2)
+	a, _ := tokenDigest(first)
+	b, _ := tokenDigest(second)
+	record := sessionRecord{createdAt: base, lastActivity: base, expiresAt: base.Add(time.Hour), inactivity: time.Hour,
+		csrfToken: base64.RawURLEncoding.EncodeToString(make([]byte, 32))}
+	config := SyntheticConfig()
+	config.Now = now
+	service := &Service{config: config, sessions: map[[32]byte]sessionRecord{a: record, b: record}}
+	firstResult := make(chan error, 1)
+	go func() { _, err := service.SessionCSRFToken(first); firstResult <- err }()
+	select {
+	case <-sampled:
+	case <-time.After(time.Second):
+		t.Fatal("first clock sample did not start")
+	}
+	secondStarted, secondResult := make(chan struct{}), make(chan error, 1)
+	go func() { close(secondStarted); _, err := service.SessionCSRFToken(second); secondResult <- err }()
+	<-secondStarted
+	select {
+	case <-secondSampled:
+		t.Fatal("second request sampled time before acquiring the session lock")
+	case <-time.After(20 * time.Millisecond):
+	}
+	select {
+	case err := <-secondResult:
+		t.Fatalf("second request passed clock lock: %v", err)
+	default:
+	}
+	close(release)
+	for name, result := range map[string]<-chan error{"first": firstResult, "second": secondResult} {
+		select {
+		case err := <-result:
+			if err != nil {
+				t.Fatalf("%s request: %v", name, err)
+			}
+		case <-time.After(time.Second):
+			t.Fatalf("%s request deadlocked", name)
+		}
+	}
+	if _, err := service.SessionCSRFToken(second); err != nil {
+		t.Fatalf("independent session afterwards: %v", err)
 	}
 }

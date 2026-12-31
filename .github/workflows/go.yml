@@ -99,7 +99,7 @@ jobs:
       - name: Race-check the isolated invitation lifecycle
         env:
           CGO_ENABLED: '1'
-        run: go test -race -count=1 -timeout=90s ./internal/enrollment
+        run: go test -race -count=1 -timeout=90s ./internal/authentication ./internal/enrollment
       - name: Build Linux executable
         run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$RUNNER_TEMP/punto-linux-amd64" ./cmd/punto
       - name: Cross-build Windows targets

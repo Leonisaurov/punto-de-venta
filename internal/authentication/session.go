@@ -104,15 +104,11 @@ func (service *Service) issueSession(ctx context.Context, verified credential.Ve
 	}
 	managementID := base64.RawURLEncoding.EncodeToString(managementBytes[:])
 	clear(managementBytes[:])
-	now := service.config.Now().UTC()
 	record := sessionRecord{
 		managementID: managementID,
 		actorID:      verified.ActorID(),
 		credentialID: verified.CredentialID(),
 		generation:   verified.Generation(),
-		createdAt:    now,
-		lastActivity: now,
-		expiresAt:    now.Add(options.AbsoluteLifetime),
 		inactivity:   options.InactivityLifetime,
 		installation: service.config.InstallationScope,
 		shiftScope:   options.ShiftScope,
@@ -124,6 +120,10 @@ func (service *Service) issueSession(ctx context.Context, verified credential.Ve
 	if service.closed {
 		return "", ErrServiceClosed
 	}
+	now := service.config.Now().UTC()
+	record.createdAt = now
+	record.lastActivity = now
+	record.expiresAt = now.Add(options.AbsoluteLifetime)
 	if err := service.observeTimeLocked(now); err != nil {
 		return "", err
 	}
@@ -176,8 +176,8 @@ func (service *Service) validate(ctx context.Context, tx *sql.Tx, token SessionT
 	if !ok {
 		return AuthenticatedIdentity{}, ErrSessionInvalid
 	}
-	now := service.config.Now().UTC()
 	service.mu.Lock()
+	now := service.config.Now().UTC()
 	if service.closed || service.observeTimeLocked(now) != nil {
 		service.mu.Unlock()
 		return AuthenticatedIdentity{}, ErrSessionInvalid
@@ -209,9 +209,9 @@ func (service *Service) validate(ctx context.Context, tx *sql.Tx, token SessionT
 		return AuthenticatedIdentity{}, err
 	}
 
-	now = service.config.Now().UTC()
 	service.mu.Lock()
 	defer service.mu.Unlock()
+	now = service.config.Now().UTC()
 	if service.closed || service.observeTimeLocked(now) != nil {
 		return AuthenticatedIdentity{}, ErrSessionInvalid
 	}
@@ -248,9 +248,9 @@ func (service *Service) SessionCSRFToken(token SessionToken) (string, error) {
 	if !ok {
 		return "", ErrSessionInvalid
 	}
-	now := service.config.Now().UTC()
 	service.mu.Lock()
 	defer service.mu.Unlock()
+	now := service.config.Now().UTC()
 	if service.closed || service.observeTimeLocked(now) != nil {
 		return "", ErrSessionInvalid
 	}

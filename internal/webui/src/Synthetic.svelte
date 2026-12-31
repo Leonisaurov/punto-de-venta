@@ -40,7 +40,10 @@
 	let catalogLoading = $state(false);
 	let showArchived = $state(false);
 	let mutationError = $state("");
-	let draftName = $state("");
+	let draftCategoryName = $state("");
+	let draftProductName = $state("");
+	let editingProductVersion = $state("");
+	let editingCategoryVersion = $state("");
 	let draftCategory = $state("");
 	let priceTarget = $state<Product | null>(null);
 	let newPrice = $state("");
@@ -280,7 +283,8 @@
 		csrfToken = credentialID = password = search = selectedCategoryID = "";
 		sessionMaximum = null;
 		absoluteSeconds = inactivitySeconds = 0;
-		draftName = draftCategory = newPrice = pendingKey = pendingIntent = "";
+		draftCategoryName = draftProductName = draftCategory = newPrice = pendingKey = pendingIntent = "";
+		editingProductVersion = editingCategoryVersion = "";
 		draftPrice = "0.00";
 		priceTarget = null;
 		cancelProductEdit();
@@ -386,7 +390,8 @@
 				return false;
 			}
 			pendingIntent = pendingKey = "";
-			if (operation.endsWith(".create")) { draftName = ""; draftPrice = "0.00"; draftCategory = ""; }
+			if (operation === "category.create") draftCategoryName = "";
+			if (operation === "product.create") { draftProductName = ""; draftPrice = "0.00"; draftCategory = ""; }
 			await loadCatalog();
 			return version === epoch;
 		} catch {
@@ -401,6 +406,7 @@
 		priceTarget = null;
 		editingProductID = product.id;
 		editingProductName = product.name;
+		editingProductVersion = product.version;
 		editingProductCategoryID = product.category_id;
 		editingCategoryID = "";
 		mutationError = "";
@@ -408,6 +414,7 @@
 
 	function cancelProductEdit(): void {
 		editingProductID = "";
+		editingProductVersion = "";
 		editingProductName = "";
 		editingProductCategoryID = "";
 		mutationError = "";
@@ -416,7 +423,7 @@
 	async function saveProductEdit(product: Product): Promise<void> {
 		const saved = await mutate("product.update", {
 			id: product.id,
-			expected_version: product.version,
+			expected_version: editingProductVersion,
 			name: editingProductName,
 			category_id: editingProductCategoryID,
 		});
@@ -427,12 +434,14 @@
 		priceTarget = null;
 		editingCategoryID = category.id;
 		editingCategoryName = category.name;
+		editingCategoryVersion = category.version;
 		editingProductID = "";
 		mutationError = "";
 	}
 
 	function cancelCategoryEdit(): void {
 		editingCategoryID = "";
+		editingCategoryVersion = "";
 		editingCategoryName = "";
 		mutationError = "";
 	}
@@ -440,7 +449,7 @@
 	async function saveCategoryEdit(category: Category): Promise<void> {
 		const saved = await mutate("category.update", {
 			id: category.id,
-			expected_version: category.version,
+			expected_version: editingCategoryVersion,
 			name: editingCategoryName,
 		});
 		if (saved) cancelCategoryEdit();
@@ -793,15 +802,15 @@
 			{#if can("catalog.create")}
 			<section class="login-panel" aria-labelledby="create-category-title">
 				<h2 id="create-category-title">Crear categoría</h2>
-				<form onsubmit={(event) => { event.preventDefault(); void mutate("category.create", {name:draftName}); }}>
-					<label for="new-category">Nombre</label><input id="new-category" bind:value={draftName} required maxlength="120" />
+				<form onsubmit={(event) => { event.preventDefault(); void mutate("category.create", {name:draftCategoryName}); }}>
+					<label for="new-category">Nombre</label><input id="new-category" bind:value={draftCategoryName} required maxlength="120" />
 					<button class="primary-button" disabled={busy || showArchived}>Crear categoría</button>
 				</form>
 			</section>
 			<section class="login-panel" aria-labelledby="create-product-title">
 				<h2 id="create-product-title">Crear producto</h2>
-				<form onsubmit={(event) => { event.preventDefault(); const minor = decimalMinor(draftPrice); if (minor === null) { mutationError = "Escribe un precio MXN válido con hasta dos decimales."; return; } void mutate("product.create", {name:draftName,category_id:draftCategory,price_minor:minor,currency_code:"MXN",currency_scale:2}); }}>
-					<label for="new-product">Nombre</label><input id="new-product" bind:value={draftName} required maxlength="120" />
+				<form onsubmit={(event) => { event.preventDefault(); const minor = decimalMinor(draftPrice); if (minor === null) { mutationError = "Escribe un precio MXN válido con hasta dos decimales."; return; } void mutate("product.create", {name:draftProductName,category_id:draftCategory,price_minor:minor,currency_code:"MXN",currency_scale:2}); }}>
+					<label for="new-product">Nombre</label><input id="new-product" bind:value={draftProductName} required maxlength="120" />
 					<label for="new-product-category">Categoría</label><select id="new-product-category" bind:value={draftCategory} required><option value="">Selecciona</option>{#each catalog?.categories.filter((item)=>item.active) ?? [] as category}<option value={category.id}>{category.name}</option>{/each}</select>
 					<label for="new-product-price">Precio inicial (MXN)</label><input id="new-product-price" inputmode="decimal" bind:value={draftPrice} required />
 					<button class="primary-button" disabled={busy || showArchived}>Crear producto</button>
@@ -838,6 +847,7 @@
 											<form class="inline-edit-form" aria-label={`Renombrar categoría ${category.name}`} onsubmit={(event) => { event.preventDefault(); void saveCategoryEdit(category); }}>
 												<label for={`edit-category-${category.id}`}>Nuevo nombre de categoría</label>
 												<input id={`edit-category-${category.id}`} bind:value={editingCategoryName} required maxlength="120" />
+												{#if category.version !== editingCategoryVersion}<p role="alert">La categoría cambió desde que abriste este formulario. Tu borrador no se guardará sobre la versión nueva.</p><button type="button" class="secondary-button" onclick={() => startCategoryEdit(category)}>Empezar con la versión actual</button>{/if}
 												<div class="form-actions"><button class="primary-button" type="submit" disabled={busy}>Guardar nombre</button><button class="secondary-button" type="button" onclick={cancelCategoryEdit} disabled={busy}>Cancelar</button></div>
 											</form>
 										{:else}
@@ -919,6 +929,7 @@
 												<select id={`edit-product-category-${product.id}`} bind:value={editingProductCategoryID} required>
 													{#each catalog?.categories.filter((item) => item.active) ?? [] as category (category.id)}<option value={category.id}>{category.name}</option>{/each}
 													</select>
+												{#if product.version !== editingProductVersion}<p role="alert">El producto cambió desde que abriste este formulario. Tu borrador no se guardará sobre la versión nueva.</p><button type="button" class="secondary-button" onclick={() => startProductEdit(product)}>Empezar con la versión actual</button>{/if}
 												<div class="form-actions"><button class="primary-button" type="submit" disabled={busy}>Guardar cambios</button><button class="secondary-button" type="button" onclick={cancelProductEdit} disabled={busy}>Cancelar</button></div>
 											</form>
 										{:else}
