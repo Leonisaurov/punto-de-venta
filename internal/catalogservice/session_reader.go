@@ -335,12 +335,25 @@ func (reader *SessionReader) Read(ctx context.Context, token authentication.Sess
 }
 
 func (reader *SessionReader) ReadWithArchived(ctx context.Context, token authentication.SessionToken, includeArchived bool) (SessionCatalog, error) {
+	return reader.read(ctx, token, includeArchived, false, false)
+}
+
+// Inspect returns only current permissions unless a passive catalog restore is requested.
+func (reader *SessionReader) Inspect(ctx context.Context, token authentication.SessionToken, restore, includeArchived bool) (SessionCatalog, error) {
+	return reader.read(ctx, token, includeArchived, true, !restore)
+}
+
+func (reader *SessionReader) read(ctx context.Context, token authentication.SessionToken, includeArchived, passive, permissionsOnly bool) (SessionCatalog, error) {
 	if reader == nil || reader.lease == nil || reader.sessions == nil || ctx == nil {
 		return SessionCatalog{}, ErrInvalidService
 	}
 	var result SessionCatalog
 	err := reader.lease.Transaction(ctx, func(tx *sql.Tx) error {
-		authenticated, err := reader.sessions.Validate(ctx, tx, token)
+		validate := reader.sessions.Validate
+		if passive {
+			validate = reader.sessions.Inspect
+		}
+		authenticated, err := validate(ctx, tx, token)
 		if err != nil {
 			return err
 		}
@@ -362,6 +375,10 @@ func (reader *SessionReader) ReadWithArchived(ctx context.Context, token authent
 			if authorization.Evaluate(policy, &principal, permission).Allowed {
 				permissions = append(permissions, permission)
 			}
+		}
+		if permissionsOnly {
+			result.Permissions = permissions
+			return nil
 		}
 		categories, err := catalog.ListCategories(ctx, tx, includeArchived)
 		if err != nil {

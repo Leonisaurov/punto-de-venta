@@ -612,3 +612,24 @@ func TestServiceShutdownRejectsNewAuthentication(t *testing.T) {
 		t.Fatalf("login after shutdown error = %v; want closed service", err)
 	}
 }
+
+func TestPassiveInspectionDoesNotRenewInactivity(t *testing.T) {
+	fixture := newTestFixture(t, nil)
+	token, err := fixture.service.issueSession(context.Background(), fixture.verified(t), defaultSessionOptions())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 1; i <= 4; i++ {
+		fixture.clock.Advance(5 * time.Minute)
+		err = fixture.store.Transaction(context.Background(), func(tx *sql.Tx) error {
+			_, err := fixture.service.Inspect(context.Background(), tx, token)
+			return err
+		})
+		if i < 4 && err != nil {
+			t.Fatal(err)
+		}
+		if i == 4 && !errors.Is(err, ErrSessionInvalid) {
+			t.Fatalf("passive inspection extended idle lifetime: %v", err)
+		}
+	}
+}

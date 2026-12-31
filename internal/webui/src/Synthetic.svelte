@@ -14,7 +14,7 @@
 	type Catalog = { categories: Category[]; products: Product[]; permissions: string[] };
 	type SessionResponse = { authenticated: true; csrf_token: string };
 	type CSRFResponse = { csrf_token: string };
-	type View = "loading" | "login" | "catalog";
+	type View = "loading" | "login" | "catalog" | "locked";
 
 	let view = $state<View>("loading");
 	let catalog = $state<Catalog | null>(null);
@@ -27,7 +27,7 @@
 	let credentialsInvalid = $state(false);
 	let catalogError = $state("");
 	let pageError = $state("");
-	let logoutError = $state("");
+	let logoutToken = "";
 	let sessionExpired = $state(false);
 	let busy = $state(false);
 	let catalogLoading = $state(false);
@@ -36,23 +36,23 @@
 	let draftName = $state("");
 	let draftCategory = $state("");
 	let priceTarget = $state<Product | null>(null);
- let newPrice = $state("");
+	let newPrice = $state("");
 
- async function savePrice(): Promise<void> {
- const target = priceTarget;
- if (!target) return;
- const minor = decimalMinor(newPrice);
- if (minor === null) {
- mutationError = "Escribe un precio MXN válido con hasta dos decimales.";
- return;
- }
- if (await mutate("product.price.modify", {
- id: target.id, expected_version: target.version, price_minor: minor,
- currency_code: target.currency, currency_scale: 2,
- })) priceTarget = null;
- }
+	async function savePrice(): Promise<void> {
+		const target = priceTarget;
+		if (!target) return;
+		const minor = decimalMinor(newPrice);
+		if (minor === null) {
+			mutationError = "Escribe un precio MXN válido con hasta dos decimales.";
+			return;
+		}
+		if (await mutate("product.price.modify", {
+			id: target.id, expected_version: target.version, price_minor: minor,
+			currency_code: target.currency, currency_scale: 2,
+		})) priceTarget = null;
+	}
 
- let draftPrice = $state("0.00");
+	let draftPrice = $state("0.00");
 	let editingProductID = $state("");
 	let editingProductName = $state("");
 	let editingProductCategoryID = $state("");
@@ -110,7 +110,7 @@
 	}
 
 	async function fetchBootstrapCSRF(): Promise<string> {
-		const response = await fetch("/api/csrf", { cache: "no-store", credentials: "same-origin" });
+		const response = await fetch("/api/csrf", { signal: AbortSignal.timeout(5000), cache: "no-store", credentials: "same-origin" });
 		if (!response.ok) {
 			throw new Error("No se pudo preparar el formulario de acceso.");
 		}
@@ -121,68 +121,131 @@
 		return payload.csrf_token;
 	}
 
-	async function requireLogin(expired: boolean): Promise<void> {
+	// Every asynchronous writer belongs to one session epoch. A reset wins
+	// even if a previous request already received headers or committed a write.
+	let epoch = 0;
+	let readSequence = 0;
+	let probing = false;
+	let suspended = false;
+	let retryLogout = $state(false);
+	let archiveTarget = $state("");
+
+	function clearProtected(): number {
+		epoch++;
+		readSequence++;
+		probing = busy = catalogLoading = false;
 		catalog = null;
-		csrfToken = "";
-		search = "";
-		selectedCategoryID = "";
+		archiveTarget = "";
+		csrfToken = credentialID = password = search = selectedCategoryID = "";
+		draftName = draftCategory = newPrice = pendingKey = pendingIntent = "";
+		draftPrice = "0.00";
+		priceTarget = null;
+		cancelProductEdit();
+		cancelCategoryEdit();
+		showArchived = sessionExpired = credentialsInvalid = false;
+		catalogError = pageError = loginError = "";
+		view = "loading";
+		return epoch;
+	}
+
+	function disconnected(): void {
+		clearProtected();
+		view = "locked";
+	}
+
+	async function requireLogin(expired: boolean): Promise<void> {
+		const version = clearProtected();
+		retryLogout = false;
+		logoutToken = "";
 		sessionExpired = expired;
 		view = "login";
 		try {
-			csrfToken = await fetchBootstrapCSRF();
-			pageError = "";
+			const token = await fetchBootstrapCSRF();
+			if (version === epoch) csrfToken = token;
 		} catch {
-			pageError = "No se pudo conectar con la aplicación local. Comprueba que siga abierta y vuelve a intentar.";
+			if (version === epoch) pageError = "No se pudo preparar el acceso. Comprueba la conexión.";
 		}
 	}
 
-	async function loadCatalog(): Promise<void> {
+	function denyCatalog(): void {
+		const token = csrfToken;
+		clearProtected();
+		csrfToken = token;
+		catalogError = "Tu cuenta no tiene permiso para consultar el catálogo.";
+		view = "catalog";
+	}
+
+	async function loadCatalog(passive = false): Promise<void> {
+		const version = epoch;
+		const sequence = ++readSequence;
+		const current = () => version === epoch && sequence === readSequence;
 		catalogLoading = true;
 		catalogError = "";
 		try {
-			const response = await fetch(showArchived ? "/api/catalog?archived=1" : "/api/catalog", { cache: "no-store", credentials: "same-origin" });
-			if (response.status === 401) {
-				await requireLogin(true);
-				return;
-			}
-			if (response.status === 403) {
-				catalogError = "Tu cuenta no tiene permiso para consultar el catálogo.";
-				return;
-			}
-			if (!response.ok) {
-				throw new Error("No se pudo cargar el catálogo.");
-			}
+			const query = new URLSearchParams();
+			if (showArchived) query.set("archived", "1");
+			if (passive) query.set("passive", "1");
+			const response = await fetch("/api/catalog?" + query, {
+				cache: "no-store", credentials: "same-origin", signal: AbortSignal.timeout(8000),
+				headers: { "X-CSRF-Token": csrfToken },
+			});
+			if (!current()) return;
+			if (response.status === 401) return requireLogin(true);
+			if (response.status === 403) return denyCatalog();
+			if (!response.ok) throw new Error();
 			const payload: unknown = await response.json();
-			if (!isCatalogResponse(payload)) {
-				throw new Error("La respuesta del catálogo no es válida.");
+			if (!current()) return;
+			if (!isCatalogResponse(payload) || !payload.permissions.includes("catalog.read")) throw new Error();
+			if (catalog && JSON.stringify(payload.permissions) !== JSON.stringify(catalog.permissions)) {
+				const token = csrfToken;
+				clearProtected();
+				csrfToken = token;
+				return loadCatalog(true);
 			}
+			archiveTarget = "";
 			catalog = payload;
 			priceTarget = null;
-			if (!catalog.categories.some((category) => category.id === selectedCategoryID)) {
-				selectedCategoryID = "";
-			}
+			if (!catalog.categories.some((category) => category.id === selectedCategoryID)) selectedCategoryID = "";
+			view = "catalog";
 		} catch {
-			catalogError = "No se pudo cargar el catálogo. Comprueba la conexión e inténtalo de nuevo.";
+			if (current()) disconnected();
 		} finally {
-			catalogLoading = false;
+			if (current()) catalogLoading = false;
 		}
 	}
 
 	async function mutate(operation: string, fields: Record<string, string | number>): Promise<boolean> {
-		if (busy || !csrfToken) return false;
-		busy = true; mutationError = "";
+		if (busy || !csrfToken || !catalog || view !== "catalog") return false;
+		const version = epoch;
+		busy = true;
+		mutationError = "";
 		try {
 			const intent = JSON.stringify([operation, fields]);
 			if (pendingIntent !== intent) { pendingIntent = intent; pendingKey = crypto.randomUUID(); }
-			const response = await fetch("/api/catalog/mutations", {method:"POST",credentials:"same-origin",cache:"no-store",headers:{"Content-Type":"application/json","X-CSRF-Token":csrfToken},body:JSON.stringify({operation,idempotency_key:pendingKey,...fields})});
+			const response = await fetch("/api/catalog/mutations", {
+				method: "POST", credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(8000),
+				headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
+				body: JSON.stringify({operation, idempotency_key: pendingKey, ...fields}),
+			});
+			if (version !== epoch) return false;
 			if (response.status === 401) { await requireLogin(true); return false; }
-			if (!response.ok) { mutationError = (await response.text()).trim() || "No se pudo guardar el cambio."; return false; }
-			pendingIntent = ""; pendingKey = "";
+			if (response.status === 403) { await bootstrap(); return false; }
+			if (response.status >= 500) throw new Error();
+			if (!response.ok) {
+				const message = await response.text();
+				if (version === epoch) mutationError = message.trim() || "No se pudo guardar el cambio.";
+				return false;
+			}
+			pendingIntent = pendingKey = "";
 			if (operation.endsWith(".create")) { draftName = ""; draftPrice = "0.00"; draftCategory = ""; }
 			await loadCatalog();
-			return true;
-		} catch { mutationError = "No se pudo conectar con la aplicación. El cambio puede no haberse guardado."; return false; }
-		finally { busy = false; }
+			return version === epoch;
+		} catch {
+			if (version === epoch) disconnected();
+			return false;
+		} finally {
+			if (version === epoch) busy = false;
+		}
 	}
 
 	function startProductEdit(product: Product): void {
@@ -238,47 +301,92 @@
 		return catalog?.permissions.includes(permission) ?? false;
 	}
 
-	function setArchived(value: boolean): void { showArchived = value; selectedCategoryID = ""; void loadCatalog(); }
+	function setArchived(value: boolean): void { archiveTarget = ""; showArchived = value; selectedCategoryID = ""; void loadCatalog(); }
 
-	async function bootstrap(isActive: () => boolean): Promise<void> {
+	async function checkSession(version: number, initial: boolean): Promise<void> {
 		try {
-			const response = await fetch("/api/session", { cache: "no-store", credentials: "same-origin" });
-			if (!isActive()) return;
-			if (response.status === 401) {
-				await requireLogin(false);
+			const response = await fetch("/api/session", {
+				cache: "no-store", credentials: "same-origin", signal: AbortSignal.timeout(5000),
+			});
+			if (version !== epoch) return;
+			if (response.status === 401) return requireLogin(!initial);
+			if (!response.ok) throw new Error();
+			const payload: unknown = await response.json();
+			if (version !== epoch) return;
+			if (!isSessionResponse(payload) || !("permissions" in payload) || !Array.isArray(payload.permissions)
+				|| !payload.permissions.every((p) => typeof p === "string")) throw new Error();
+			if (retryLogout) {
+				if (logoutToken !== payload.csrf_token) return requireLogin(true);
+				csrfToken = payload.csrf_token;
+				return logout();
+			}
+			if (!initial && payload.csrf_token !== csrfToken) return requireLogin(true);
+			csrfToken = payload.csrf_token;
+			if (!payload.permissions.includes("catalog.read")) {
+				if (!catalogError) denyCatalog();
 				return;
 			}
-			if (!response.ok) {
-				throw new Error("No se pudo validar la sesión.");
-			}
-			const payload: unknown = await response.json();
-			if (!isSessionResponse(payload)) {
-				throw new Error("La respuesta de sesión no es válida.");
-			}
-			csrfToken = payload.csrf_token;
-			await loadCatalog();
-			if (isActive() && view === "loading") {
-				view = "catalog";
+			if (initial || JSON.stringify(payload.permissions) !== JSON.stringify(catalog?.permissions)) {
+				clearProtected();
+				csrfToken = payload.csrf_token;
+				await loadCatalog(true);
 			}
 		} catch {
-			if (isActive()) {
-				pageError = "No se pudo conectar con la aplicación local. Comprueba que siga abierta y vuelve a intentar.";
-				view = "login";
-			}
+			if (version === epoch) disconnected();
 		}
 	}
 
+	function bootstrap(): Promise<void> {
+		return checkSession(clearProtected(), true);
+	}
+
+	async function probe(): Promise<void> {
+		if (probing || view !== "catalog" || document.hidden) return;
+		const version = epoch;
+		probing = true;
+		try { await checkSession(version, false); }
+		finally { if (version === epoch) probing = false; }
+	}
+
 	onMount(() => {
-		let active = true;
-		void bootstrap(() => active);
+		const hide = () => {
+			suspended = true;
+			clearProtected();
+		};
+		const resume = () => {
+			if (document.hidden) return;
+			if (suspended) {
+				suspended = false;
+				void bootstrap();
+			} else if (view === "catalog") {
+				void bootstrap();
+			}
+		};
+		const visibility = () => document.hidden ? hide() : resume();
+		const restored = (event: PageTransitionEvent) => { if (event.persisted) resume(); };
+		const offline = () => disconnected();
+		document.addEventListener("visibilitychange", visibility);
+		window.addEventListener("pagehide", hide);
+		window.addEventListener("pageshow", restored);
+		window.addEventListener("focus", resume);
+		window.addEventListener("offline", offline);
+		const interval = window.setInterval(probe, 3000);
+		if (document.hidden) hide(); else void bootstrap();
 		return () => {
-			active = false;
+			epoch++;
+			window.clearInterval(interval);
+			document.removeEventListener("visibilitychange", visibility);
+			window.removeEventListener("pagehide", hide);
+			window.removeEventListener("pageshow", restored);
+			window.removeEventListener("focus", resume);
+			window.removeEventListener("offline", offline);
 		};
 	});
 
 	async function submitLogin(event: SubmitEvent): Promise<void> {
 		event.preventDefault();
 		if (busy || csrfToken === "") return;
+		const version = epoch;
 		const selector = credentialID.trim();
 		if (!/^[0-9a-f]{32}$/.test(selector)) {
 			loginError = "El identificador de acceso debe tener 32 caracteres hexadecimales.";
@@ -291,12 +399,14 @@
 		pageError = "";
 		try {
 			const response = await fetch("/api/login", {
+				signal: AbortSignal.timeout(12000),
 				method: "POST",
 				credentials: "same-origin",
 				cache: "no-store",
 				headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
 				body: JSON.stringify({ credential_id: selector, password }),
 			});
+			if (version !== epoch) return;
 			password = "";
 			if (response.status === 401) {
 				loginError = "No se pudo iniciar sesión. Revisa el identificador y la contraseña.";
@@ -311,6 +421,7 @@
 				throw new Error("No se pudo completar el inicio de sesión.");
 			}
 			const payload: unknown = await response.json();
+			if (version !== epoch) return;
 			if (!isSessionResponse(payload)) {
 				throw new Error("La respuesta de sesión no es válida.");
 			}
@@ -318,46 +429,32 @@
 			sessionExpired = false;
 			view = "loading";
 			await loadCatalog();
-			if (view === "loading") view = "catalog";
 		} catch {
+			if (version !== epoch) return;
 			password = "";
 			loginError = "No se pudo conectar con la aplicación local. Inténtalo de nuevo.";
 		} finally {
-			busy = false;
+			if (version === epoch) busy = false;
 		}
 	}
 
 	async function logout(): Promise<void> {
-		if (busy || csrfToken === "") return;
-		busy = true;
-		logoutError = "";
+		if (busy || !csrfToken) return;
+		const token = csrfToken;
+		const version = clearProtected();
+		retryLogout = true;
+		logoutToken = token;
 		try {
 			const response = await fetch("/api/logout", {
-				method: "POST",
-				credentials: "same-origin",
-				cache: "no-store",
-				headers: { "X-CSRF-Token": csrfToken },
+				method: "POST", credentials: "same-origin", cache: "no-store",
+				headers: { "X-CSRF-Token": token }, signal: AbortSignal.timeout(8000),
 			});
-			if (response.status !== 204) {
-				throw new Error("No se pudo cerrar la sesión.");
-			}
-			credentialID = "";
-			password = "";
-			csrfToken = "";
-			catalog = null;
-			search = "";
-			selectedCategoryID = "";
-			sessionExpired = false;
-			view = "login";
-			csrfToken = await fetchBootstrapCSRF();
+			if (version !== epoch) return;
+			if (response.status !== 204) throw new Error();
+			retryLogout = false;
+			await requireLogin(false);
 		} catch {
-			if (view === "login") {
-				pageError = "La sesión se cerró, pero no se pudo preparar otro inicio de sesión. Comprueba la conexión y vuelve a intentar.";
-			} else {
-				logoutError = "No se pudo cerrar la sesión. Comprueba la conexión e inténtalo de nuevo.";
-			}
-		} finally {
-			busy = false;
+			if (version === epoch) disconnected();
 		}
 	}
 </script>
@@ -375,6 +472,11 @@
 		<main class="loading-screen" aria-busy="true">
 			<p role="status">Comprobando la sesión y el catálogo…</p>
 		</main>
+	{:else if view === "locked"}
+		<main class="loading-screen">
+			<p role="alert">{retryLogout ? "No se pudo confirmar el cierre de sesión." : "No se pudo verificar el acceso. Comprueba la conexión y revisa los cambios guardados antes de repetirlos."}</p>
+			<button class="primary-button" type="button" onclick={() => bootstrap()}>{retryLogout ? "Reintentar cierre" : "Reintentar conexión"}</button>
+		</main>
 	{:else if view === "login"}
 		<main class="login-page">
 			<section class="login-introduction" aria-labelledby="login-title">
@@ -389,7 +491,7 @@
 				{/if}
 				{#if pageError}
 					<p class="error-message" role="alert">{pageError}</p>
-					<button class="secondary-button retry-button" type="button" onclick={() => bootstrap(() => true)}>
+					<button class="secondary-button retry-button" type="button" onclick={() => bootstrap()}>
 						Reintentar conexión
 					</button>
 				{/if}
@@ -448,7 +550,7 @@
 					<p>Entorno sintético · catálogo {showArchived ? "archivado" : "activo"}</p>
 				</div>
 				<div class="catalog-actions">
-					<button class="secondary-button" type="button" onclick={loadCatalog} disabled={catalogLoading || busy}>
+					<button class="secondary-button" type="button" onclick={() => loadCatalog()} disabled={catalogLoading || busy}>
 						{catalogLoading ? "Actualizando…" : "Actualizar catálogo"}
 					</button>
 					<button class="secondary-button logout-button" type="button" onclick={logout} disabled={busy}>
@@ -479,9 +581,7 @@
 				</form>
 			</section>
 			{/if}
-			{#if logoutError}
-				<p class="error-message" role="alert">{logoutError}</p>
-			{/if}
+
 			<div class="catalog-layout">
 				<aside class="category-panel" aria-label="Filtros del catálogo">
 					<h2>Categorías</h2>
@@ -517,7 +617,15 @@
 											<button type="button" class="secondary-button" onclick={() => startCategoryEdit(category)} disabled={busy}>Renombrar</button>
 										{/if}
 										{#if can("catalog.archive")}
-											<button type="button" class="secondary-button" onclick={() => void mutate("category.archive", {id:category.id,expected_version:category.version})} disabled={busy}>Archivar</button>
+											{#if archiveTarget === category.id}
+												<div class="form-actions">
+													<span>¿Archivar «{category.name}»?</span>
+													<button type="button" class="secondary-button" disabled={busy} onclick={() => { archiveTarget = ""; void mutate("category.archive", {id: category.id, expected_version: category.version}); }}>Confirmar archivo</button>
+													<button type="button" class="secondary-button" disabled={busy} onclick={() => archiveTarget = ""}>Cancelar archivo</button>
+												</div>
+											{:else}
+												<button type="button" class="secondary-button" disabled={busy} onclick={() => archiveTarget = category.id}>Archivar</button>
+											{/if}
 										{/if}
 									</div>
 								{/if}
@@ -541,7 +649,7 @@
 					{:else if catalogError}
 						<div class="empty-state" role="alert">
 							<p>{catalogError}</p>
-							<button class="secondary-button" type="button" onclick={loadCatalog}>Volver a intentar</button>
+							<button class="secondary-button" type="button" onclick={() => loadCatalog()}>Volver a intentar</button>
 						</div>
 					{:else if visibleProducts.length === 0}
 						<p class="empty-state" role="status">
@@ -591,7 +699,15 @@
 										{/if}
 									{/if}
 									{#if !showArchived && can("catalog.archive")}
-										<button class="secondary-button" type="button" onclick={() => void mutate("product.archive",{id:product.id,expected_version:product.version})} disabled={busy}>Archivar</button>
+										{#if archiveTarget === product.id}
+											<div class="form-actions">
+												<span>¿Archivar «{product.name}»?</span>
+												<button type="button" class="secondary-button" disabled={busy} onclick={() => { archiveTarget = ""; void mutate("product.archive", {id: product.id, expected_version: product.version}); }}>Confirmar archivo</button>
+												<button type="button" class="secondary-button" disabled={busy} onclick={() => archiveTarget = ""}>Cancelar archivo</button>
+											</div>
+										{:else}
+											<button type="button" class="secondary-button" disabled={busy} onclick={() => archiveTarget = product.id}>Archivar</button>
+										{/if}
 									{/if}
 								</li>
 							{/each}

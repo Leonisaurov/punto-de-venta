@@ -140,6 +140,15 @@ func (service *Service) issueSession(ctx context.Context, verified credential.Ve
 // caller-owned transaction. Future business callers must resolve current
 // permissions in this same transaction before using the returned identity.
 func (service *Service) Validate(ctx context.Context, tx *sql.Tx, token SessionToken) (AuthenticatedIdentity, error) {
+	return service.validate(ctx, tx, token, true)
+}
+
+// Inspect validates the same live binding without counting polling as activity.
+func (service *Service) Inspect(ctx context.Context, tx *sql.Tx, token SessionToken) (AuthenticatedIdentity, error) {
+	return service.validate(ctx, tx, token, false)
+}
+
+func (service *Service) validate(ctx context.Context, tx *sql.Tx, token SessionToken, touch bool) (AuthenticatedIdentity, error) {
 	if service == nil || service.verifier == nil || tx == nil {
 		return AuthenticatedIdentity{}, ErrSessionInvalid
 	}
@@ -201,7 +210,7 @@ func (service *Service) Validate(ctx context.Context, tx *sql.Tx, token SessionT
 		delete(service.sessions, digest)
 		return AuthenticatedIdentity{}, ErrSessionInvalid
 	}
-	if now.After(current.lastActivity) {
+	if touch && now.After(current.lastActivity) {
 		current.lastActivity = now
 		service.sessions[digest] = current
 	}

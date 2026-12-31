@@ -233,20 +233,21 @@ func (handler *syntheticHandler) sessionStatus(w http.ResponseWriter, request *h
 		http.Error(w, "La sesión no está activa.", http.StatusUnauthorized)
 		return
 	}
-	var csrfToken string
-	err := handler.transactions.Transaction(request.Context(), func(tx *sql.Tx) error {
-		if _, err := handler.sessions.Validate(request.Context(), tx, token); err != nil {
-			return err
-		}
-		var err error
-		csrfToken, err = handler.sessions.SessionCSRFToken(token)
-		return err
-	})
+	access, err := handler.catalog.Inspect(request.Context(), token, false, false)
+	if err != nil && !errors.Is(err, catalogservice.ErrForbidden) {
+		handler.writeSessionError(w, request, err)
+		return
+	}
+	csrfToken, err := handler.sessions.SessionCSRFToken(token)
 	if err != nil {
 		handler.writeSessionError(w, request, err)
 		return
 	}
-	writeSyntheticJSON(w, http.StatusOK, map[string]any{"authenticated": true, "csrf_token": csrfToken})
+	permissions := make([]string, 0, len(access.Permissions))
+	for _, permission := range access.Permissions {
+		permissions = append(permissions, string(permission))
+	}
+	writeSyntheticJSON(w, http.StatusOK, map[string]any{"authenticated": true, "csrf_token": csrfToken, "permissions": permissions})
 }
 
 func (handler *syntheticHandler) logout(w http.ResponseWriter, request *http.Request) {
@@ -305,10 +306,23 @@ func (handler *syntheticHandler) readCatalog(w http.ResponseWriter, request *htt
 		return
 	}
 	includeArchived := request.URL.Query().Get("archived") == "1"
-	data, err := handler.catalog.ReadWithArchived(request.Context(), token, includeArchived)
+	// Bind the UI read to the session it observed, including across tab switches.
+	if request.Header.Get("X-CSRF-Token") != "" {
+		expected, err := handler.sessions.SessionCSRFToken(token)
+		if err != nil || !handler.verifyCSRFHeader(request, expected) {
+			http.Error(w, "La sesión cambió.", http.StatusUnauthorized)
+			return
+		}
+	}
+	var data catalogservice.SessionCatalog
+	var err error
+	if request.URL.Query().Get("passive") == "1" {
+		data, err = handler.catalog.Inspect(request.Context(), token, true, includeArchived)
+	} else {
+		data, err = handler.catalog.ReadWithArchived(request.Context(), token, includeArchived)
+	}
 	if err != nil {
 		if errors.Is(err, authentication.ErrSessionInvalid) {
-			handler.clearSessionCookie(w)
 			http.Error(w, "La sesión no está activa.", http.StatusUnauthorized)
 			return
 		}
@@ -513,7 +527,9 @@ func emptyRequestBody(request *http.Request) bool {
 
 func (handler *syntheticHandler) writeSessionError(w http.ResponseWriter, request *http.Request, err error) {
 	if errors.Is(err, authentication.ErrSessionInvalid) || errors.Is(err, credential.ErrAuthenticationFailed) {
-		handler.clearSessionCookie(w)
+		if request.Method != http.MethodGet {
+			handler.clearSessionCookie(w)
+		}
 		http.Error(w, "La sesión no está activa.", http.StatusUnauthorized)
 		return
 	}

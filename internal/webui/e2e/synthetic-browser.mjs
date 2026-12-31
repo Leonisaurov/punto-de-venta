@@ -10,7 +10,7 @@ const screenshotDirectory = process.env.PVD_E2E_SCREENSHOTS;
 assert.ok(fixtureBinary, "synthetic fixture binary path is required");
 assert.ok(screenshotDirectory, "browser screenshot directory is required");
 
-const fixtureProcess = spawn(fixtureBinary, [], { stdio: ["ignore", "pipe", "inherit"] });
+const fixtureProcess = spawn(fixtureBinary, [], { stdio: ["pipe", "pipe", "inherit"] });
 let browserContext;
 let profileDirectory;
 
@@ -77,6 +77,7 @@ async function main() {
 	});
 	const page = browserContext.pages()[0] ?? (await browserContext.newPage());
 	const pageErrors = [];
+	const cacheFailures = [];
 	const apiStatuses = [];
 	const failedRequests = [];
 	const browserConsoleErrors = [];
@@ -86,6 +87,7 @@ async function main() {
 	page.on("response", (response) => {
 		const url = new URL(response.url());
 		if (url.origin === expectedOrigin && url.pathname.startsWith("/api/")) {
+			if (!response.headers()["cache-control"]?.includes("no-store")) cacheFailures.push(url.pathname);
 			apiStatuses.push(`${response.request().method()} ${url.pathname} ${response.status()}`);
 		}
 	});
@@ -101,6 +103,7 @@ async function main() {
 	});
 
 	const response = await page.goto(fixture.url, { waitUntil: "networkidle" });
+	assert.match(response.headers()["cache-control"], /no-store/);
 	assert.equal(response?.status(), 200, "the trusted browser should load the synthetic HTTPS page");
 	await page.getByRole("heading", { name: "Consulta el catálogo local" }).waitFor({ state: "visible" });
 	await page.screenshot({ path: path.join(screenshotDirectory, "login-screen.png"), fullPage: true });
@@ -187,6 +190,9 @@ async function main() {
 	await page.screenshot({ path: path.join(screenshotDirectory, "catalog-category-renamed.png"), fullPage: true });
 	const renamedCategory = page.locator(".category-item", { has: page.getByRole("button", { name: "Categoría renombrada" }) });
 	await renamedCategory.getByRole("button", { name: "Archivar" }).click();
+	await renamedCategory.getByRole("button", { name: "Cancelar archivo" }).click();
+	await renamedCategory.getByRole("button", { name: "Archivar" }).click();
+	await renamedCategory.getByRole("button", { name: "Confirmar archivo" }).click();
 	await page.getByRole("button", { name: "Archivados" }).click();
 	await page.getByRole("button", { name: "Categoría renombrada" }).waitFor({ state: "visible" });
 	const archivedCategoryID = await page.getByRole("button", { name: "Categoría renombrada" }).getAttribute("data-category-id");
@@ -289,6 +295,9 @@ async function main() {
 	await editedRow.locator(".product-price").filter({ hasText: "0.00" }).waitFor();
 	await page.setViewportSize({ width: 1280, height: 900 });
 	await editedRow.getByRole("button", { name: "Archivar" }).click();
+	await editedRow.getByRole("button", { name: "Cancelar archivo" }).click();
+	await editedRow.getByRole("button", { name: "Archivar" }).click();
+	await editedRow.getByRole("button", { name: "Confirmar archivo" }).click();
 	await page.getByRole("heading", { name: "Producto Firefox editado" }).waitFor({ state: "detached" });
 	await page.getByRole("button", { name: "Archivados" }).click();
 	await page.getByRole("heading", { name: "Producto Firefox editado" }).waitFor({ state: "visible" });
@@ -319,9 +328,28 @@ async function main() {
 	assert.equal(await mobileCategoryItem.getByRole("button", { name: "Archivar" }).isVisible(), true, "category archive control should be reachable on mobile");
 
 	await search.fill("café");
-	await browserContext.clearCookies({ name: "__Host-pvd_session" });
+	// Suspend a real, already authorized response while server state changes.
+	await page.locator("#new-product").fill("Borrador privado");
+	await page.evaluate(() => {
+		const original = window.fetch;
+		window.fetch = async (...args) => {
+			const response = await original(...args);
+			if (new URL(String(args[0]), location.href).pathname === "/api/catalog") {
+				window.fetch = original;
+				await new Promise((resolve) => { window.releaseCatalog = resolve; });
+			}
+			return response;
+		};
+	});
 	await page.getByRole("button", { name: "Actualizar catálogo" }).click();
-	await page.getByText("La sesión terminó. Vuelve a iniciar sesión para consultar el catálogo.").waitFor({ state: "visible" });
+	await page.waitForFunction(() => typeof window.releaseCatalog === "function");
+	fixtureProcess.stdin.write("expire\n");
+	await page.getByText("La sesión terminó. Vuelve a iniciar sesión para consultar el catálogo.").waitFor({ timeout: 7500 });
+	await page.evaluate(() => window.releaseCatalog());
+	await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+	assert.equal(await page.locator(".product-row, #new-product").count(), 0);
+	assert.equal(await page.locator("#credential-id").inputValue(), "");
+	assert.equal(await page.evaluate(async () => (await fetch("/api/catalog")).status), 401);
 	await page.screenshot({ path: path.join(screenshotDirectory, "expired-session.png"), fullPage: true });
 	await page.getByLabel("Identificador de acceso").fill(fixture.read_only_credential_id);
 	await page.getByLabel("Contraseña").fill(fixture.read_only_password);
@@ -363,9 +391,72 @@ async function main() {
 	await page.getByRole("heading", { name: "Catálogo" }).waitFor({ state: "visible" });
 	await page.getByRole("heading", { name: "Concha" }).waitFor({ state: "visible" });
 
+	assert.equal(await page.locator("#new-product").inputValue(), "");
+	assert.equal(await page.locator("#product-search").inputValue(), "");
+	await page.setViewportSize({ width: 1440, height: 900 });
+	await page.locator("#new-product").fill("Borrador sin conexión");
+	await browserContext.setOffline(true);
+	await page.getByRole("button", { name: "Reintentar conexión" }).waitFor({ timeout: 10000 });
+	assert.equal(await page.locator(".product-row, #new-product").count(), 0);
+	await page.screenshot({ path: path.join(screenshotDirectory, "offline-locked.png"), fullPage: true });
+	await browserContext.setOffline(false);
+	await page.getByRole("button", { name: "Reintentar conexión" }).click();
+	await agua.waitFor();
+	assert.equal(await page.locator("#new-product").inputValue(), "");
+	await page.getByRole("heading", { name: "Producto duplicado" }).waitFor();
+	await page.locator("#new-product").fill("No restaurar");
+	const other = await browserContext.newPage();
+	await other.bringToFront();
+	await page.waitForFunction(() => document.hidden, null, { polling: 100, timeout: 5000 });
+	assert.equal(await page.locator(".product-row, #new-product").count(), 0);
+	await page.bringToFront();
+	await other.close();
+	await agua.waitFor();
+	assert.equal(await page.locator("#new-product").inputValue(), "");
+	await page.reload();
+	await agua.waitFor();
+	await page.goto(fixture.url + "/?history=1");
+	await agua.waitFor();
+	await page.getByRole("button", { name: "Cerrar sesión" }).click();
+	await page.getByRole("heading", { name: "Iniciar sesión" }).waitFor();
+	await page.goBack();
+	await page.getByRole("heading", { name: "Iniciar sesión" }).waitFor();
+	assert.equal(await page.locator(".product-row").count(), 0);
+	await page.getByLabel("Identificador de acceso").fill(fixture.credential_id);
+	await page.getByLabel("Contraseña").fill(fixture.password);
+	await loginButton.click();
+	await agua.waitFor();
+
+	await agua.getByRole("button", { name: "Cambiar precio" }).click();
+	await agua.getByLabel("Nuevo precio (MXN)").fill("999.99");
+	fixtureProcess.stdin.write("catalog.price.modify\n");
+	await page.getByRole("button", { name: "Cambiar precio" }).first().waitFor({ state: "detached", timeout: 8000 });
+	await agua.waitFor();
+	assert.equal(await page.getByLabel("Nuevo precio (MXN)").count(), 0);
+	assert.match(await agua.locator(".product-price").innerText(), /47\.50/);
+	await agua.getByRole("button", { name: "Editar nombre/categoría" }).waitFor();
+	await page.screenshot({ path: path.join(screenshotDirectory, "price-permission-revoked.png"), fullPage: true });
+	await page.locator("#new-category").fill("Descartar");
+	fixtureProcess.stdin.write("catalog.read\n");
+	await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+	await page.getByText("Tu cuenta no tiene permiso para consultar el catálogo.").waitFor({ timeout: 8000 });
+	assert.equal(await page.locator(".product-row, #new-category").count(), 0);
+	assert.equal(await page.evaluate(async () => (await fetch("/api/catalog")).status), 403);
+	await page.screenshot({ path: path.join(screenshotDirectory, "read-revoked.png"), fullPage: true });
+	fixtureProcess.stdin.write("revoke\n");
+	await page.getByText("La sesión terminó. Vuelve a iniciar sesión para consultar el catálogo.").waitFor({ timeout: 8000 });
+	assert.equal(await page.evaluate(async () => (await fetch("/api/session")).status), 401);
+	await page.screenshot({ path: path.join(screenshotDirectory, "credential-revoked.png"), fullPage: true });
+	await page.getByLabel("Identificador de acceso").fill(fixture.read_only_credential_id);
+	await page.getByLabel("Contraseña").fill(fixture.read_only_password);
+	await loginButton.click();
+	await agua.waitFor();
+	assert.equal(await page.locator("#new-category").count(), 0);
+	console.log("PASS: idle expiry, delayed response, identity isolation, offline recovery, visibility, reload/back, permission and credential revocation.");
 	await page.getByRole("button", { name: "Cerrar sesión" }).click();
 	await page.getByRole("heading", { name: "Iniciar sesión" }).waitFor({ state: "visible" });
 	assert.equal((await browserContext.cookies(fixture.url)).some((cookie) => cookie.name === "__Host-pvd_session"), false);
+	assert.deepEqual(cacheFailures, []);
 	assert.deepEqual(pageErrors, [], "the browser should not report application errors");
 	assert.deepEqual(externalRequests, [], "the synthetic UI must not load third-party resources");
 }

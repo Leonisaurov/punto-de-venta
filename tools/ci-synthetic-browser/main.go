@@ -23,6 +23,8 @@ type browserFixture struct {
 	ReadOnlyPassword     string `json:"read_only_password"`
 }
 
+var serveFixture = (*app.Application).RunWithReady
+
 func main() {
 	if err := run(); err != nil {
 		fmt.Fprintln(os.Stderr, "synthetic browser fixture failed")
@@ -77,7 +79,7 @@ func run() (runErr error) {
 	}); err != nil {
 		return err
 	}
-	return application.RunWithReady(ctx, func(info app.SyntheticInfo) error {
+	return serveFixture(application, ctx, func(info app.SyntheticInfo) error {
 		return json.NewEncoder(os.Stdout).Encode(browserFixture{
 			URL: info.URL, RootCertificatePath: info.RootCertificatePath,
 			ActorID: info.ActorID, CredentialID: info.CredentialID, Password: actorPassword,

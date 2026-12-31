@@ -1,4 +1,4 @@
-name: Phase 1C.6 synthetic product price qualification
+name: Phase 1C.7 synthetic session revalidation qualification
 
 on:
   push:
@@ -115,7 +115,7 @@ jobs:
           printf 'Windows amd64 executable (cross-build): %s bytes\n' "$windows_amd64_bytes"
           printf 'Windows 386 executable (cross-build): %s bytes\n' "$windows_386_bytes"
           {
-            echo '### Phase 1C.5 build sizes'
+            echo '### Phase 1C.7 build sizes'
             echo
             echo '| Output | Bytes |'
             echo '| --- | ---: |'
@@ -159,7 +159,7 @@ jobs:
           go-version: '1.27.5'
           cache: false
       - name: Build temporary synthetic browser fixture
-        run: go build -trimpath -o "$RUNNER_TEMP/pvd-synthetic-browser-fixture" ./tools/ci-synthetic-browser
+        run: go build -tags browserfixture -trimpath -o "$RUNNER_TEMP/pvd-synthetic-browser-fixture" ./tools/ci-synthetic-browser
       - name: Verify the browser login, authorized catalog, and logout flow
         working-directory: internal/webui
         env:
@@ -170,7 +170,7 @@ jobs:
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
-          name: phase-1c6-synthetic-browser-screenshots
+          name: phase-1c7-synthetic-browser-screenshots
           path: ${{ runner.temp }}/pvd-synthetic-browser-screenshots
           if-no-files-found: warn
           retention-days: 1

@@ -231,6 +231,10 @@ func seedSyntheticReadOnlyIdentity(ctx context.Context, vault *keycustody.Vault,
 // The active lease covers the listener lifetime and is released before Close
 // locks the Vault.
 func (application *Application) RunWithReady(ctx context.Context, onReady func(SyntheticInfo) error) error {
+	return application.serveSynthetic(ctx, onReady, nil)
+}
+
+func (application *Application) serveSynthetic(ctx context.Context, onReady func(SyntheticInfo) error, fixture func(*keycustody.StoreLease, *authentication.Config, SyntheticInfo)) error {
 	if application == nil || ctx == nil {
 		return ErrInvalidConfig
 	}
@@ -285,6 +289,9 @@ func (application *Application) RunWithReady(ctx context.Context, onReady func(S
 		}
 		authConfig := authentication.SyntheticConfig()
 		authConfig.InstallationScope = "synthetic-" + installationID
+		if fixture != nil {
+			fixture(lease, &authConfig, info)
+		}
 		sessions, err := authentication.NewService(verifier, authConfig)
 		if err != nil {
 			return err
