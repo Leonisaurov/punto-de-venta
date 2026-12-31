@@ -559,3 +559,19 @@ svelte-check found 0 errors and 0 warnings
 Hosted application [run 52923584086](https://github.com/Leonisaurov/punto-de-venta/actions/runs/52923584086), exact head SHA above, succeeded: frontend check/build, full Go packages, invitation race test, Linux build/smoke, Windows amd64/386 cross-build, then trusted-CA Firefox E2E. Browser output included `PASS: stale product and category edits return 409, preserve drafts and confirmed exact price.` and `PASS: category and product creation drafts are independent.` Screenshot artifact `phase-1c11a-synthetic-browser-screenshots`, artifact ID `18312768582`, SHA-256 `485c69e93a418bb80eacf3b554baf6ba1cc49348ce871a2499c548b235ee8013`; actual screenshots include `stale-product-conflict.png` and `stale-category-conflict.png`. The artifact is available from the linked run until 2027-01-01 07:32:03 UTC. Storage matrix [run 52923588596](https://github.com/Leonisaurov/punto-de-venta/actions/runs/52923588596) passed 5/5 (dependency lock, frontend, Linux amd64, Windows amd64, Windows 386) on the same exact SHA. Node 24 and hosted Go toolchain steps passed.
 
 The first hosted attempt on `68d143fc043eacd315ac48d40a1414e9ff027998` passed code, matrix, Firefox stale-conflict, and draft-isolation assertions but failed a later seed-state expectation. The E2E fixture cleanup and reload were corrected, then all gates passed on the later SHA above. No production, real data, physical device, merge, or release qualification.
+
+### Phase 1C.11B — primary confirmation boundary foundation (2026-12-31 UTC)
+
+`Invitations.Preview` is a repeatable non-consuming exact-installation/enrollment eligibility check. It separates non-mutating preview from deliberate single-use `Consume`; it does not itself represent primary-computer confirmation, identify a person, assert current owner authority, or create a device binding. Wrong install/enrollment is rejected without consuming the correctly scoped invitation. Expired, revoked, closed/restarted and clock-rollback states fail closed. Tests remain memory-only and do not imply persistence or transaction atomicity.
+
+```text
+$ GOCACHE=/tmp/pdv-gocache GOPATH=/tmp/pdv-gopath /tmp/go/bin/go test -p=1 -parallel=1 -timeout=30s ./internal/enrollment -run '^TestInvitationPreview' -count=1 -v
+=== RUN   TestInvitationPreviewIsNonConsumingAndScoped
+--- PASS: TestInvitationPreviewIsNonConsumingAndScoped (0.00s)
+=== RUN   TestInvitationPreviewFailsClosedForExpiryRevokeRestartAndRollback
+--- PASS: TestInvitationPreviewFailsClosedForExpiryRevokeRestartAndRollback (0.00s)
+PASS
+ok   github.com/Leonisaurov/punto-de-venta/internal/enrollment  0.002s
+```
+
+The existing Go workflow already has the bounded race command `go test -race -count=1 -timeout=90s ./internal/authentication ./internal/enrollment`; run both hosted workflows on the exact new code tip before calling this slice qualified. The detailed trust decision, preview/confirm/consume order, eventual atomic audit/outbox/binding requirement, unknown-commit reconciliation, unresolved invitee identity/device-proof policy, and non-persistent shift caveat are recorded in `CREDENTIAL-AUTH-PLAN.md`.

@@ -141,6 +141,29 @@ func (s *Invitations) Consume(binding Binding, secret Secret) error {
 	return nil
 }
 
+// Preview checks that the bearer is currently live for this exact trusted
+// scope without consuming it. Callers must still separately establish an
+// attended primary-computer confirmation, authenticate the person, resolve
+// current authority, and perform any eventual binding atomically. Preview is
+// suitable for a non-mutating preview path; it is not confirmation or proof
+// of identity. Repeated calls are allowed until expiry, revocation, or consume.
+func (s *Invitations) Preview(binding Binding, secret Secret) error {
+	digest, ok := secretDigest(secret)
+	if s == nil || !ok || !s.validBinding(binding) {
+		return ErrRejected
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, err := s.observe(); err != nil {
+		return ErrRejected
+	}
+	r, exists := s.records[digest]
+	if !exists || r.enrollmentID != binding.EnrollmentID {
+		return ErrRejected
+	}
+	return nil
+}
+
 // Revoke invalidates the invitation for the exact intended enrollment.
 // This trusted operation needs no copy of the bearer secret. Repeating it
 // for an absent invitation is a no-op, never an enumeration mechanism.

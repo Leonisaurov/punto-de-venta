@@ -84,6 +84,51 @@ func TestInvitationScopeAndSingleUse(t *testing.T) {
 	}
 }
 
+func TestInvitationPreviewIsNonConsumingAndScoped(t *testing.T) {
+	s, _ := fixture(t, 4)
+	token := issue(t, s, a, time.Minute)
+	for i := 0; i < 3; i++ {
+		if err := s.Preview(a, token); err != nil {
+			t.Fatalf("preview %d: %v", i, err)
+		}
+	}
+	requireError(t, s.Preview(b, token), ErrRejected)
+	requireError(t, s.Preview(Binding{foreign, enrollmentA}, token), ErrRejected)
+	if err := s.Consume(a, token); err != nil {
+		t.Fatalf("consume after non-consuming previews: %v", err)
+	}
+	requireError(t, s.Preview(a, token), ErrRejected)
+}
+
+func TestInvitationPreviewFailsClosedForExpiryRevokeRestartAndRollback(t *testing.T) {
+	s, now := fixture(t, 4)
+	expiring := issue(t, s, a, time.Minute)
+	*now = now.Add(time.Minute)
+	requireError(t, s.Preview(a, expiring), ErrRejected)
+	*now = now.Add(time.Second)
+	revoked := issue(t, s, a, time.Minute)
+	if err := s.Revoke(a); err != nil {
+		t.Fatal(err)
+	}
+	requireError(t, s.Preview(a, revoked), ErrRejected)
+	*now = now.Add(time.Second)
+	closed := issue(t, s, a, time.Minute)
+	s.Close()
+	requireError(t, s.Preview(a, closed), ErrRejected)
+
+	rollbackNow := time.Date(2026, 12, 31, 0, 0, 0, 0, time.UTC)
+	rollback, err := New(installation, 2, func() time.Time { return rollbackNow })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rollback.Close()
+	rollbackToken := issue(t, rollback, a, time.Minute)
+	rollbackNow = rollbackNow.Add(-time.Second)
+	requireError(t, rollback.Preview(a, rollbackToken), ErrRejected)
+	rollbackNow = rollbackNow.Add(2 * time.Second)
+	requireError(t, rollback.Preview(a, rollbackToken), ErrRejected)
+}
+
 func TestInvitationCapacityExpiryAndRevocation(t *testing.T) {
 	s, now := fixture(t, 2)
 	token := issue(t, s, a, time.Minute)
