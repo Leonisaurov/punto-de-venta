@@ -1,9 +1,14 @@
 package enrollment
 
 import (
+	"bytes"
 	"encoding/base64"
+	"encoding/gob"
+	"encoding/json"
+	"encoding/xml"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -53,21 +58,21 @@ func TestInvitationScopeAndSingleUse(t *testing.T) {
 	if token == other {
 		t.Fatal("duplicate random secret")
 	}
-	if raw, err := base64.RawURLEncoding.Strict().DecodeString(string(token)); err != nil || len(raw) != 32 {
+	if raw, err := base64.RawURLEncoding.Strict().DecodeString(token.wire); err != nil || len(raw) != 32 {
 		t.Fatal("invalid secret format")
 	}
 	digest, ok := secretDigest(token)
 	if !ok || s.records[digest].enrollmentID != enrollmentA {
 		t.Fatal("digest-only record missing")
 	}
-	if strings.Contains(fmt.Sprintf("%v %#v %s", token, token, token), string(token)) {
+	if strings.Contains(fmt.Sprintf("%v %#v %s", token, token, token), token.wire) {
 		t.Fatal("secret in ordinary formatting")
 	}
 	requireError(t, s.Consume(Binding{foreign, enrollmentA}, token), ErrRejected)
 	requireError(t, s.Consume(b, token), ErrRejected)
 	requireError(t, s.Revoke(Binding{foreign, enrollmentA}), ErrRejected)
 	requireError(t, s.Consume(a, other), ErrRejected)
-	for _, malformed := range []Secret{"", Secret(strings.Repeat("A", 42)), token + "=", Secret(strings.Repeat("!", 43)), Secret(strings.Repeat("A", 42) + "B")} {
+	for _, malformed := range []Secret{{}, {wire: strings.Repeat("A", 42)}, {wire: token.wire + "="}, {wire: strings.Repeat("!", 43)}, {wire: strings.Repeat("A", 42) + "B"}} {
 		requireError(t, s.Consume(a, malformed), ErrRejected)
 	}
 	if err := s.Consume(a, token); err != nil {
@@ -230,6 +235,50 @@ func TestInvitationConcurrentIssueAndRevoke(t *testing.T) {
 	replacement := issue(t, s, a, time.Minute)
 	requireError(t, s.Consume(a, token), ErrRejected)
 	if err := s.Consume(a, replacement); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestInvitationRejectsGenericJSONSerialization(t *testing.T) {
+	s, _ := fixture(t, 1)
+	token := issue(t, s, a, time.Minute)
+	if _, err := json.Marshal(token); err == nil {
+		t.Fatal("generic JSON serialization accepted a bearer invitation")
+	}
+}
+
+func TestInvitationRejectsOtherGenericSerializationAndRedactsLogs(t *testing.T) {
+	s, _ := fixture(t, 1)
+	token := issue(t, s, a, time.Minute)
+	type envelope struct{ Invitation Secret }
+	nested := envelope{token}
+	for _, value := range []any{token, nested, map[string]Secret{"test": token}, map[Secret]string{token: "test"}} {
+		encoded, err := json.Marshal(value)
+		if !errors.Is(err, ErrSecretSerialization) || bytes.Contains(encoded, []byte(token.wire)) || strings.Contains(fmt.Sprint(err), token.wire) {
+			t.Fatal("generic JSON serialization did not reject safely")
+		}
+	}
+	if encoded, err := xml.Marshal(nested); !errors.Is(err, ErrSecretSerialization) || bytes.Contains(encoded, []byte(token.wire)) {
+		t.Fatal("XML nested serialization did not reject safely")
+	}
+	var gobBytes bytes.Buffer
+	if err := gob.NewEncoder(&gobBytes).Encode(nested); !errors.Is(err, ErrSecretSerialization) || bytes.Contains(gobBytes.Bytes(), []byte(token.wire)) {
+		t.Fatal("gob serialization did not reject safely")
+	}
+	var log bytes.Buffer
+	slog.New(slog.NewJSONHandler(&log, nil)).Info("synthetic fixture", "invitation", token)
+	if !strings.Contains(log.String(), redactedSecret) || strings.Contains(log.String(), token.wire) {
+		t.Fatal("structured log did not redact invitation")
+	}
+	if formatted := fmt.Sprintf("%v %+v %#v %s %q %x", token, token, token, token, token, token); strings.Contains(formatted, token.wire) || strings.Contains(formatted, fmt.Sprintf("%x", token.wire)) {
+		t.Fatal("formatted output includes bearer invitation")
+	}
+	var decoded Secret
+	if err := json.Unmarshal([]byte(`"not-an-invitation"`), &decoded); !errors.Is(err, ErrSecretSerialization) {
+		t.Fatal("generic JSON deserialization accepted invitation")
+	}
+	requireError(t, s.Consume(a, decoded), ErrRejected)
+	if err := s.Consume(a, token); err != nil {
 		t.Fatal(err)
 	}
 }

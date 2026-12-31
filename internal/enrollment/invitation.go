@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
+	"log/slog"
 	"sync"
 	"time"
 )
@@ -19,10 +20,11 @@ const (
 )
 
 var (
-	ErrConfiguration = errors.New("invalid invitation configuration")
-	ErrRejected      = errors.New("invitation rejected")
-	ErrCapacity      = errors.New("invitation capacity unavailable")
-	ErrUnavailable   = errors.New("invitation lifecycle unavailable")
+	ErrConfiguration       = errors.New("invalid invitation configuration")
+	ErrRejected            = errors.New("invitation rejected")
+	ErrCapacity            = errors.New("invitation capacity unavailable")
+	ErrUnavailable         = errors.New("invitation lifecycle unavailable")
+	ErrSecretSerialization = errors.New("invitation secret cannot be serialized")
 )
 
 // Binding is a pair of opaque, nonzero, canonical 128-bit identifiers.
@@ -33,13 +35,28 @@ type Binding struct {
 	EnrollmentID   string
 }
 
-// Secret is an invitation, not a session or reusable credential.
-// Its ordinary formatted representation is redacted. The caller must protect
-// the actual value and must not persist or log it.
-type Secret string
+// Secret is an opaque invitation, not a session or reusable credential.
+// There is intentionally no public wire conversion in this isolated slice.
+// Common log representations are redacted and generic serialization is
+// rejected; this is defense in depth, not protection against memory access
+// or arbitrary reflection. Do not persist or log raw values.
+type Secret struct {
+	wire string
+}
 
-func (Secret) String() string   { return "[redacted invitation]" }
-func (Secret) GoString() string { return "[redacted invitation]" }
+const redactedSecret = "[redacted invitation]"
+
+func (Secret) String() string               { return redactedSecret }
+func (Secret) GoString() string             { return redactedSecret }
+func (Secret) LogValue() slog.Value         { return slog.StringValue(redactedSecret) }
+func (Secret) MarshalJSON() ([]byte, error) { return nil, ErrSecretSerialization }
+func (Secret) MarshalText() ([]byte, error) { return nil, ErrSecretSerialization }
+func (Secret) GobEncode() ([]byte, error)   { return nil, ErrSecretSerialization }
+
+// Generic decoding is not an invitation admission path.
+func (*Secret) UnmarshalJSON([]byte) error { return ErrSecretSerialization }
+func (*Secret) UnmarshalText([]byte) error { return ErrSecretSerialization }
+func (*Secret) GobDecode([]byte) error     { return ErrSecretSerialization }
 
 type record struct {
 	enrollmentID string
@@ -73,32 +90,32 @@ func New(installationID string, capacity int, now func() time.Time) (*Invitation
 // is consumed, explicitly revoked, or expires. No live entry is evicted.
 func (s *Invitations) Issue(binding Binding, lifetime time.Duration) (Secret, error) {
 	if s == nil || !s.validBinding(binding) || lifetime <= 0 || lifetime > maxLifetime {
-		return "", ErrRejected
+		return Secret{}, ErrRejected
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	now, err := s.observe()
 	if err != nil {
-		return "", err
+		return Secret{}, err
 	}
 	if len(s.records) >= s.capacity {
-		return "", ErrCapacity
+		return Secret{}, ErrCapacity
 	}
 	for _, r := range s.records {
 		if r.enrollmentID == binding.EnrollmentID {
-			return "", ErrCapacity
+			return Secret{}, ErrCapacity
 		}
 	}
 	var raw [secretBytes]byte
 	if _, err := rand.Read(raw[:]); err != nil {
-		return "", ErrUnavailable
+		return Secret{}, ErrUnavailable
 	}
 	digest := sha256.Sum256(raw[:])
 	if _, exists := s.records[digest]; exists {
-		return "", ErrUnavailable
+		return Secret{}, ErrUnavailable
 	}
 	s.records[digest] = record{enrollmentID: binding.EnrollmentID, expiresAt: now.Add(lifetime)}
-	return Secret(base64.RawURLEncoding.EncodeToString(raw[:])), nil
+	return Secret{wire: base64.RawURLEncoding.EncodeToString(raw[:])}, nil
 }
 
 // Consume atomically removes a matching live invitation. A nil error means
@@ -197,11 +214,11 @@ func validID(value string) bool {
 
 func secretDigest(secret Secret) ([sha256.Size]byte, bool) {
 	var zero [sha256.Size]byte
-	if len(secret) != base64.RawURLEncoding.EncodedLen(secretBytes) {
+	if len(secret.wire) != base64.RawURLEncoding.EncodedLen(secretBytes) {
 		return zero, false
 	}
 	var raw [secretBytes]byte
-	n, err := base64.RawURLEncoding.Strict().Decode(raw[:], []byte(secret))
+	n, err := base64.RawURLEncoding.Strict().Decode(raw[:], []byte(secret.wire))
 	if err != nil || n != secretBytes {
 		return zero, false
 	}
