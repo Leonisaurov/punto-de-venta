@@ -517,7 +517,7 @@ func TestSessionReaderReplaysFirstV8FingerprintAfterV8ToV9Migration(t *testing.T
 			if _, err := tx.ExecContext(ctx, `UPDATE idempotency_records SET request_hash=? WHERE scope=? AND idempotency_key=?`, oldHashes[1][:], actorScope(catalog.ID(actor.String())), command.Key); err != nil {
 				return err
 			}
-			for _, statement := range []string{`DROP TABLE inventory_reservations`, `DROP TABLE order_confirmation_lines`, `DROP TABLE order_confirmations`, `DROP TABLE product_inventory_state`, `ALTER TABLE order_accounts DROP COLUMN modality_code`, `PRAGMA user_version=8`} {
+			for _, statement := range []string{`DROP INDEX IF EXISTS order_accounts_table_status`, `DROP TABLE IF EXISTS dining_tables`, `ALTER TABLE order_accounts DROP COLUMN table_id`, `DROP TABLE inventory_reservations`, `DROP TABLE order_confirmation_lines`, `DROP TABLE order_confirmations`, `DROP TABLE product_inventory_state`, `ALTER TABLE order_accounts DROP COLUMN modality_code`, `PRAGMA user_version=8`} {
 				if _, err := tx.ExecContext(ctx, statement); err != nil {
 					return err
 				}
@@ -564,7 +564,7 @@ func TestSessionReaderReplaysFirstV8FingerprintAfterV8ToV9Migration(t *testing.T
 			return err
 		}
 		var version int
-		if err := lease.Transaction(ctx, func(tx *sql.Tx) error { return tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version) }); err != nil || version != 10 {
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error { return tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version) }); err != nil || version != 11 {
 			return fmt.Errorf("migrated schema version=%d err=%v", version, err)
 		}
 		reconciled, err := reader.Reconcile(ctx, token, command)
