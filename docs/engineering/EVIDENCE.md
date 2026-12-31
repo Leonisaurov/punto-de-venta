@@ -701,3 +701,19 @@ ok   github.com/Leonisaurov/punto-de-venta/internal/orderservice  12.920s
 Firefox reported PASS for cumulative trusted-HTTPS login/catalog/logout, session revocation/expiry, mobile view, stale product/category conflict and separate creation drafts. This is regression coverage, not an account/order browser flow: no public route or UI exists. Artifact `phase-1c11a-synthetic-browser-screenshots` (ID `18316188224`, 2,975,777 bytes, SHA-256 `73f1a587732072712a3fbdaf9382e0a95603ca1c00868a266add209eb6c5cf42`) was uploaded. `gh run download 52933486445 --dir /tmp/pdv-artifacts-52933486445` returned HTTP 403 Forbidden, so this session did not inspect or locally preserve those screenshots. They were not generated for the account service itself.
 
 Public `develop` remained `e4f86fb88534b29c030242f2df8bd95c6237f668`; this branch remains unmerged. No release or real-data qualification is implied.
+
+
+### Phase 2 quote integrity and CAT-03 bounded choices — local qualification (hosted pending)
+
+The independent stale-quote reproduction is addressed: `AddDraftLineCommand` requires `ExpectedProductVersion`. After A prepares product v1, B changes its price to v2, and A submits the delayed v1 command, the service returns `ErrVersionConflict` before domain state, line, audit, outbox, or idempotency writes. An exact same-key replay of a previously committed v2 command returns its original stored result even after the product changes to v3; the same key with changed expected product version returns `ErrIdempotencyConflict`. Archived products are rejected without order effects. Current permission remains checked before replay.
+
+Schema v8 adds product choice groups/options and retained `applied_options_json` on order draft lines. Internal authorized catalog replacement supports required/optional groups with bounded min/max, active options, defaults and signed integer deltas. It increments product version and atomically writes catalog audit/outbox. Order pricing is base plus selected adjustments using checked integer arithmetic; negative effective price and overflow fail closed. Required groups without defaults require explicit selection. Lines retain applied group/option names, IDs and deltas after later choice replacement. Money fields serialize as decimal strings, preserving values above JavaScript's 2^53 exact integer boundary. No client route/UI, allergy notes, kitchen, inventory or confirmation was added. `ConfirmDraft` remains blocked until INV-02 atomic reservation is implemented.
+
+```text
+$ GOCACHE=/tmp/pdv-gocache GOPATH=/tmp/pdv-gopath /tmp/go/bin/go test -p=1 -parallel=1 -timeout=120s ./internal/orderservice ./internal/storage ./internal/catalogservice -count=1
+ok   github.com/Leonisaurov/punto-de-venta/internal/orderservice  4.519s
+ok   github.com/Leonisaurov/punto-de-venta/internal/storage  0.831s
+ok   github.com/Leonisaurov/punto-de-venta/internal/catalogservice  5.051s
+```
+
+These focused package tests include the v1->v2 stale quote with zero effects, exact replay after later price change, changed-version same-key conflict, archive rejection, two-operator stale concurrency, choice replacement/versioning, default and explicit selection, wrong-group and wrong-product selections, inactive old options, impossible bounds/default sets, required choice missing, negative/overflow price, persisted names/adjustments after replacement, v7->v8 migration success/rollback, and JSON decimal-string exactness above 2^53. `git diff --check` passed. Full hosted Go/race, Firefox regression and Linux/Windows matrix have not yet run for this follow-up SHA.

@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -20,9 +21,50 @@ import (
 )
 
 type SessionCatalog struct {
-	Categories  []catalog.Category
-	Products    []catalog.Product
-	Permissions []authorization.Permission
+	Categories   []catalog.Category
+	Products     []catalog.Product
+	ChoiceGroups []ChoiceGroup
+	Permissions  []authorization.Permission
+}
+
+type ChoiceOptionInput struct {
+	Name            string `json:"name"`
+	PriceDeltaMinor int64  `json:"price_delta_minor,string"`
+	Default         bool   `json:"default"`
+}
+
+type ChoiceGroupInput struct {
+	Name          string              `json:"name"`
+	MinSelections int                 `json:"min_selections"`
+	MaxSelections int                 `json:"max_selections"`
+	Options       []ChoiceOptionInput `json:"options"`
+}
+
+type ChoiceOption struct {
+	ID              catalog.ID `json:"id"`
+	GroupID         catalog.ID `json:"group_id"`
+	Name            string     `json:"name"`
+	PriceDeltaMinor int64      `json:"price_delta_minor,string"`
+	IsActive        bool       `json:"active"`
+	IsDefault       bool       `json:"default"`
+	Version         int64      `json:"version"`
+}
+
+type ChoiceGroup struct {
+	ID            catalog.ID     `json:"id"`
+	ProductID     catalog.ID     `json:"product_id"`
+	Name          string         `json:"name"`
+	MinSelections int            `json:"min_selections"`
+	MaxSelections int            `json:"max_selections"`
+	IsActive      bool           `json:"active"`
+	Version       int64          `json:"version"`
+	Options       []ChoiceOption `json:"options"`
+}
+
+type choiceChangeDetails struct {
+	Previous any   `json:"previous,omitempty"`
+	Result   any   `json:"result"`
+	Version  int64 `json:"aggregate_version"`
 }
 
 type SessionCommand struct {
@@ -35,6 +77,7 @@ type SessionCommand struct {
 	PriceMinor      int64
 	CurrencyCode    string
 	CurrencyScale   uint8
+	ChoiceGroups    []ChoiceGroupInput
 }
 
 // ReconciliationState describes only what the authoritative idempotency
@@ -85,8 +128,8 @@ func (reader *SessionReader) Mutate(ctx context.Context, token authentication.Se
 		if !ok {
 			return ErrInvalidCommand
 		}
-		if !authorization.Evaluate(policy, &principal, permission).Allowed {
-			return ErrForbidden
+		if decision := authorization.Evaluate(policy, &principal, permission); !decision.Allowed {
+			return fmt.Errorf("%w: operation=%s permission=%s reason=%s", ErrForbidden, command.Operation, permission, decision.Reason)
 		}
 		actor, err := catalog.ParseID(string(principal.UserID()))
 		if err != nil {
@@ -188,6 +231,8 @@ func sessionCommandPermission(operation string) (authorization.Permission, bool)
 	case "category.create", "product.create":
 		return authorization.PermissionCatalogCreate, true
 	case "category.update", "product.update":
+		return authorization.PermissionCatalogEdit, true
+	case "product.choices.replace":
 		return authorization.PermissionCatalogEdit, true
 	case "product.price.modify":
 		return authorization.PermissionCatalogPriceModify, true
@@ -305,6 +350,58 @@ func applySessionCommand(ctx context.Context, tx *sql.Tx, actor catalog.ID, c Se
 		}
 		err = writeMutationRecords(ctx, tx, actor, "product", item.ID, "catalog.product.created", at, changeDetails{Result: snapshotProduct(item)})
 		value = sessionProductResult(item)
+	case "product.choices.replace":
+		id, e := parseCommandID(c.ID)
+		if e != nil {
+			return nil, e
+		}
+		current, e := catalog.ProductByID(ctx, tx, id)
+		if e != nil {
+			return nil, e
+		}
+		if e = checkExpectedVersion(current.Version, current.IsActive, c.ExpectedVersion); e != nil {
+			return nil, e
+		}
+		previous, e := readChoiceGroups(ctx, tx, id, true)
+		if e != nil {
+			return nil, e
+		}
+		groups, e := normalizeChoiceInputs(c.ChoiceGroups, id)
+		if e != nil {
+			return nil, e
+		}
+		if _, e = tx.ExecContext(ctx, `UPDATE product_choice_options SET is_active=0,version=version+1 WHERE group_id IN (SELECT id FROM product_choice_groups WHERE product_id=? AND is_active=1)`, id); e != nil {
+			return nil, storageError(ctx)
+		}
+		if _, e = tx.ExecContext(ctx, `UPDATE product_choice_groups SET is_active=0,version=version+1 WHERE product_id=? AND is_active=1`, id); e != nil {
+			return nil, storageError(ctx)
+		}
+		changed, e := tx.ExecContext(ctx, `UPDATE products SET version=version+1 WHERE id=? AND is_active=1 AND version=?`, id, c.ExpectedVersion)
+		if e != nil {
+			return nil, storageError(ctx)
+		}
+		rows, e := changed.RowsAffected()
+		if e != nil || rows != 1 {
+			return nil, ErrVersionConflict
+		}
+		for _, group := range groups {
+			if _, e = tx.ExecContext(ctx, `INSERT INTO product_choice_groups(id,product_id,name,min_selections,max_selections,is_active,version) VALUES(?,?,?,?,?,1,1)`, group.ID, id, group.Name, group.MinSelections, group.MaxSelections); e != nil {
+				return nil, ErrInvalidCommand
+			}
+			for _, option := range group.Options {
+				if _, e = tx.ExecContext(ctx, `INSERT INTO product_choice_options(id,group_id,name,price_delta_minor,is_active,is_default,version) VALUES(?,?,?,?,1,?,1)`, option.ID, group.ID, option.Name, option.PriceDeltaMinor, boolInt(option.IsDefault)); e != nil {
+					return nil, ErrInvalidCommand
+				}
+			}
+		}
+		updated, e := catalog.ProductByID(ctx, tx, id)
+		if e != nil {
+			return nil, e
+		}
+		if e = writeMutationRecords(ctx, tx, actor, "product", id, "catalog.product.choices_replaced", at, choiceChangeDetails{Previous: map[string]any{"product": snapshotProduct(current), "choices": previous}, Result: map[string]any{"product": snapshotProduct(updated), "choices": groups}, Version: updated.Version}); e != nil {
+			return nil, e
+		}
+		value = map[string]any{"product": sessionProductResult(updated), "choice_groups": groups}
 	case "product.update", "product.archive", "product.price.modify":
 		id, e := parseCommandID(c.ID)
 		if e != nil {
@@ -474,7 +571,11 @@ func (reader *SessionReader) read(ctx context.Context, token authentication.Sess
 		if err != nil {
 			return err
 		}
-		result = SessionCatalog{Categories: categories, Products: products, Permissions: permissions}
+		choices, err := readChoiceGroups(ctx, tx, "", false)
+		if err != nil {
+			return err
+		}
+		result = SessionCatalog{Categories: categories, Products: products, ChoiceGroups: choices, Permissions: permissions}
 		return nil
 	})
 	if err != nil {

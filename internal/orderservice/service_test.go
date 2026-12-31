@@ -3,10 +3,13 @@ package orderservice
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -88,7 +91,7 @@ func newOrderFixture(t *testing.T, price, freePrice int64) *orderFixture {
 				if _, err := tx.ExecContext(ctx, `INSERT INTO actors(actor_id,role_id,is_enabled) VALUES(?,?,1)`, role.actor, role.id); err != nil {
 					return err
 				}
-				for _, permission := range []authorization.Permission{authorization.PermissionOrdersDraftEdit, authorization.PermissionOrdersRead, authorization.PermissionCatalogPriceModify} {
+				for _, permission := range []authorization.Permission{authorization.PermissionOrdersDraftEdit, authorization.PermissionOrdersRead, authorization.PermissionCatalogRead, authorization.PermissionCatalogEdit, authorization.PermissionCatalogPriceModify, authorization.PermissionCatalogArchive} {
 					if _, err := tx.ExecContext(ctx, `INSERT INTO role_permission_grants(role_id,permission_id) VALUES(?,?)`, role.id, string(permission)); err != nil {
 						return err
 					}
@@ -186,7 +189,7 @@ func TestDraftAccountsKeepVersionsPriceSnapshotsAndConcurrentOperatorChanges(t *
 		if err != nil || view.Account.ID != account.ID || len(view.Lines) != 0 || view.TotalMinor != 0 {
 			return fmt.Errorf("other authorized operator could not read shared open account: view=%+v err=%v", view, err)
 		}
-		first, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "add-first", AccountID: account.ID.String(), ExpectedAccountVersion: 1, ProductID: fixture.productID.String(), Quantity: 2})
+		first, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "add-first", AccountID: account.ID.String(), ExpectedAccountVersion: 1, ProductID: fixture.productID.String(), ExpectedProductVersion: 1, Quantity: 2})
 		if err != nil {
 			return err
 		}
@@ -197,7 +200,7 @@ func TestDraftAccountsKeepVersionsPriceSnapshotsAndConcurrentOperatorChanges(t *
 		if _, err := catalogReader.Mutate(ctx, tokenA, catalogservice.SessionCommand{Operation: "product.price.modify", Key: "price-change", ID: fixture.productID.String(), ExpectedVersion: 1, PriceMinor: 550, CurrencyCode: "MXN", CurrencyScale: 2}); err != nil {
 			return fmt.Errorf("authorized synthetic price change: %w", err)
 		}
-		second, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "add-after-price", AccountID: account.ID.String(), ExpectedAccountVersion: 2, ProductID: fixture.productID.String(), Quantity: 1})
+		second, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "add-after-price", AccountID: account.ID.String(), ExpectedAccountVersion: 2, ProductID: fixture.productID.String(), ExpectedProductVersion: 2, Quantity: 1})
 		if err != nil {
 			return err
 		}
@@ -205,7 +208,7 @@ func TestDraftAccountsKeepVersionsPriceSnapshotsAndConcurrentOperatorChanges(t *
 			return fmt.Errorf("price history changed across lines: first=%+v second=%+v", originalLine, second)
 		}
 		// A free item is represented as a line and contributes exact zero.
-		free, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "add-free", AccountID: account.ID.String(), ExpectedAccountVersion: 3, ProductID: fixture.freeID.String(), Quantity: 4})
+		free, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "add-free", AccountID: account.ID.String(), ExpectedAccountVersion: 3, ProductID: fixture.freeID.String(), ExpectedProductVersion: 1, Quantity: 4})
 		if err != nil {
 			return err
 		}
@@ -226,7 +229,7 @@ func TestDraftAccountsKeepVersionsPriceSnapshotsAndConcurrentOperatorChanges(t *
 		}()
 		go func() {
 			<-start
-			r, e := service.AddDraftLine(ctx, tokenB, AddDraftLineCommand{Key: "simultaneous-add", AccountID: account.ID.String(), ExpectedAccountVersion: 4, ProductID: fixture.productID.String(), Quantity: 1})
+			r, e := service.AddDraftLine(ctx, tokenB, AddDraftLineCommand{Key: "simultaneous-add", AccountID: account.ID.String(), ExpectedAccountVersion: 4, ProductID: fixture.productID.String(), ExpectedProductVersion: 2, Quantity: 1})
 			results <- outcome{r, e, "add"}
 		}()
 		close(start)
@@ -242,7 +245,7 @@ func TestDraftAccountsKeepVersionsPriceSnapshotsAndConcurrentOperatorChanges(t *
 			return fmt.Errorf("stale concurrent operation error = %v", loser.err)
 		}
 		if winner.operation == "edit" {
-			loser.result, loser.err = service.AddDraftLine(ctx, tokenB, AddDraftLineCommand{Key: "retry-add-after-refresh", AccountID: account.ID.String(), ExpectedAccountVersion: 5, ProductID: fixture.productID.String(), Quantity: 1})
+			loser.result, loser.err = service.AddDraftLine(ctx, tokenB, AddDraftLineCommand{Key: "retry-add-after-refresh", AccountID: account.ID.String(), ExpectedAccountVersion: 5, ProductID: fixture.productID.String(), ExpectedProductVersion: 2, Quantity: 1})
 		} else {
 			loser.result, loser.err = service.UpdateDraftLine(ctx, tokenA, UpdateDraftLineCommand{Key: "retry-edit-after-refresh", AccountID: account.ID.String(), ExpectedAccountVersion: 5, LineID: originalLine.ID.String(), ExpectedLineVersion: 1, Quantity: 3})
 		}
@@ -254,7 +257,7 @@ func TestDraftAccountsKeepVersionsPriceSnapshotsAndConcurrentOperatorChanges(t *
 			return fmt.Errorf("collaborative draft total/version = %d/%d", loser.result.TotalMinor, loser.result.AccountVersion)
 		}
 		// Concurrent replay from the same actor/key/intent produces one line/effect.
-		command := AddDraftLineCommand{Key: "concurrent-replay", AccountID: account.ID.String(), ExpectedAccountVersion: 6, ProductID: fixture.freeID.String(), Quantity: 2}
+		command := AddDraftLineCommand{Key: "concurrent-replay", AccountID: account.ID.String(), ExpectedAccountVersion: 6, ProductID: fixture.freeID.String(), ExpectedProductVersion: 1, Quantity: 2}
 		start = make(chan struct{})
 		results = make(chan outcome, 2)
 		for i := 0; i < 2; i++ {
@@ -266,13 +269,13 @@ func TestDraftAccountsKeepVersionsPriceSnapshotsAndConcurrentOperatorChanges(t *
 		}
 		close(start)
 		replayA, replayB := <-results, <-results
-		if replayA.err != nil || replayB.err != nil || replayA.result.Line == nil || replayB.result.Line == nil || *replayA.result.Line != *replayB.result.Line {
+		if replayA.err != nil || replayB.err != nil || replayA.result.Line == nil || replayB.result.Line == nil || !reflect.DeepEqual(*replayA.result.Line, *replayB.result.Line) {
 			return fmt.Errorf("same-key replay mismatch: %v %v", replayA.err, replayB.err)
 		}
 		if replayA.result.AccountVersion != 7 || replayA.result.TotalMinor != 1475 {
 			return fmt.Errorf("concurrent replay changed account: %+v", replayA.result)
 		}
-		if _, err := service.AddDraftLine(ctx, tokenB, AddDraftLineCommand{Key: command.Key, AccountID: command.AccountID, ExpectedAccountVersion: command.ExpectedAccountVersion, ProductID: command.ProductID, Quantity: command.Quantity + 1}); !errors.Is(err, ErrIdempotencyConflict) {
+		if _, err := service.AddDraftLine(ctx, tokenB, AddDraftLineCommand{Key: command.Key, AccountID: command.AccountID, ExpectedAccountVersion: command.ExpectedAccountVersion, ProductID: command.ProductID, ExpectedProductVersion: command.ExpectedProductVersion, Quantity: command.Quantity + 1}); !errors.Is(err, ErrIdempotencyConflict) {
 			return fmt.Errorf("changed command with same actor/key error = %v", err)
 		}
 		// A stale account version is explicit and never silently overwrites.
@@ -334,12 +337,366 @@ func TestDraftAccountsKeepVersionsPriceSnapshotsAndConcurrentOperatorChanges(t *
 		if account.ID != savedAccount.ID {
 			return errors.New("account replay after reopen returned another account")
 		}
-		replay, err := service.AddDraftLine(ctx, tokenB, AddDraftLineCommand{Key: "concurrent-replay", AccountID: account.ID.String(), ExpectedAccountVersion: 6, ProductID: fixture.freeID.String(), Quantity: 2})
+		replay, err := service.AddDraftLine(ctx, tokenB, AddDraftLineCommand{Key: "concurrent-replay", AccountID: account.ID.String(), ExpectedAccountVersion: 6, ProductID: fixture.freeID.String(), ExpectedProductVersion: 1, Quantity: 2})
 		if err != nil {
 			return err
 		}
-		if replay.Line == nil || savedAdd.Line == nil || *replay.Line != *savedAdd.Line || replay.TotalMinor != 1475 {
+		if replay.Line == nil || savedAdd.Line == nil || !reflect.DeepEqual(*replay.Line, *savedAdd.Line) || replay.TotalMinor != 1475 {
 			return errors.New("same-key result did not survive encrypted vault reopen")
+		}
+		return nil
+	})
+}
+
+func TestAddDraftLineRequiresPreparedProductVersionAndReplaysExactQuote(t *testing.T) {
+	fixture := newOrderFixture(t, 125, 0)
+	fixture.withServices(t, func(ctx context.Context, lease *keycustody.StoreLease, service *Service, catalogReader *catalogservice.SessionReader, tokenA, tokenB authentication.SessionToken) error {
+		account, err := service.OpenAccount(ctx, tokenA, "quote-account")
+		if err != nil {
+			return err
+		}
+		prepared := AddDraftLineCommand{Key: "prepared-product-v1", AccountID: account.ID.String(), ExpectedAccountVersion: 1, ProductID: fixture.productID.String(), ExpectedProductVersion: 1, Quantity: 2}
+
+		// A second operator changes the quote after A prepared it. A's delayed
+		// command must conflict before any account/line/audit/outbox/idempotency write.
+		if _, err := catalogReader.Mutate(ctx, tokenB, catalogservice.SessionCommand{Operation: "product.price.modify", Key: "quote-v2", ID: fixture.productID.String(), ExpectedVersion: 1, PriceMinor: 550, CurrencyCode: "MXN", CurrencyScale: 2}); err != nil {
+			return fmt.Errorf("operator B price update: %w", err)
+		}
+		before := map[string]int64{}
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			for _, table := range []string{"order_accounts", "order_draft_lines", "audit_records", "outbox_events", "idempotency_records"} {
+				var count int64
+				if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM `+table).Scan(&count); err != nil {
+					return err
+				}
+				before[table] = count
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		if _, err := service.AddDraftLine(ctx, tokenA, prepared); !errors.Is(err, ErrVersionConflict) {
+			return fmt.Errorf("stale prepared product quote error = %v", err)
+		}
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			for table, expected := range before {
+				var actual int64
+				if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM `+table).Scan(&actual); err != nil {
+					return err
+				}
+				if actual != expected {
+					return fmt.Errorf("stale quote wrote %s: %d -> %d", table, expected, actual)
+				}
+			}
+			var version int64
+			if err := tx.QueryRowContext(ctx, `SELECT version FROM order_accounts WHERE id=?`, account.ID).Scan(&version); err != nil {
+				return err
+			}
+			if version != 1 {
+				return fmt.Errorf("stale quote changed account version to %d", version)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+
+		// A refreshed, explicitly reviewed quote may now be submitted. The exact
+		// committed command remains replayable after another catalog change.
+		prepared.ExpectedProductVersion = 2
+		committed, err := service.AddDraftLine(ctx, tokenA, prepared)
+		if err != nil {
+			return fmt.Errorf("fresh quote add: %w", err)
+		}
+		if committed.Line.UnitPriceMinor != 550 || committed.TotalMinor != 1100 || committed.Line.ProductVersion != 2 {
+			return fmt.Errorf("fresh quote snapshot = %+v", committed)
+		}
+		if _, err := catalogReader.Mutate(ctx, tokenB, catalogservice.SessionCommand{Operation: "product.price.modify", Key: "quote-v3", ID: fixture.productID.String(), ExpectedVersion: 2, PriceMinor: 900, CurrencyCode: "MXN", CurrencyScale: 2}); err != nil {
+			return fmt.Errorf("operator B second price update: %w", err)
+		}
+		replay, err := service.AddDraftLine(ctx, tokenA, prepared)
+		if err != nil || replay.Line == nil || replay.Line.ID != committed.Line.ID || replay.Line.UnitPriceMinor != 550 || replay.TotalMinor != 1100 {
+			return fmt.Errorf("exact replay did not recover prior quote result: result=%+v err=%v", replay, err)
+		}
+		changed := prepared
+		changed.ExpectedProductVersion = 3
+		if _, err := service.AddDraftLine(ctx, tokenA, changed); !errors.Is(err, ErrIdempotencyConflict) {
+			return fmt.Errorf("same key with changed quote version error = %v", err)
+		}
+		return nil
+	})
+}
+
+func TestAddDraftLineRejectsArchivedProductWithoutDomainEffects(t *testing.T) {
+	fixture := newOrderFixture(t, 125, 0)
+	fixture.withServices(t, func(ctx context.Context, lease *keycustody.StoreLease, service *Service, catalogReader *catalogservice.SessionReader, tokenA, tokenB authentication.SessionToken) error {
+		account, err := service.OpenAccount(ctx, tokenA, "archived-quote-account")
+		if err != nil {
+			return err
+		}
+		if _, err := catalogReader.Mutate(ctx, tokenB, catalogservice.SessionCommand{Operation: "product.archive", Key: "archive-quote-product", ID: fixture.productID.String(), ExpectedVersion: 1}); err != nil {
+			return err
+		}
+		if _, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "archived-quote-attempt", AccountID: account.ID.String(), ExpectedAccountVersion: 1, ProductID: fixture.productID.String(), ExpectedProductVersion: 1, Quantity: 1}); !errors.Is(err, ErrNotFound) {
+			return fmt.Errorf("archived product error = %v", err)
+		}
+		return lease.Transaction(ctx, func(tx *sql.Tx) error {
+			var lines int64
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM order_draft_lines`).Scan(&lines); err != nil {
+				return err
+			}
+			if lines != 0 {
+				return fmt.Errorf("archived quote created %d lines", lines)
+			}
+			var version int64
+			if err := tx.QueryRowContext(ctx, `SELECT version FROM order_accounts WHERE id=?`, account.ID).Scan(&version); err != nil {
+				return err
+			}
+			if version != 1 {
+				return fmt.Errorf("archived quote changed account version to %d", version)
+			}
+			var records int64
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM idempotency_records WHERE idempotency_key='archived-quote-attempt'`).Scan(&records); err != nil {
+				return err
+			}
+			if records != 0 {
+				return fmt.Errorf("archived quote stored %d idempotency records", records)
+			}
+			return nil
+		})
+	})
+}
+
+func TestProductChoicesDefaultsSnapshotsAndExactMoneySerialization(t *testing.T) {
+	fixture := newOrderFixture(t, 9007199254740993, 0)
+	fixture.withServices(t, func(ctx context.Context, lease *keycustody.StoreLease, service *Service, catalogReader *catalogservice.SessionReader, tokenA, tokenB authentication.SessionToken) error {
+		account, err := service.OpenAccount(ctx, tokenA, "choices-account")
+		if err != nil {
+			return err
+		}
+		initialCatalog, err := catalogReader.Read(ctx, tokenA)
+		if err != nil {
+			return err
+		}
+		if !slices.Contains(initialCatalog.Permissions, authorization.PermissionCatalogEdit) {
+			return fmt.Errorf("fixture lacks catalog.edit permission: %+v", initialCatalog.Permissions)
+		}
+		configured, err := catalogReader.Mutate(ctx, tokenA, catalogservice.SessionCommand{Operation: "product.choices.replace", Key: "choices-v1", ID: fixture.productID.String(), ExpectedVersion: 1, ChoiceGroups: []catalogservice.ChoiceGroupInput{
+			{Name: "Tamaño", MinSelections: 1, MaxSelections: 1, Options: []catalogservice.ChoiceOptionInput{{Name: "Regular", Default: true}, {Name: "Grande", PriceDeltaMinor: 200}}},
+			{Name: "Extras", MinSelections: 0, MaxSelections: 2, Options: []catalogservice.ChoiceOptionInput{{Name: "Queso", PriceDeltaMinor: 50}, {Name: "Salsa", PriceDeltaMinor: -25}}},
+		}})
+		if err != nil {
+			return fmt.Errorf("configure product choices: %w", err)
+		}
+		var update struct {
+			Product struct {
+				Version string `json:"version"`
+			} `json:"product"`
+		}
+		if err := json.Unmarshal(configured, &update); err != nil || update.Product.Version != "2" {
+			return fmt.Errorf("choice replacement product version = %s, err=%v", update.Product.Version, err)
+		}
+		catalogState, err := catalogReader.Read(ctx, tokenA)
+		if err != nil {
+			return err
+		}
+		var size, extras catalogservice.ChoiceGroup
+		for _, group := range catalogState.ChoiceGroups {
+			if group.ProductID == fixture.productID {
+				if group.Name == "Tamaño" {
+					size = group
+				}
+				if group.Name == "Extras" {
+					extras = group
+				}
+			}
+		}
+		if size.ID == "" || extras.ID == "" {
+			return fmt.Errorf("active configured groups missing: %+v", catalogState.ChoiceGroups)
+		}
+		var regular catalogservice.ChoiceOption
+		var large, salsa catalogservice.ChoiceOption
+		for _, option := range size.Options {
+			if option.Name == "Regular" {
+				regular = option
+			}
+			if option.Name == "Grande" {
+				large = option
+			}
+		}
+		for _, option := range extras.Options {
+			if option.Name == "Salsa" {
+				salsa = option
+			}
+		}
+		if regular.ID == "" || large.ID == "" || salsa.ID == "" || !regular.IsDefault {
+			return errors.New("choice defaults or options were not read back")
+		}
+		first, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "choice-default", AccountID: account.ID.String(), ExpectedAccountVersion: 1, ProductID: fixture.productID.String(), ExpectedProductVersion: 2, Quantity: 1})
+		if err != nil {
+			return fmt.Errorf("add with valid default: %w", err)
+		}
+		if first.Line.UnitPriceMinor != 9007199254740993 || first.Line.ProductVersion != 2 || len(first.Line.AppliedOptions) != 1 || first.Line.AppliedOptions[0].OptionName != "Regular" {
+			return fmt.Errorf("default snapshot = %+v", first.Line)
+		}
+		encoded, err := json.Marshal(first)
+		if err != nil {
+			return err
+		}
+		if !strings.Contains(string(encoded), `"unit_price_minor":"9007199254740993"`) || !strings.Contains(string(encoded), `"total_minor":"9007199254740993"`) {
+			return fmt.Errorf("exact money was not serialized as decimal strings: %s", encoded)
+		}
+		second, err := service.AddDraftLine(ctx, tokenB, AddDraftLineCommand{Key: "choice-custom", AccountID: account.ID.String(), ExpectedAccountVersion: 2, ProductID: fixture.productID.String(), ExpectedProductVersion: 2, Quantity: 2, Selections: []ChoiceSelection{{GroupID: size.ID.String(), OptionIDs: []string{large.ID.String()}}, {GroupID: extras.ID.String(), OptionIDs: []string{salsa.ID.String()}}}})
+		if err != nil {
+			return fmt.Errorf("add explicit choices: %w", err)
+		}
+		if second.Line.UnitPriceMinor != 9007199254741168 || second.Line.LineTotalMinor != 18014398509482336 || len(second.Line.AppliedOptions) != 2 {
+			return fmt.Errorf("selected modifiers exact price = %+v", second.Line)
+		}
+		if _, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "choice-duplicate-option", AccountID: account.ID.String(), ExpectedAccountVersion: 3, ProductID: fixture.productID.String(), ExpectedProductVersion: 2, Quantity: 1, Selections: []ChoiceSelection{{GroupID: size.ID.String(), OptionIDs: []string{regular.ID.String(), regular.ID.String()}}}}); !errors.Is(err, ErrInvalidChoice) {
+			return fmt.Errorf("duplicate option selection error = %v", err)
+		}
+		if _, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "choice-wrong-group", AccountID: account.ID.String(), ExpectedAccountVersion: 3, ProductID: fixture.productID.String(), ExpectedProductVersion: 2, Quantity: 1, Selections: []ChoiceSelection{{GroupID: extras.ID.String(), OptionIDs: []string{large.ID.String()}}}}); !errors.Is(err, ErrInvalidChoice) {
+			return fmt.Errorf("cross-group option error = %v", err)
+		}
+		if _, err := catalogReader.Mutate(ctx, tokenA, catalogservice.SessionCommand{Operation: "product.choices.replace", Key: "choices-no-default", ID: fixture.productID.String(), ExpectedVersion: 2, ChoiceGroups: []catalogservice.ChoiceGroupInput{{Name: "Preparación", MinSelections: 1, MaxSelections: 1, Options: []catalogservice.ChoiceOptionInput{{Name: "Plancha"}, {Name: "Horno"}}}}}); err != nil {
+			return fmt.Errorf("replace choice rules: %w", err)
+		}
+		updated, err := catalogReader.Read(ctx, tokenA)
+		if err != nil {
+			return err
+		}
+		var prep catalogservice.ChoiceGroup
+		for _, group := range updated.ChoiceGroups {
+			if group.ProductID == fixture.productID && group.Name == "Preparación" {
+				prep = group
+			}
+		}
+		if prep.ID == "" {
+			return errors.New("replacement choice rule missing")
+		}
+		// Missing mandatory selection fails closed; an explicit valid choice
+		// succeeds only with the new product version and preserves old snapshots.
+		if _, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "choice-required", AccountID: account.ID.String(), ExpectedAccountVersion: 3, ProductID: fixture.productID.String(), ExpectedProductVersion: 3, Quantity: 1}); !errors.Is(err, ErrChoiceRequired) {
+			return fmt.Errorf("missing required selection error = %v", err)
+		}
+		if _, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "choice-inactive-old-option", AccountID: account.ID.String(), ExpectedAccountVersion: 3, ProductID: fixture.productID.String(), ExpectedProductVersion: 3, Quantity: 1, Selections: []ChoiceSelection{{GroupID: size.ID.String(), OptionIDs: []string{regular.ID.String()}}}}); !errors.Is(err, ErrInvalidChoice) {
+			return fmt.Errorf("inactive previous option error = %v", err)
+		}
+		var plancha catalogservice.ChoiceOption
+		for _, option := range prep.Options {
+			if option.Name == "Plancha" {
+				plancha = option
+			}
+		}
+		last, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "choice-required-explicit", AccountID: account.ID.String(), ExpectedAccountVersion: 3, ProductID: fixture.productID.String(), ExpectedProductVersion: 3, Quantity: 1, Selections: []ChoiceSelection{{GroupID: prep.ID.String(), OptionIDs: []string{plancha.ID.String()}}}})
+		if err != nil {
+			return fmt.Errorf("explicit mandatory selection: %w", err)
+		}
+		view, err := service.ReadAccount(ctx, tokenB, account.ID.String())
+		if err != nil {
+			return err
+		}
+		if len(view.Lines) != 3 || view.Lines[0].AppliedOptions[0].OptionName != "Regular" || !hasAppliedOption(view.Lines[1], "Grande") || !hasAppliedOption(view.Lines[1], "Salsa") || last.Line.ProductVersion != 3 {
+			return fmt.Errorf("historical choice snapshot changed: %+v", view.Lines)
+		}
+		return nil
+	})
+}
+
+func hasAppliedOption(line DraftLine, name string) bool {
+	for _, option := range line.AppliedOptions {
+		if option.OptionName == name {
+			return true
+		}
+	}
+	return false
+}
+
+func TestProductChoiceAdjustmentsRejectNegativePriceAndOverflow(t *testing.T) {
+	fixture := newOrderFixture(t, 100, 0)
+	fixture.withServices(t, func(ctx context.Context, lease *keycustody.StoreLease, service *Service, catalogReader *catalogservice.SessionReader, tokenA, tokenB authentication.SessionToken) error {
+		account, err := service.OpenAccount(ctx, tokenA, "choice-range-account")
+		if err != nil {
+			return err
+		}
+		_, err = catalogReader.Mutate(ctx, tokenA, catalogservice.SessionCommand{Operation: "product.choices.replace", Key: "choice-range-config", ID: fixture.productID.String(), ExpectedVersion: 1, ChoiceGroups: []catalogservice.ChoiceGroupInput{{Name: "Ajuste", MinSelections: 0, MaxSelections: 1, Options: []catalogservice.ChoiceOptionInput{{Name: "Descuento excesivo", PriceDeltaMinor: -101}, {Name: "Overflow", PriceDeltaMinor: math.MaxInt64}}}}})
+		if err != nil {
+			return fmt.Errorf("configure adjustment boundaries: %w", err)
+		}
+		state, err := catalogReader.Read(ctx, tokenA)
+		if err != nil {
+			return err
+		}
+		group := state.ChoiceGroups[0]
+		_, err = catalogReader.Mutate(ctx, tokenA, catalogservice.SessionCommand{Operation: "product.choices.replace", Key: "choice-other-product", ID: fixture.freeID.String(), ExpectedVersion: 1, ChoiceGroups: []catalogservice.ChoiceGroupInput{{Name: "Otro producto", MinSelections: 0, MaxSelections: 1, Options: []catalogservice.ChoiceOptionInput{{Name: "Opción"}}}}})
+		if err != nil {
+			return fmt.Errorf("configure other product choice: %w", err)
+		}
+		otherState, err := catalogReader.Read(ctx, tokenA)
+		if err != nil {
+			return err
+		}
+		var foreignGroup catalogservice.ChoiceGroup
+		for _, candidate := range otherState.ChoiceGroups {
+			if candidate.ProductID == fixture.freeID {
+				foreignGroup = candidate
+			}
+		}
+		if foreignGroup.ID == "" {
+			return errors.New("other product choice group missing")
+		}
+		if _, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "choice-wrong-product", AccountID: account.ID.String(), ExpectedAccountVersion: 1, ProductID: fixture.productID.String(), ExpectedProductVersion: 2, Quantity: 1, Selections: []ChoiceSelection{{GroupID: foreignGroup.ID.String(), OptionIDs: []string{foreignGroup.Options[0].ID.String()}}}}); !errors.Is(err, ErrInvalidChoice) {
+			return fmt.Errorf("cross-product option error = %v", err)
+		}
+		for _, option := range group.Options {
+			_, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "choice-range-" + option.Name, AccountID: account.ID.String(), ExpectedAccountVersion: 1, ProductID: fixture.productID.String(), ExpectedProductVersion: 2, Quantity: 2, Selections: []ChoiceSelection{{GroupID: group.ID.String(), OptionIDs: []string{option.ID.String()}}}})
+			if option.Name == "Overflow" && !errors.Is(err, ErrAmountOverflow) {
+				return fmt.Errorf("adjustment overflow error = %v", err)
+			}
+			if option.Name == "Descuento excesivo" && !errors.Is(err, ErrInvalidChoice) {
+				return fmt.Errorf("negative effective price error = %v", err)
+			}
+		}
+		return lease.Transaction(ctx, func(tx *sql.Tx) error {
+			var lines, idem int64
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM order_draft_lines`).Scan(&lines); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM idempotency_records WHERE scope LIKE 'orders/v1/actor/%'`).Scan(&idem); err != nil {
+				return err
+			}
+			if lines != 0 || idem != 1 {
+				return fmt.Errorf("invalid adjustment wrote effects: lines=%d order-idempotency=%d", lines, idem)
+			}
+			return nil
+		})
+	})
+}
+
+func TestProductChoiceConfigurationRejectsInvalidDefaultsAndRules(t *testing.T) {
+	fixture := newOrderFixture(t, 100, 0)
+	fixture.withServices(t, func(ctx context.Context, lease *keycustody.StoreLease, service *Service, catalogReader *catalogservice.SessionReader, tokenA, tokenB authentication.SessionToken) error {
+		invalid := []struct {
+			key   string
+			group catalogservice.ChoiceGroupInput
+		}{
+			{"choice-max-too-large", catalogservice.ChoiceGroupInput{Name: "Tamaño", MinSelections: 0, MaxSelections: 2, Options: []catalogservice.ChoiceOptionInput{{Name: "A"}}}},
+			{"choice-default-out-of-range", catalogservice.ChoiceGroupInput{Name: "Tamaño", MinSelections: 1, MaxSelections: 1, Options: []catalogservice.ChoiceOptionInput{{Name: "A", Default: true}, {Name: "B", Default: true}}}},
+			{"choice-duplicate-option", catalogservice.ChoiceGroupInput{Name: "Tamaño", MinSelections: 0, MaxSelections: 1, Options: []catalogservice.ChoiceOptionInput{{Name: "A"}, {Name: " a "}}}},
+			{"choice-negative-max", catalogservice.ChoiceGroupInput{Name: "Tamaño", MinSelections: 0, MaxSelections: 0, Options: []catalogservice.ChoiceOptionInput{{Name: "A"}}}},
+		}
+		for _, test := range invalid {
+			_, err := catalogReader.Mutate(ctx, tokenA, catalogservice.SessionCommand{Operation: "product.choices.replace", Key: test.key, ID: fixture.productID.String(), ExpectedVersion: 1, ChoiceGroups: []catalogservice.ChoiceGroupInput{test.group}})
+			if !errors.Is(err, catalogservice.ErrInvalidCommand) {
+				return fmt.Errorf("invalid rules %s error = %v", test.key, err)
+			}
+		}
+		product, err := catalogReader.Read(ctx, tokenA)
+		if err != nil {
+			return err
+		}
+		if len(product.ChoiceGroups) != 0 {
+			return fmt.Errorf("rejected rules persisted groups: %+v", product.ChoiceGroups)
 		}
 		return nil
 	})
@@ -352,17 +709,17 @@ func TestDraftQuantityOverflowIsolationAndAtomicRollbackAtEveryWrite(t *testing.
 		if err != nil {
 			return err
 		}
-		if _, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "zero-quantity", AccountID: account.ID.String(), ExpectedAccountVersion: 1, ProductID: fixture.freeID.String(), Quantity: 0}); !errors.Is(err, ErrInvalidQuantity) {
+		if _, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "zero-quantity", AccountID: account.ID.String(), ExpectedAccountVersion: 1, ProductID: fixture.freeID.String(), ExpectedProductVersion: 1, Quantity: 0}); !errors.Is(err, ErrInvalidQuantity) {
 			return fmt.Errorf("zero quantity error = %v", err)
 		}
-		if _, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "overflow-quantity", AccountID: account.ID.String(), ExpectedAccountVersion: 1, ProductID: fixture.productID.String(), Quantity: 2}); !errors.Is(err, ErrAmountOverflow) {
+		if _, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "overflow-quantity", AccountID: account.ID.String(), ExpectedAccountVersion: 1, ProductID: fixture.productID.String(), ExpectedProductVersion: 1, Quantity: 2}); !errors.Is(err, ErrAmountOverflow) {
 			return fmt.Errorf("line amount overflow error = %v", err)
 		}
-		large, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "large-but-valid", AccountID: account.ID.String(), ExpectedAccountVersion: 1, ProductID: fixture.productID.String(), Quantity: 1})
+		large, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "large-but-valid", AccountID: account.ID.String(), ExpectedAccountVersion: 1, ProductID: fixture.productID.String(), ExpectedProductVersion: 1, Quantity: 1})
 		if err != nil || large.Line == nil {
 			return fmt.Errorf("large exact line within int64: result=%+v err=%v", large, err)
 		}
-		if _, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "account-total-overflow", AccountID: account.ID.String(), ExpectedAccountVersion: 2, ProductID: fixture.productID.String(), Quantity: 1}); !errors.Is(err, ErrAmountOverflow) {
+		if _, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "account-total-overflow", AccountID: account.ID.String(), ExpectedAccountVersion: 2, ProductID: fixture.productID.String(), ExpectedProductVersion: 1, Quantity: 1}); !errors.Is(err, ErrAmountOverflow) {
 			return fmt.Errorf("account total overflow error = %v", err)
 		}
 		otherAccount, err := service.OpenAccount(ctx, tokenB, "open-isolation")
@@ -386,7 +743,7 @@ func TestDraftQuantityOverflowIsolationAndAtomicRollbackAtEveryWrite(t *testing.
 			if err := countEffects(ctx, lease, base.ID, &before); err != nil {
 				return err
 			}
-			_, got := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: fmt.Sprintf("rollback-%d", index), AccountID: base.ID.String(), ExpectedAccountVersion: base.Version, ProductID: fixture.freeID.String(), Quantity: 1})
+			_, got := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: fmt.Sprintf("rollback-%d", index), AccountID: base.ID.String(), ExpectedAccountVersion: base.Version, ProductID: fixture.freeID.String(), ExpectedProductVersion: 1, Quantity: 1})
 			if !errors.Is(got, ErrPersistence) {
 				return fmt.Errorf("%s injected error = %v; want sanitized persistence failure", trigger.name, got)
 			}
@@ -404,7 +761,7 @@ func TestDraftQuantityOverflowIsolationAndAtomicRollbackAtEveryWrite(t *testing.
 				return err
 			}
 		}
-		ok, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "after-rollback", AccountID: base.ID.String(), ExpectedAccountVersion: base.Version, ProductID: fixture.freeID.String(), Quantity: 1})
+		ok, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "after-rollback", AccountID: base.ID.String(), ExpectedAccountVersion: base.Version, ProductID: fixture.freeID.String(), ExpectedProductVersion: 1, Quantity: 1})
 		if err != nil {
 			return err
 		}
@@ -417,7 +774,7 @@ func TestDraftQuantityOverflowIsolationAndAtomicRollbackAtEveryWrite(t *testing.
 		}); err != nil {
 			return err
 		}
-		if _, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "after-rollback", AccountID: base.ID.String(), ExpectedAccountVersion: base.Version, ProductID: fixture.freeID.String(), Quantity: 1}); !errors.Is(err, ErrForbidden) {
+		if _, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "after-rollback", AccountID: base.ID.String(), ExpectedAccountVersion: base.Version, ProductID: fixture.freeID.String(), ExpectedProductVersion: 1, Quantity: 1}); !errors.Is(err, ErrForbidden) {
 			return fmt.Errorf("revoked permission did not block an exact replay: %v", err)
 		}
 		// A separate installation has a separate encrypted idempotency namespace.

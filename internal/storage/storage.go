@@ -15,7 +15,7 @@ import (
 
 const (
 	databaseKeySize      = 32
-	currentSchemaVersion = 7
+	currentSchemaVersion = 8
 )
 
 var (
@@ -344,6 +344,9 @@ func migrate(ctx context.Context, db *sql.DB, allowUninitialized bool) error {
 		case 6:
 			statements = schemaV7Migration
 			nextVersion = 7
+		case 7:
+			statements = schemaV8Migration
+			nextVersion = 8
 		default:
 			return ErrUnsupportedSchema
 		}
@@ -572,6 +575,42 @@ var schemaV7Migration = []string{
 		WHEN NEW.id <> OLD.id BEGIN SELECT RAISE(ABORT, 'draft line id is immutable'); END`,
 	`CREATE TRIGGER order_draft_lines_no_delete BEFORE DELETE ON order_draft_lines
 		BEGIN SELECT RAISE(ABORT, 'draft line history is retained'); END`,
+}
+
+// schemaV8Migration adds a bounded CAT-03 choice model and snapshots selected
+// option labels/price adjustments on draft lines. Confirmation remains closed.
+var schemaV8Migration = []string{
+	`CREATE TABLE product_choice_groups (
+		id TEXT NOT NULL PRIMARY KEY CHECK (typeof(id) = 'text' AND length(id) = 32 AND id NOT GLOB '*[^0-9a-f]*'),
+		product_id TEXT NOT NULL REFERENCES products(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		name TEXT NOT NULL CHECK (typeof(name) = 'text' AND length(trim(name)) > 0 AND name = trim(name)),
+		min_selections INTEGER NOT NULL CHECK (typeof(min_selections) = 'integer' AND min_selections BETWEEN 0 AND 32),
+		max_selections INTEGER NOT NULL CHECK (typeof(max_selections) = 'integer' AND max_selections BETWEEN 1 AND 32 AND max_selections >= min_selections),
+		is_active INTEGER NOT NULL CHECK (typeof(is_active) = 'integer' AND is_active IN (0,1)),
+		version INTEGER NOT NULL CHECK (typeof(version) = 'integer' AND version > 0)
+	)`,
+	`CREATE UNIQUE INDEX product_choice_groups_active_name ON product_choice_groups(product_id, name COLLATE NOCASE) WHERE is_active = 1`,
+	`CREATE INDEX product_choice_groups_product ON product_choice_groups(product_id, is_active, id)`,
+	`CREATE TRIGGER product_choice_groups_id_immutable BEFORE UPDATE OF id,product_id ON product_choice_groups
+		WHEN NEW.id <> OLD.id OR NEW.product_id <> OLD.product_id BEGIN SELECT RAISE(ABORT, 'choice group identity is immutable'); END`,
+	`CREATE TRIGGER product_choice_groups_no_delete BEFORE DELETE ON product_choice_groups
+		BEGIN SELECT RAISE(ABORT, 'choice group history is retained'); END`,
+	`CREATE TABLE product_choice_options (
+		id TEXT NOT NULL PRIMARY KEY CHECK (typeof(id) = 'text' AND length(id) = 32 AND id NOT GLOB '*[^0-9a-f]*'),
+		group_id TEXT NOT NULL REFERENCES product_choice_groups(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		name TEXT NOT NULL CHECK (typeof(name) = 'text' AND length(trim(name)) > 0 AND name = trim(name)),
+		price_delta_minor INTEGER NOT NULL CHECK (typeof(price_delta_minor) = 'integer'),
+		is_active INTEGER NOT NULL CHECK (typeof(is_active) = 'integer' AND is_active IN (0,1)),
+		is_default INTEGER NOT NULL CHECK (typeof(is_default) = 'integer' AND is_default IN (0,1)),
+		version INTEGER NOT NULL CHECK (typeof(version) = 'integer' AND version > 0)
+	)`,
+	`CREATE UNIQUE INDEX product_choice_options_active_name ON product_choice_options(group_id, name COLLATE NOCASE) WHERE is_active = 1`,
+	`CREATE INDEX product_choice_options_group ON product_choice_options(group_id, is_active, id)`,
+	`CREATE TRIGGER product_choice_options_id_immutable BEFORE UPDATE OF id,group_id ON product_choice_options
+		WHEN NEW.id <> OLD.id OR NEW.group_id <> OLD.group_id BEGIN SELECT RAISE(ABORT, 'choice option identity is immutable'); END`,
+	`CREATE TRIGGER product_choice_options_no_delete BEFORE DELETE ON product_choice_options
+		BEGIN SELECT RAISE(ABORT, 'choice option history is retained'); END`,
+	`ALTER TABLE order_draft_lines ADD COLUMN applied_options_json TEXT NOT NULL DEFAULT '[]' CHECK (typeof(applied_options_json) = 'text')`,
 }
 
 func applyMigration(ctx context.Context, db *sql.DB, statements []string, nextVersion int) error {

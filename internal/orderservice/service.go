@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"math/big"
 	"strings"
 	"time"
 
@@ -32,7 +33,9 @@ var (
 	ErrAmountOverflow       = errors.New("order amount exceeds the supported integer range")
 	ErrCurrencyMismatch     = errors.New("order product currency does not match account currency")
 	ErrIdempotencyConflict  = errors.New("order idempotency key was used for a different command")
-	ErrConfirmationBlocked  = errors.New("draft confirmation is unavailable until variant and inventory contracts are implemented")
+	ErrConfirmationBlocked  = errors.New("draft confirmation is unavailable until the inventory reservation contract is implemented")
+	ErrChoiceRequired       = errors.New("a required product choice is missing")
+	ErrInvalidChoice        = errors.New("product choice is invalid for the active variant rules")
 	ErrIdentifierGeneration = errors.New("order identifier generation failed")
 	ErrPersistence          = errors.New("order persistence failed")
 )
@@ -58,27 +61,36 @@ type Account struct {
 }
 
 type DraftLine struct {
-	ID             catalog.ID `json:"id"`
-	AccountID      catalog.ID `json:"account_id"`
-	ProductID      catalog.ID `json:"product_id"`
-	ProductVersion int64      `json:"product_version"`
-	ProductName    string     `json:"product_name"`
-	Quantity       int64      `json:"quantity"`
-	UnitPriceMinor int64      `json:"unit_price_minor"`
-	CurrencyCode   string     `json:"currency_code"`
-	CurrencyScale  uint8      `json:"currency_scale"`
-	LineTotalMinor int64      `json:"line_total_minor"`
-	Version        int64      `json:"version"`
-	CreatedBy      catalog.ID `json:"created_by"`
-	UpdatedBy      catalog.ID `json:"updated_by"`
-	CreatedAt      string     `json:"created_at"`
-	UpdatedAt      string     `json:"updated_at"`
+	ID             catalog.ID              `json:"id"`
+	AccountID      catalog.ID              `json:"account_id"`
+	ProductID      catalog.ID              `json:"product_id"`
+	ProductVersion int64                   `json:"product_version"`
+	ProductName    string                  `json:"product_name"`
+	Quantity       int64                   `json:"quantity"`
+	UnitPriceMinor int64                   `json:"unit_price_minor,string"`
+	CurrencyCode   string                  `json:"currency_code"`
+	CurrencyScale  uint8                   `json:"currency_scale"`
+	LineTotalMinor int64                   `json:"line_total_minor,string"`
+	AppliedOptions []AppliedOptionSnapshot `json:"applied_options"`
+	Version        int64                   `json:"version"`
+	CreatedBy      catalog.ID              `json:"created_by"`
+	UpdatedBy      catalog.ID              `json:"updated_by"`
+	CreatedAt      string                  `json:"created_at"`
+	UpdatedAt      string                  `json:"updated_at"`
+}
+
+type AppliedOptionSnapshot struct {
+	GroupID         catalog.ID `json:"group_id"`
+	GroupName       string     `json:"group_name"`
+	OptionID        catalog.ID `json:"option_id"`
+	OptionName      string     `json:"option_name"`
+	PriceDeltaMinor int64      `json:"price_delta_minor,string"`
 }
 
 type MutationResult struct {
 	AccountID      catalog.ID `json:"account_id"`
 	AccountVersion int64      `json:"account_version"`
-	TotalMinor     int64      `json:"total_minor"`
+	TotalMinor     int64      `json:"total_minor,string"`
 	CurrencyCode   string     `json:"currency_code"`
 	CurrencyScale  uint8      `json:"currency_scale"`
 	Line           *DraftLine `json:"line,omitempty"`
@@ -91,7 +103,7 @@ type MutationResult struct {
 type AccountView struct {
 	Account    Account     `json:"account"`
 	Lines      []DraftLine `json:"draft_lines"`
-	TotalMinor int64       `json:"total_minor"`
+	TotalMinor int64       `json:"total_minor,string"`
 }
 
 type AddDraftLineCommand struct {
@@ -99,7 +111,14 @@ type AddDraftLineCommand struct {
 	AccountID              string
 	ExpectedAccountVersion int64
 	ProductID              string
+	ExpectedProductVersion int64
 	Quantity               int64
+	Selections             []ChoiceSelection
+}
+
+type ChoiceSelection struct {
+	GroupID   string
+	OptionIDs []string
 }
 
 type UpdateDraftLineCommand struct {
@@ -201,7 +220,7 @@ func (service *Service) OpenAccount(ctx context.Context, token authentication.Se
 
 func (service *Service) AddDraftLine(ctx context.Context, token authentication.SessionToken, command AddDraftLineCommand) (MutationResult, error) {
 	accountID, err := parseID(command.AccountID)
-	if err != nil || !validKey(command.Key) || command.ExpectedAccountVersion <= 0 {
+	if err != nil || !validKey(command.Key) || command.ExpectedAccountVersion <= 0 || command.ExpectedProductVersion <= 0 {
 		return MutationResult{}, ErrInvalidCommand
 	}
 	if command.Quantity <= 0 {
@@ -212,12 +231,14 @@ func (service *Service) AddDraftLine(ctx context.Context, token authentication.S
 		return MutationResult{}, ErrInvalidCommand
 	}
 	request := struct {
-		Key                    string     `json:"key"`
-		AccountID              catalog.ID `json:"account_id"`
-		ExpectedAccountVersion int64      `json:"expected_account_version"`
-		ProductID              catalog.ID `json:"product_id"`
-		Quantity               int64      `json:"quantity"`
-	}{command.Key, accountID, command.ExpectedAccountVersion, productID, command.Quantity}
+		Key                    string            `json:"key"`
+		AccountID              catalog.ID        `json:"account_id"`
+		ExpectedAccountVersion int64             `json:"expected_account_version"`
+		ProductID              catalog.ID        `json:"product_id"`
+		ExpectedProductVersion int64             `json:"expected_product_version"`
+		Quantity               int64             `json:"quantity"`
+		Selections             []ChoiceSelection `json:"selections"`
+	}{command.Key, accountID, command.ExpectedAccountVersion, productID, command.ExpectedProductVersion, command.Quantity, command.Selections}
 	return service.execute(ctx, token, authorization.PermissionOrdersDraftEdit, "order.draft_line.add", command.Key, request,
 		func(ctx context.Context, tx *sql.Tx, actor catalog.ID, at string) (MutationResult, error) {
 			account, err := readOpenAccount(ctx, tx, accountID, command.ExpectedAccountVersion)
@@ -238,10 +259,20 @@ func (service *Service) AddDraftLine(ctx context.Context, token authentication.S
 			if productActive != 1 || categoryActive != 1 {
 				return MutationResult{}, ErrNotFound
 			}
+			// The caller's prepared quote must still describe the live product.
+			// This is deliberately before account bump, line insert, audit, outbox,
+			// or idempotency writes. Exact replays are handled earlier by execute.
+			if productVersion != command.ExpectedProductVersion {
+				return MutationResult{}, ErrVersionConflict
+			}
 			if currencyCode != account.CurrencyCode || currencyScale != account.CurrencyScale {
 				return MutationResult{}, ErrCurrencyMismatch
 			}
-			lineTotal, err := multiply(priceMinor, command.Quantity)
+			appliedOptions, unitPrice, err := resolveSelections(ctx, tx, productID, priceMinor, command.Selections)
+			if err != nil {
+				return MutationResult{}, err
+			}
+			lineTotal, err := multiply(unitPrice, command.Quantity)
 			if err != nil {
 				return MutationResult{}, err
 			}
@@ -261,8 +292,12 @@ func (service *Service) AddDraftLine(ctx context.Context, token authentication.S
 			if err != nil {
 				return MutationResult{}, ErrIdentifierGeneration
 			}
-			line := DraftLine{ID: lineID, AccountID: accountID, ProductID: productID, ProductVersion: productVersion, ProductName: productName, Quantity: command.Quantity, UnitPriceMinor: priceMinor, CurrencyCode: currencyCode, CurrencyScale: currencyScale, LineTotalMinor: lineTotal, Version: 1, CreatedBy: actor, UpdatedBy: actor, CreatedAt: at, UpdatedAt: at}
-			if _, err := tx.ExecContext(ctx, `INSERT INTO order_draft_lines(id,account_id,product_id,product_version,product_name_snapshot,quantity,unit_price_minor,currency_code,currency_scale,line_total_minor,version,created_by,updated_by,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, line.ID, line.AccountID, line.ProductID, line.ProductVersion, line.ProductName, line.Quantity, line.UnitPriceMinor, line.CurrencyCode, line.CurrencyScale, line.LineTotalMinor, line.Version, line.CreatedBy, line.UpdatedBy, line.CreatedAt, line.UpdatedAt); err != nil {
+			line := DraftLine{ID: lineID, AccountID: accountID, ProductID: productID, ProductVersion: productVersion, ProductName: productName, Quantity: command.Quantity, UnitPriceMinor: unitPrice, CurrencyCode: currencyCode, CurrencyScale: currencyScale, LineTotalMinor: lineTotal, AppliedOptions: appliedOptions, Version: 1, CreatedBy: actor, UpdatedBy: actor, CreatedAt: at, UpdatedAt: at}
+			optionsJSON, err := json.Marshal(appliedOptions)
+			if err != nil {
+				return MutationResult{}, ErrPersistence
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO order_draft_lines(id,account_id,product_id,product_version,product_name_snapshot,quantity,unit_price_minor,currency_code,currency_scale,line_total_minor,version,created_by,updated_by,created_at,updated_at,applied_options_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, line.ID, line.AccountID, line.ProductID, line.ProductVersion, line.ProductName, line.Quantity, line.UnitPriceMinor, line.CurrencyCode, line.CurrencyScale, line.LineTotalMinor, line.Version, line.CreatedBy, line.UpdatedBy, line.CreatedAt, line.UpdatedAt, string(optionsJSON)); err != nil {
 				return MutationResult{}, persistenceError(ctx)
 			}
 			result := MutationResult{AccountID: accountID, AccountVersion: nextVersion, TotalMinor: total, CurrencyCode: account.CurrencyCode, CurrencyScale: account.CurrencyScale, Line: &line}
@@ -297,12 +332,16 @@ func (service *Service) UpdateDraftLine(ctx context.Context, token authenticatio
 				return MutationResult{}, err
 			}
 			var previous DraftLine
-			err = tx.QueryRowContext(ctx, `SELECT id,account_id,product_id,product_version,product_name_snapshot,quantity,unit_price_minor,currency_code,currency_scale,line_total_minor,version,created_by,updated_by,created_at,updated_at FROM order_draft_lines WHERE id=? AND account_id=?`, lineID, accountID).Scan(&previous.ID, &previous.AccountID, &previous.ProductID, &previous.ProductVersion, &previous.ProductName, &previous.Quantity, &previous.UnitPriceMinor, &previous.CurrencyCode, &previous.CurrencyScale, &previous.LineTotalMinor, &previous.Version, &previous.CreatedBy, &previous.UpdatedBy, &previous.CreatedAt, &previous.UpdatedAt)
+			var appliedJSON string
+			err = tx.QueryRowContext(ctx, `SELECT id,account_id,product_id,product_version,product_name_snapshot,quantity,unit_price_minor,currency_code,currency_scale,line_total_minor,version,created_by,updated_by,created_at,updated_at,applied_options_json FROM order_draft_lines WHERE id=? AND account_id=?`, lineID, accountID).Scan(&previous.ID, &previous.AccountID, &previous.ProductID, &previous.ProductVersion, &previous.ProductName, &previous.Quantity, &previous.UnitPriceMinor, &previous.CurrencyCode, &previous.CurrencyScale, &previous.LineTotalMinor, &previous.Version, &previous.CreatedBy, &previous.UpdatedBy, &previous.CreatedAt, &previous.UpdatedAt, &appliedJSON)
 			if errors.Is(err, sql.ErrNoRows) {
 				return MutationResult{}, ErrNotFound
 			}
 			if err != nil {
 				return MutationResult{}, persistenceError(ctx)
+			}
+			if json.Unmarshal([]byte(appliedJSON), &previous.AppliedOptions) != nil {
+				return MutationResult{}, ErrPersistence
 			}
 			if previous.Version != command.ExpectedLineVersion {
 				return MutationResult{}, ErrVersionConflict
@@ -457,7 +496,7 @@ func readAccount(ctx context.Context, tx *sql.Tx, id catalog.ID) (Account, error
 }
 
 func listDraftLines(ctx context.Context, tx *sql.Tx, accountID catalog.ID) ([]DraftLine, error) {
-	rows, err := tx.QueryContext(ctx, `SELECT id,account_id,product_id,product_version,product_name_snapshot,quantity,unit_price_minor,currency_code,currency_scale,line_total_minor,version,created_by,updated_by,created_at,updated_at FROM order_draft_lines WHERE account_id=? ORDER BY created_at,id`, accountID)
+	rows, err := tx.QueryContext(ctx, `SELECT id,account_id,product_id,product_version,product_name_snapshot,quantity,unit_price_minor,currency_code,currency_scale,line_total_minor,version,created_by,updated_by,created_at,updated_at,applied_options_json FROM order_draft_lines WHERE account_id=? ORDER BY created_at,id`, accountID)
 	if err != nil {
 		return nil, persistenceError(ctx)
 	}
@@ -465,8 +504,12 @@ func listDraftLines(ctx context.Context, tx *sql.Tx, accountID catalog.ID) ([]Dr
 	var lines []DraftLine
 	for rows.Next() {
 		var line DraftLine
-		if err := rows.Scan(&line.ID, &line.AccountID, &line.ProductID, &line.ProductVersion, &line.ProductName, &line.Quantity, &line.UnitPriceMinor, &line.CurrencyCode, &line.CurrencyScale, &line.LineTotalMinor, &line.Version, &line.CreatedBy, &line.UpdatedBy, &line.CreatedAt, &line.UpdatedAt); err != nil {
+		var appliedJSON string
+		if err := rows.Scan(&line.ID, &line.AccountID, &line.ProductID, &line.ProductVersion, &line.ProductName, &line.Quantity, &line.UnitPriceMinor, &line.CurrencyCode, &line.CurrencyScale, &line.LineTotalMinor, &line.Version, &line.CreatedBy, &line.UpdatedBy, &line.CreatedAt, &line.UpdatedAt, &appliedJSON); err != nil {
 			return nil, persistenceError(ctx)
+		}
+		if json.Unmarshal([]byte(appliedJSON), &line.AppliedOptions) != nil {
+			return nil, ErrPersistence
 		}
 		lines = append(lines, line)
 	}
@@ -513,6 +556,113 @@ func sumLines(ctx context.Context, tx *sql.Tx, accountID catalog.ID) (int64, err
 		return 0, persistenceError(ctx)
 	}
 	return total, nil
+}
+
+func resolveSelections(ctx context.Context, tx *sql.Tx, productID catalog.ID, basePrice int64, supplied []ChoiceSelection) ([]AppliedOptionSnapshot, int64, error) {
+	if basePrice < 0 {
+		return nil, 0, ErrInvalidChoice
+	}
+	selected := make(map[catalog.ID][]catalog.ID, len(supplied))
+	for _, groupSelection := range supplied {
+		groupID, err := parseID(groupSelection.GroupID)
+		if err != nil {
+			return nil, 0, ErrInvalidChoice
+		}
+		if _, exists := selected[groupID]; exists {
+			return nil, 0, ErrInvalidChoice
+		}
+		seen := map[catalog.ID]bool{}
+		for _, rawID := range groupSelection.OptionIDs {
+			optionID, err := parseID(rawID)
+			if err != nil || seen[optionID] {
+				return nil, 0, ErrInvalidChoice
+			}
+			seen[optionID] = true
+			selected[groupID] = append(selected[groupID], optionID)
+		}
+	}
+	rows, err := tx.QueryContext(ctx, `SELECT id,name,min_selections,max_selections FROM product_choice_groups WHERE product_id=? AND is_active=1 ORDER BY id`, productID)
+	if err != nil {
+		return nil, 0, persistenceError(ctx)
+	}
+	type groupRule struct {
+		id       catalog.ID
+		name     string
+		min, max int
+	}
+	groups := []groupRule{}
+	activeIDs := map[catalog.ID]bool{}
+	for rows.Next() {
+		var group groupRule
+		if err := rows.Scan(&group.id, &group.name, &group.min, &group.max); err != nil {
+			rows.Close()
+			return nil, 0, persistenceError(ctx)
+		}
+		groups = append(groups, group)
+		activeIDs[group.id] = true
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, 0, persistenceError(ctx)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, 0, persistenceError(ctx)
+	}
+	for id := range selected {
+		if !activeIDs[id] {
+			return nil, 0, ErrInvalidChoice
+		}
+	}
+	unitAdjustment := new(big.Int)
+	applied := []AppliedOptionSnapshot{}
+	for _, group := range groups {
+		optionIDs, explicit := selected[group.id]
+		if !explicit {
+			defaultRows, err := tx.QueryContext(ctx, `SELECT id FROM product_choice_options WHERE group_id=? AND is_active=1 AND is_default=1 ORDER BY id`, group.id)
+			if err != nil {
+				return nil, 0, persistenceError(ctx)
+			}
+			for defaultRows.Next() {
+				var id catalog.ID
+				if err := defaultRows.Scan(&id); err != nil {
+					defaultRows.Close()
+					return nil, 0, persistenceError(ctx)
+				}
+				optionIDs = append(optionIDs, id)
+			}
+			if err := defaultRows.Err(); err != nil {
+				defaultRows.Close()
+				return nil, 0, persistenceError(ctx)
+			}
+			if err := defaultRows.Close(); err != nil {
+				return nil, 0, persistenceError(ctx)
+			}
+		}
+		if len(optionIDs) < group.min {
+			return nil, 0, ErrChoiceRequired
+		}
+		if len(optionIDs) > group.max {
+			return nil, 0, ErrInvalidChoice
+		}
+		for _, optionID := range optionIDs {
+			var optionName string
+			var delta int64
+			err := tx.QueryRowContext(ctx, `SELECT name,price_delta_minor FROM product_choice_options WHERE id=? AND group_id=? AND is_active=1`, optionID, group.id).Scan(&optionName, &delta)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, 0, ErrInvalidChoice
+			}
+			if err != nil {
+				return nil, 0, persistenceError(ctx)
+			}
+			unitAdjustment.Add(unitAdjustment, big.NewInt(delta))
+			applied = append(applied, AppliedOptionSnapshot{GroupID: group.id, GroupName: group.name, OptionID: optionID, OptionName: optionName, PriceDeltaMinor: delta})
+		}
+	}
+	unitPriceExact := new(big.Int).Add(big.NewInt(basePrice), unitAdjustment)
+	if unitPriceExact.Sign() < 0 { return nil, 0, ErrInvalidChoice }
+	if !unitPriceExact.IsInt64() { return nil, 0, ErrAmountOverflow }
+	unitPrice := unitPriceExact.Int64()
+	return applied, unitPrice, nil
 }
 
 func writeRecords(ctx context.Context, tx *sql.Tx, actor, accountID catalog.ID, entityType string, entityID catalog.ID, event string, version int64, at string, previous any, result MutationResult) error {

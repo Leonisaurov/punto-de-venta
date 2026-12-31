@@ -596,6 +596,8 @@ func writeMutationRecords(ctx context.Context, tx *sql.Tx, actorID catalog.ID, e
 		case syntheticCatalogSeedSnapshot:
 			version = entity.Version
 		}
+	case choiceChangeDetails:
+		version = result.Version
 	}
 	if version <= 0 {
 		return ErrPersistence

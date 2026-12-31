@@ -36,8 +36,8 @@ func TestCreateTransactionPersistenceAndEncryptedArtifact(t *testing.T) {
 		t.Fatalf("create encrypted store: %v", err)
 	}
 	closeStoreOnCleanup(t, store)
-	if version, err := store.SchemaVersion(ctx); err != nil || version != 7 {
-		t.Fatalf("initial schema version = %d, %v; want 7", version, err)
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 8 {
+		t.Fatalf("initial schema version = %d, %v; want 8", version, err)
 	}
 	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `CREATE TABLE synthetic_records (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)`); err != nil {
@@ -211,8 +211,8 @@ func TestMigrationIsAtomicAndRepeatedOpenIsIdempotent(t *testing.T) {
 	}
 	closeStoreOnCleanup(t, store)
 	defer store.Close()
-	if version, err := store.SchemaVersion(ctx); err != nil || version != 7 {
-		t.Fatalf("schema version after repeated open = %d, %v; want 7", version, err)
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 8 {
+		t.Fatalf("schema version after repeated open = %d, %v; want 8", version, err)
 	}
 	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
 		var count int
@@ -258,6 +258,12 @@ func TestTLSIdentityV4ToV6MigrationPreservesDataAndRollsBackAtomically(t *testin
 		if _, err := tx.ExecContext(ctx, `DROP TABLE order_draft_lines`); err != nil {
 			return err
 		}
+		if _, err := tx.ExecContext(ctx, `DROP TABLE product_choice_options`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DROP TABLE product_choice_groups`); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `DROP TABLE order_accounts`); err != nil {
 			return err
 		}
@@ -274,8 +280,8 @@ func TestTLSIdentityV4ToV6MigrationPreservesDataAndRollsBackAtomically(t *testin
 	if err != nil {
 		t.Fatalf("migrate encrypted schema v4 to v6: %v", err)
 	}
-	if version, err := store.SchemaVersion(ctx); err != nil || version != 7 {
-		t.Fatalf("migrated schema version = %d, %v; want 7", version, err)
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 8 {
+		t.Fatalf("migrated schema version = %d, %v; want 8", version, err)
 	}
 	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
 		var payload string
@@ -331,8 +337,8 @@ func TestTLSIdentityV4ToV6MigrationPreservesDataAndRollsBackAtomically(t *testin
 		t.Fatalf("repeat opening schema v6: %v", err)
 	}
 	closeStoreOnCleanup(t, store)
-	if version, err := store.SchemaVersion(ctx); err != nil || version != 7 {
-		t.Fatalf("reopened schema version = %d, %v; want 7", version, err)
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 8 {
+		t.Fatalf("reopened schema version = %d, %v; want 8", version, err)
 	}
 	if err := store.Close(); err != nil {
 		t.Fatalf("close repeated schema-v5 fixture: %v", err)
@@ -352,6 +358,12 @@ func TestTLSIdentityV4ToV6MigrationPreservesDataAndRollsBackAtomically(t *testin
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DROP TABLE order_draft_lines`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DROP TABLE product_choice_options`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DROP TABLE product_choice_groups`); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DROP TABLE order_accounts`); err != nil {
@@ -417,6 +429,12 @@ func TestOwnerBindingV5ToV6MigrationPreservesTLSAndHistoryWithoutBinding(t *test
 		if _, err := tx.ExecContext(ctx, `DROP TABLE order_draft_lines`); err != nil {
 			return err
 		}
+		if _, err := tx.ExecContext(ctx, `DROP TABLE product_choice_options`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DROP TABLE product_choice_groups`); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `DROP TABLE order_accounts`); err != nil {
 			return err
 		}
@@ -433,8 +451,8 @@ func TestOwnerBindingV5ToV6MigrationPreservesTLSAndHistoryWithoutBinding(t *test
 	if err != nil {
 		t.Fatalf("migrate schema v5 to v6: %v", err)
 	}
-	if version, err := store.SchemaVersion(ctx); err != nil || version != 7 {
-		t.Fatalf("schema version after owner migration = %d, %v; want 7", version, err)
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 8 {
+		t.Fatalf("schema version after owner migration = %d, %v; want 8", version, err)
 	}
 	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
 		for _, table := range []string{"categories", "products", "roles", "actors", "role_permission_grants", "actor_permission_overrides", "actor_password_credentials", "audit_records", "outbox_events", "idempotency_records", "installation_tls_authorities"} {
@@ -472,8 +490,8 @@ func TestOwnerBindingV5ToV6MigrationPreservesTLSAndHistoryWithoutBinding(t *test
 		t.Fatalf("reopen schema-v6 owner migration fixture: %v", err)
 	}
 	closeStoreOnCleanup(t, store)
-	if version, err := store.SchemaVersion(ctx); err != nil || version != 7 {
-		t.Fatalf("schema version after repeated v6 open = %d, %v; want 7", version, err)
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 8 {
+		t.Fatalf("schema version after repeated v6-to-v8 open = %d, %v; want 8", version, err)
 	}
 
 	rollbackPath := filepath.Join(t.TempDir(), "owner-binding-migration-rollback.sqlite")
@@ -618,8 +636,8 @@ func TestOpenMigratesSchemaV1ToV6PreservingExistingRecords(t *testing.T) {
 		t.Fatalf("migrate existing schema-v1 database: %v", err)
 	}
 	closeStoreOnCleanup(t, store)
-	if version, err := store.SchemaVersion(ctx); err != nil || version != 7 {
-		t.Fatalf("schema version after migration = %d, %v; want 7", version, err)
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 8 {
+		t.Fatalf("schema version after migration = %d, %v; want 8", version, err)
 	}
 	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
 		var payload string
@@ -670,8 +688,8 @@ func TestOpenMigratesEncryptedSchemaV2ToV6PreservingCatalogAndHistory(t *testing
 		t.Fatalf("migrate encrypted schema v2 to v3: %v", err)
 	}
 	closeStoreOnCleanup(t, store)
-	if version, err := store.SchemaVersion(ctx); err != nil || version != 7 {
-		t.Fatalf("schema version after v2-to-v7 migration = %d, %v; want 7", version, err)
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 8 {
+		t.Fatalf("schema version after v2-to-v8 migration = %d, %v; want 8", version, err)
 	}
 	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
 		var categoryName, productName, historicalActor string
@@ -719,8 +737,8 @@ func TestOpenMigratesEncryptedSchemaV2ToV6PreservingCatalogAndHistory(t *testing
 		t.Fatalf("reopen schema-v3 store: %v", err)
 	}
 	closeStoreOnCleanup(t, store)
-	if version, err := store.SchemaVersion(ctx); err != nil || version != 7 {
-		t.Fatalf("schema version after repeated v7 open = %d, %v; want 7", version, err)
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 8 {
+		t.Fatalf("schema version after repeated v8 open = %d, %v; want 8", version, err)
 	}
 }
 
@@ -774,8 +792,8 @@ func TestOpenMigratesEncryptedSchemaV3ToV6PreservingIdentityAndHistory(t *testin
 		t.Fatalf("migrate encrypted schema v3 to v4: %v", err)
 	}
 	closeStoreOnCleanup(t, store)
-	if version, err := store.SchemaVersion(ctx); err != nil || version != 7 {
-		t.Fatalf("schema version after v3-to-v7 migration = %d, %v; want 7", version, err)
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 8 {
+		t.Fatalf("schema version after v3-to-v8 migration = %d, %v; want 8", version, err)
 	}
 	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
 		var actorID, roleID, categoryName, productName, historicalActor string
@@ -826,8 +844,8 @@ func TestOpenMigratesEncryptedSchemaV3ToV6PreservingIdentityAndHistory(t *testin
 		t.Fatalf("reopen schema-v6 store: %v", err)
 	}
 	closeStoreOnCleanup(t, store)
-	if version, err := store.SchemaVersion(ctx); err != nil || version != 7 {
-		t.Fatalf("schema version after repeated v7 open = %d, %v; want 7", version, err)
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 8 {
+		t.Fatalf("schema version after repeated v8 open = %d, %v; want 8", version, err)
 	}
 }
 
@@ -847,8 +865,8 @@ func TestStaleV3MigrationDoesNotReplayAfterAnotherOpenerAdvancesSchema(t *testin
 	if err := applyMigration(ctx, store.db, schemaV4Migration, 4); !errors.Is(err, ErrMigration) {
 		t.Fatalf("stale v3 migration against schema v6 error = %v; want ErrMigration", err)
 	}
-	if version, err := store.SchemaVersion(ctx); err != nil || version != 7 {
-		t.Fatalf("schema version after stale migration attempt = %d, %v; want 7", version, err)
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 8 {
+		t.Fatalf("schema version after stale migration attempt = %d, %v; want 8", version, err)
 	}
 }
 
@@ -886,8 +904,8 @@ func TestConcurrentOpenersMigrateSchemaV3Once(t *testing.T) {
 		t.Fatalf("open schema after concurrent migrations: %v", err)
 	}
 	closeStoreOnCleanup(t, store)
-	if version, err := store.SchemaVersion(ctx); err != nil || version != 7 {
-		t.Fatalf("schema version after concurrent migrations = %d, %v; want 7", version, err)
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 8 {
+		t.Fatalf("schema version after concurrent migrations = %d, %v; want 8", version, err)
 	}
 }
 
@@ -901,6 +919,12 @@ func TestDraftOrderSchemaV6ToV7MigrationRollsBackAndRetries(t *testing.T) {
 	}
 	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
 		if _, err := tx.ExecContext(ctx, `DROP TABLE order_draft_lines`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DROP TABLE product_choice_options`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DROP TABLE product_choice_groups`); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `DROP TABLE order_accounts`); err != nil {
@@ -938,6 +962,12 @@ func TestDraftOrderSchemaV6ToV7MigrationRollsBackAndRetries(t *testing.T) {
 		if _, err := tx.ExecContext(ctx, `DROP TABLE order_draft_lines`); err != nil {
 			return err
 		}
+		if _, err := tx.ExecContext(ctx, `DROP TABLE product_choice_options`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `DROP TABLE product_choice_groups`); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `DROP TABLE order_accounts`); err != nil {
 			return err
 		}
@@ -951,11 +981,93 @@ func TestDraftOrderSchemaV6ToV7MigrationRollsBackAndRetries(t *testing.T) {
 	}
 	store, err = Open(ctx, retryPath, key)
 	if err != nil {
-		t.Fatalf("migrate clean v6 database to v7: %v", err)
+		t.Fatalf("migrate clean v6 database through v8: %v", err)
 	}
 	defer closeStoreOnCleanup(t, store)
-	if version, err := store.SchemaVersion(ctx); err != nil || version != 7 {
-		t.Fatalf("version after v7 migration retry = %d,%v; want 7", version, err)
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 8 {
+		t.Fatalf("version after v6 migration retry = %d,%v; want 8", version, err)
+	}
+}
+
+func TestChoiceSchemaV7ToV8MigrationRollsBackAndRetries(t *testing.T) {
+	ctx := context.Background()
+	key := testKey(t)
+	path := filepath.Join(t.TempDir(), "choice-schema-v8.sqlite")
+	store, err := Create(ctx, path, key)
+	if err != nil {
+		t.Fatalf("create encrypted schema fixture: %v", err)
+	}
+	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
+		for _, statement := range []string{`DROP TABLE product_choice_options`, `DROP TABLE product_choice_groups`, `ALTER TABLE order_draft_lines DROP COLUMN applied_options_json`, `PRAGMA user_version=7`} {
+			if _, err := tx.ExecContext(ctx, statement); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("prepare clean schema-v7 fixture: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	store, err = Open(ctx, path, key)
+	if err != nil {
+		t.Fatalf("migrate clean schema v7 to v8: %v", err)
+	}
+	if version, err := store.SchemaVersion(ctx); err != nil || version != 8 {
+		t.Fatalf("schema version = %d, %v; want 8", version, err)
+	}
+	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
+		for _, table := range []string{"product_choice_groups", "product_choice_options"} {
+			var count int
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM `+table).Scan(&count); err != nil {
+				return err
+			}
+			if count != 0 {
+				return fmt.Errorf("new choice table %s is not empty", table)
+			}
+		}
+		var column int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM pragma_table_info('order_draft_lines') WHERE name='applied_options_json'`).Scan(&column); err != nil {
+			return err
+		}
+		if column != 1 {
+			return fmt.Errorf("applied options snapshot column count = %d", column)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("verify v8 schema: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	conflictPath := filepath.Join(t.TempDir(), "choice-schema-v8-conflict.sqlite")
+	store, err = Create(ctx, conflictPath, key)
+	if err != nil {
+		t.Fatalf("create v8 conflict fixture: %v", err)
+	}
+	if err := store.Transaction(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DROP TABLE product_choice_options`); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE order_draft_lines DROP COLUMN applied_options_json`); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, `PRAGMA user_version=7`)
+		return err
+	}); err != nil {
+		t.Fatalf("prepare colliding v7 fixture: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+	before := snapshotArtifacts(t, conflictPath)
+	if _, err := Open(ctx, conflictPath, key); !errors.Is(err, ErrMigration) {
+		t.Fatalf("v7-v8 conflict error = %v; want ErrMigration", err)
+	}
+	if after := snapshotArtifacts(t, conflictPath); !equalSnapshots(before, after) {
+		t.Fatal("failed v8 migration changed encrypted database artifacts")
 	}
 }
 
