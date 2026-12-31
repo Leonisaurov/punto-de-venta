@@ -478,6 +478,30 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 	assert.equal(joinedState.accounts[0].account.id, splitIntent.account_id);
 	assert.equal(joinedState.accounts[0].total_minor, "14250");
 	assert.equal(joinedState.accounts[0].draft_lines[0].applied_options.length, 0);
+	// A transfer selection is scoped to the currently visible account revision.
+	// Switching between two populated accounts must clear it before any request.
+	await workspace.getByRole("button", { name: "Abrir cuenta" }).click();
+	await workspace.getByLabel("Cuenta seleccionada").waitFor();
+	await workspace.getByLabel("Modalidad").selectOption("takeaway");
+	const newAccountState = await page.evaluate(async () => fetch("/api/orders", { cache: "no-store" }).then(response => response.json()));
+	const newAccount = newAccountState.accounts.find(item => item.draft_lines.length === 0);
+	assert.ok(newAccount, "a second synthetic account should be open");
+	const productOption = workspace.getByLabel("Producto", { exact: true }).locator("option").filter({ hasText: "Agua de jamaica" });
+	await workspace.getByLabel("Producto", { exact: true }).selectOption(await productOption.getAttribute("value"));
+	await workspace.getByLabel("Cantidad").fill("1");
+	await workspace.getByRole("button", { name: "Añadir línea" }).click();
+	await workspace.getByRole("checkbox", { name: /Dividir Agua de jamaica · 1/ }).check();
+	const populated = await page.evaluate(async () => fetch("/api/orders", { cache: "no-store" }).then(response => response.json()));
+	const otherAccount = populated.accounts.find(item => item.account.id !== newAccount.account.id);
+	assert.ok(otherAccount?.draft_lines.length > 0);
+	await workspace.getByLabel("Cuenta seleccionada").selectOption(otherAccount.account.id);
+	assert.equal(await workspace.getByRole("button", { name: "Dividir líneas seleccionadas" }).isDisabled(), true, "selection from another account may not enable split");
+	assert.equal(await workspace.getByRole("checkbox", { name: /Dividir/ }).isChecked(), false, "foreign selected line is not shown as selected");
+	await workspace.getByLabel("Mesa", { exact: true }).selectOption(table.json.tables.find(item => item.name === "Mesa Firefox").id);
+	assert.equal(await workspace.getByLabel("Integrar esta cuenta en").locator("option").count(), 1, "table-assigned source has no incompatible join destination");
+	assert.equal(await workspace.getByRole("button", { name: "Integrar cuenta" }).isDisabled(), true);
+	await workspace.screenshot({ path: path.join(screenshotDirectory, "orders-transfer-selection-scoped.png"), fullPage: true });
+	console.log("PASS: Firefox transfer selection cleared across accounts; table-assigned source exposes no join destination.");
 	const joinedWrite = await fixtureRequest(fixture, "/api/orders/mutations", { ...await fixtureLogin(fixture, fixture.credential_id, fixture.password), method: "POST", body: { operation: "order.draft_line.update", idempotency_key: "firefox-joined-source-denied", account_id: splitDestinationID, expected_account_version: "1", line_id: splitCommitted.json.moved_lines[0].id, expected_line_version: "1", quantity: "2" } });
 	assert.equal(joinedWrite.status, 409);
 	assert.equal(joinedWrite.json.code, "account_joined");

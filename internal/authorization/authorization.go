@@ -17,17 +17,18 @@ type DeviceID string
 type Permission string
 
 const (
-	PermissionCatalogRead        Permission = "catalog.read"
-	PermissionCatalogCreate      Permission = "catalog.create"
-	PermissionCatalogEdit        Permission = "catalog.edit"
-	PermissionCatalogPriceModify Permission = "catalog.price.modify"
-	PermissionCatalogArchive     Permission = "catalog.archive"
-	PermissionOrdersRead         Permission = "orders.read"
-	PermissionOrdersDraftEdit    Permission = "orders.draft.edit"
-	PermissionOrdersConfirm      Permission = "orders.confirm"
-	PermissionOrdersTableManage  Permission = "orders.table.manage"
-	PermissionOrdersTableAssign  Permission = "orders.table.assign"
-	PermissionInventoryManage    Permission = "inventory.manage"
+	PermissionCatalogRead             Permission = "catalog.read"
+	PermissionCatalogCreate           Permission = "catalog.create"
+	PermissionCatalogEdit             Permission = "catalog.edit"
+	PermissionCatalogPriceModify      Permission = "catalog.price.modify"
+	PermissionCatalogArchive          Permission = "catalog.archive"
+	PermissionOrdersRead              Permission = "orders.read"
+	PermissionOrdersDraftEdit         Permission = "orders.draft.edit"
+	PermissionOrdersConfirm           Permission = "orders.confirm"
+	PermissionOrdersTableManage       Permission = "orders.table.manage"
+	PermissionOrdersTableAssign       Permission = "orders.table.assign"
+	PermissionOrdersConfirmedLineMove Permission = "orders.confirmed_line.move"
+	PermissionInventoryManage         Permission = "inventory.manage"
 )
 
 type ActorState uint8
@@ -239,7 +240,7 @@ func knownPermission(permission Permission) bool {
 	switch permission {
 	case PermissionCatalogRead, PermissionCatalogCreate, PermissionCatalogEdit,
 		PermissionCatalogPriceModify, PermissionCatalogArchive, PermissionOrdersRead, PermissionOrdersDraftEdit,
-		PermissionOrdersConfirm, PermissionOrdersTableManage, PermissionOrdersTableAssign, PermissionInventoryManage:
+		PermissionOrdersConfirm, PermissionOrdersTableManage, PermissionOrdersTableAssign, PermissionOrdersConfirmedLineMove, PermissionInventoryManage:
 		return true
 	default:
 		return false

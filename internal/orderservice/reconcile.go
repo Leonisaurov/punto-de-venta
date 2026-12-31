@@ -32,6 +32,7 @@ type ReconcileCommand struct {
 	SourceAccountID            string
 	DestinationAccountID       string
 	LineIDs                    []string
+	Lines                      []ConfirmedLineMove
 }
 
 // ReconcileMutation performs read-only, exact-fingerprint recovery for the
@@ -181,6 +182,41 @@ func (service *Service) ReconcileMutation(ctx context.Context, token authenticat
 			SourceVersion      int64      `json:"expected_source_version"`
 			DestinationVersion int64      `json:"expected_destination_version"`
 		}{command.Key, accountID, destinationID, command.ExpectedAccountVersion, command.ExpectedDestinationVersion}
+	case "account.confirmed_lines.move":
+		accountID, err = parseID(command.SourceAccountID)
+		if err != nil {
+			return ReconciliationResult{}, ErrInvalidCommand
+		}
+		destinationID, parseErr := parseID(command.DestinationAccountID)
+		if parseErr != nil || accountID == destinationID || command.ExpectedAccountVersion <= 0 || command.ExpectedDestinationVersion <= 0 || len(command.Lines) == 0 || len(command.Lines) > 100 {
+			return ReconciliationResult{}, ErrInvalidCommand
+		}
+		type lineIntent struct {
+			ID      catalog.ID `json:"line_id"`
+			Version int64      `json:"expected_line_version"`
+		}
+		lineIDs := make([]lineIntent, 0, len(command.Lines))
+		seen := make(map[catalog.ID]struct{}, len(command.Lines))
+		for _, requested := range command.Lines {
+			id, parseErr := parseID(requested.LineID)
+			if parseErr != nil || requested.ExpectedLineVersion <= 0 {
+				return ReconciliationResult{}, ErrInvalidCommand
+			}
+			if _, ok := seen[id]; ok {
+				return ReconciliationResult{}, ErrInvalidCommand
+			}
+			seen[id] = struct{}{}
+			lineIDs = append(lineIDs, lineIntent{ID: id, Version: requested.ExpectedLineVersion})
+		}
+		permission = authorization.PermissionOrdersConfirmedLineMove
+		intent = struct {
+			Key                string       `json:"key"`
+			Source             catalog.ID   `json:"source_account_id"`
+			Destination        catalog.ID   `json:"destination_account_id"`
+			SourceVersion      int64        `json:"expected_source_version"`
+			DestinationVersion int64        `json:"expected_destination_version"`
+			Lines              []lineIntent `json:"lines"`
+		}{command.Key, accountID, destinationID, command.ExpectedAccountVersion, command.ExpectedDestinationVersion, lineIDs}
 	default:
 		return ReconciliationResult{}, ErrInvalidCommand
 	}

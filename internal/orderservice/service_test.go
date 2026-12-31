@@ -92,7 +92,7 @@ func newOrderFixture(t *testing.T, price, freePrice int64) *orderFixture {
 				if _, err := tx.ExecContext(ctx, `INSERT INTO actors(actor_id,role_id,is_enabled) VALUES(?,?,1)`, role.actor, role.id); err != nil {
 					return err
 				}
-				for _, permission := range []authorization.Permission{authorization.PermissionOrdersDraftEdit, authorization.PermissionOrdersRead, authorization.PermissionOrdersConfirm, authorization.PermissionOrdersTableManage, authorization.PermissionOrdersTableAssign, authorization.PermissionInventoryManage, authorization.PermissionCatalogRead, authorization.PermissionCatalogEdit, authorization.PermissionCatalogPriceModify, authorization.PermissionCatalogArchive} {
+				for _, permission := range []authorization.Permission{authorization.PermissionOrdersDraftEdit, authorization.PermissionOrdersRead, authorization.PermissionOrdersConfirm, authorization.PermissionOrdersTableManage, authorization.PermissionOrdersTableAssign, authorization.PermissionOrdersConfirmedLineMove, authorization.PermissionInventoryManage, authorization.PermissionCatalogRead, authorization.PermissionCatalogEdit, authorization.PermissionCatalogPriceModify, authorization.PermissionCatalogArchive} {
 					if _, err := tx.ExecContext(ctx, `INSERT INTO role_permission_grants(role_id,permission_id) VALUES(?,?)`, role.id, string(permission)); err != nil {
 						return err
 					}
