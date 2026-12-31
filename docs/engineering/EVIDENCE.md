@@ -475,3 +475,29 @@ $ go vet ./internal/enrollment
 ```
 
 Vet exited 0 (guard peak 129.4 MiB). Seven tests cover exact installation and intended enrollment, malformed/canonical and replay, digest record/redacted formatting, capacity/no eviction, exclusive expiry, selective repeated revoke, backward/zero clock, restart/close, 32 concurrent consumes (exactly one), concurrent issue/revoke and bounded configuration. No real device, browser route, QR, production, or actor enrollment. No UI modifications; previous 1C.10 actual Firefox evidence remains valid for that source. Full hosted Windows/Linux/Firefox and race-detector gates NOT TESTED on this new SHA.
+
+
+### Phase 1C.11A hardening — accidental bearer serialization (2026-12-31 UTC)
+
+Source `f1b12a4bfa5f8623c029af3aec8785be5b9e81a8`, isolated Linux Go 1.27.5, same resource guard. Changed only invitation type and tests. The negative regression first failed on the initial candidate, without printing the generated value:
+
+```text
+$ go test -p=1 -parallel=1 -timeout=60s ./internal/enrollment -run '^TestInvitationRejectsGenericJSONSerialization$' -count=1
+--- FAIL: TestInvitationRejectsGenericJSONSerialization (0.00s)
+    invitation_test.go:242: generic JSON serialization accepted a bearer invitation
+FAIL
+```
+
+After fix, all nine invitation tests pass; direct/nested/map-key JSON, XML, gob, generic JSON decode and fmt/slog redaction exercised with fictitious, random in-memory values only. All five regression packages passed:
+
+```text
+$ go test -p=1 -parallel=1 -timeout=60s -tags browserfixture ./internal/enrollment ./internal/authentication ./internal/app ./internal/httpapi ./internal/catalogservice -count=1
+ok      github.com/Leonisaurov/punto-de-venta/internal/enrollment  0.003s
+ok      github.com/Leonisaurov/punto-de-venta/internal/authentication  1.974s
+ok      github.com/Leonisaurov/punto-de-venta/internal/app  3.473s
+ok      github.com/Leonisaurov/punto-de-venta/internal/httpapi  0.006s
+ok      github.com/Leonisaurov/punto-de-venta/internal/catalogservice  8.625s
+$ go vet ./internal/enrollment
+```
+
+Tests exited 0; sampled peak 260.8 MiB with 2,560 MiB host reserve. Vet exited 0. No application or UI changes; prior trusted Firefox evidence is unchanged for its source. Hosted qualification, race detector, physical target, trusted confirmation and device binding remain NOT TESTED.
