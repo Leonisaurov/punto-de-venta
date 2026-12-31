@@ -683,3 +683,41 @@ p {
 	cursor: pointer;
 }
 .session-danger-button:focus-visible { outline: 3px solid #16352e; outline-offset: 3px; }
+
+.session-limit-details {
+	border: 1px solid var(--line);
+	border-radius: .65rem;
+	padding: .6rem .85rem;
+	background: #f4f9f6;
+}
+.session-limit-details summary {
+	cursor: pointer;
+	min-block-size: 3rem;
+	padding-block: .75rem;
+	font-weight: 650;
+}
+.session-limit-details fieldset {
+	border: 0;
+	padding: .5rem 0 0;
+	margin: 0;
+	display: grid;
+	gap: .5rem;
+	min-inline-size: 0;
+}
+.session-limit-details legend { font-weight: 650; }
+.session-limit-details p {
+	margin: 0 0 .5rem;
+	color: #416058;
+	font-size: .9rem;
+}
+.session-limit-details select {
+	min-block-size: 3rem;
+	inline-size: 100%;
+	max-inline-size: 100%;
+	padding: .65rem;
+	border: 1px solid #718a81;
+	border-radius: .35rem;
+	background: white;
+	color: var(--ink);
+	font: inherit;
+}

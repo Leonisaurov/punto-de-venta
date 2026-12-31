@@ -39,6 +39,10 @@ func (application *Application) RunBrowserFixture(ctx context.Context, ready fun
 							sessions.RevokeShiftSessions("fixture-shift-a")
 							continue
 						}
+						if command == "advance-five-minutes" {
+							elapsed.Add(int64(5 * time.Minute))
+							continue
+						}
 						if command == "expire" {
 							elapsed.Add(int64(idle))
 							continue

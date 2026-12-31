@@ -1,6 +1,7 @@
 package httpapi
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"crypto/subtle"
@@ -59,8 +60,9 @@ type syntheticHandler struct {
 }
 
 type loginRequest struct {
-	CredentialID string `json:"credential_id"`
-	Password     string `json:"password"`
+	CredentialID  string          `json:"credential_id"`
+	Password      string          `json:"password"`
+	SessionLimits json.RawMessage `json:"session_limits"`
 }
 
 type catalogResponse struct {
@@ -100,7 +102,9 @@ type mutationRequest struct {
 
 func NewSyntheticHandler(config SyntheticConfig) (http.Handler, error) {
 	if !validExpectedHost(config.ExpectedHost) || config.Transactions == nil || config.Sessions == nil || config.Catalog == nil ||
-		config.SessionPolicy.AbsoluteLifetime <= 0 || config.SessionPolicy.InactivityLifetime <= 0 || !webui.HasSyntheticPage() {
+		config.SessionPolicy.AbsoluteLifetime < time.Second || config.SessionPolicy.InactivityLifetime < time.Second ||
+		config.SessionPolicy.AbsoluteLifetime%time.Second != 0 || config.SessionPolicy.InactivityLifetime%time.Second != 0 ||
+		config.SessionPolicy.InactivityLifetime > config.SessionPolicy.AbsoluteLifetime || !webui.HasSyntheticPage() {
 		return nil, ErrInvalidSyntheticConfig
 	}
 	var tokenBytes [32]byte
@@ -172,7 +176,13 @@ func (handler *syntheticHandler) getCSRF(w http.ResponseWriter, request *http.Re
 		http.Error(w, "solicitud inválida", http.StatusBadRequest)
 		return
 	}
-	writeSyntheticJSON(w, http.StatusOK, map[string]string{"csrf_token": handler.bootstrapCSRF})
+	writeSyntheticJSON(w, http.StatusOK, map[string]any{
+		"csrf_token": handler.bootstrapCSRF,
+		"session_limits": sessionLimits{
+			AbsoluteSeconds:   int64(handler.sessionPolicy.AbsoluteLifetime / time.Second),
+			InactivitySeconds: int64(handler.sessionPolicy.InactivityLifetime / time.Second),
+		},
+	})
 }
 
 func (handler *syntheticHandler) login(w http.ResponseWriter, request *http.Request) {
@@ -199,7 +209,11 @@ func (handler *syntheticHandler) login(w http.ResponseWriter, request *http.Requ
 		return
 	}
 	credentialID := credential.CredentialID(input.CredentialID)
-	policy := handler.sessionPolicy
+	policy, valid := restrictSessionPolicy(handler.sessionPolicy, input.SessionLimits)
+	if !valid {
+		http.Error(w, "Los límites de sesión deben ser positivos y no superar la política del servidor.", http.StatusBadRequest)
+		return
+	}
 	if scope, ok := handler.fixtureShiftScopes[credentialID]; ok {
 		policy.ShiftScope = scope
 	}
@@ -221,8 +235,37 @@ func (handler *syntheticHandler) login(w http.ResponseWriter, request *http.Requ
 		http.Error(w, "No se pudo iniciar sesión.", http.StatusUnauthorized)
 		return
 	}
-	http.SetCookie(w, sessionCookie(token, handler.sessionPolicy.AbsoluteLifetime))
+	http.SetCookie(w, sessionCookie(token, policy.AbsoluteLifetime))
 	writeSyntheticJSON(w, http.StatusOK, map[string]any{"authenticated": true, "csrf_token": csrfToken})
+}
+
+type sessionLimits struct {
+	AbsoluteSeconds   int64 `json:"absolute_seconds"`
+	InactivitySeconds int64 `json:"inactivity_seconds"`
+}
+
+// Restriction is optional and applies only to the newly issued session. The
+// installation/shift authority and server-configured maxima are not editable.
+func restrictSessionPolicy(maximum authentication.SessionOptions, raw json.RawMessage) (authentication.SessionOptions, bool) {
+	if len(raw) == 0 {
+		return maximum, true
+	}
+	var requested sessionLimits
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	var extra any
+	if decoder.Decode(&requested) != nil || !errors.Is(decoder.Decode(&extra), io.EOF) ||
+		requested.AbsoluteSeconds <= 0 || requested.InactivitySeconds <= 0 ||
+		requested.AbsoluteSeconds > int64(maximum.AbsoluteLifetime/time.Second) ||
+		requested.InactivitySeconds > int64(maximum.InactivityLifetime/time.Second) ||
+		requested.InactivitySeconds > requested.AbsoluteSeconds {
+		return authentication.SessionOptions{}, false
+	}
+	// Compare integers before converting to time.Duration, so even untrusted
+	// huge JSON values cannot overflow the multiplication.
+	maximum.AbsoluteLifetime = time.Duration(requested.AbsoluteSeconds) * time.Second
+	maximum.InactivityLifetime = time.Duration(requested.InactivitySeconds) * time.Second
+	return maximum, true
 }
 
 func validCredentialSelector(value string) bool {

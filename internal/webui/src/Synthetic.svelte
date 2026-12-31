@@ -13,7 +13,8 @@
 	};
 	type Catalog = { categories: Category[]; products: Product[]; permissions: string[] };
 	type SessionResponse = { authenticated: true; csrf_token: string };
-	type CSRFResponse = { csrf_token: string };
+	type SessionLimits = { absolute_seconds: number; inactivity_seconds: number };
+	type CSRFResponse = { csrf_token: string; session_limits: SessionLimits };
 	type OwnSession = { id: string; current: boolean; created_at: string; last_activity: string };
 	type View = "loading" | "login" | "catalog" | "locked";
 
@@ -21,6 +22,11 @@
 	let catalog = $state<Catalog | null>(null);
 	let credentialID = $state("");
 	let password = $state("");
+	let sessionMaximum = $state<SessionLimits | null>(null);
+	let absoluteSeconds = $state(0);
+	let inactivitySeconds = $state(0);
+	let absoluteChoices = $derived(limitChoices(sessionMaximum?.absolute_seconds ?? 0, [900, 1800, 3600, 7200, 14400]));
+	let idleChoices = $derived(limitChoices(Math.min(sessionMaximum?.inactivity_seconds ?? 0, absoluteSeconds), [60, 300, 600, 900, 1200]));
 	let csrfToken = $state("");
 	let search = $state("");
 	let selectedCategoryID = $state("");
@@ -86,7 +92,27 @@
 	}
 
 	function isCSRFResponse(value: unknown): value is CSRFResponse {
-		return isRecord(value) && typeof value.csrf_token === "string" && value.csrf_token.length > 0;
+		if (!isRecord(value) || typeof value.csrf_token !== "string" || !value.csrf_token || !isRecord(value.session_limits)) return false;
+		const limits = value.session_limits;
+		return typeof limits.absolute_seconds === "number" && Number.isSafeInteger(limits.absolute_seconds) && limits.absolute_seconds > 0 &&
+			typeof limits.inactivity_seconds === "number" && Number.isSafeInteger(limits.inactivity_seconds) &&
+			limits.inactivity_seconds > 0 && limits.inactivity_seconds <= limits.absolute_seconds;
+	}
+
+	function limitChoices(maximum: number, candidates: number[]): number[] {
+		if (maximum <= 0) return [];
+		return [...new Set([maximum, ...candidates.filter(value => value < maximum)])].sort((a, b) => b - a);
+	}
+
+	function durationLabel(seconds: number): string {
+		if (seconds % 3600 === 0) return `${seconds / 3600} h`;
+		if (seconds % 60 === 0) return `${seconds / 60} min`;
+		return `${seconds} s`;
+	}
+
+	function selectAbsolute(event: Event): void {
+		absoluteSeconds = Number((event.currentTarget as HTMLSelectElement).value);
+		if (sessionMaximum) inactivitySeconds = Math.min(inactivitySeconds, absoluteSeconds, sessionMaximum.inactivity_seconds);
 	}
 
 	function isCatalogResponse(value: unknown): value is Catalog {
@@ -110,7 +136,7 @@
 		);
 	}
 
-	async function fetchBootstrapCSRF(): Promise<string> {
+	async function fetchBootstrapCSRF(): Promise<CSRFResponse> {
 		const response = await fetch("/api/csrf", { signal: AbortSignal.timeout(5000), cache: "no-store", credentials: "same-origin" });
 		if (!response.ok) {
 			throw new Error("No se pudo preparar el formulario de acceso.");
@@ -119,7 +145,7 @@
 		if (!isCSRFResponse(payload)) {
 			throw new Error("La respuesta de seguridad no es válida.");
 		}
-		return payload.csrf_token;
+		return payload;
 	}
 
 	// Every asynchronous writer belongs to one session epoch. A reset wins
@@ -252,6 +278,8 @@
 		resetOwnSessions();
 		archiveTarget = "";
 		csrfToken = credentialID = password = search = selectedCategoryID = "";
+		sessionMaximum = null;
+		absoluteSeconds = inactivitySeconds = 0;
 		draftName = draftCategory = newPrice = pendingKey = pendingIntent = "";
 		draftPrice = "0.00";
 		priceTarget = null;
@@ -276,8 +304,13 @@
 		sessionExpired = expired;
 		view = "login";
 		try {
-			const token = await fetchBootstrapCSRF();
-			if (version === epoch) csrfToken = token;
+			const bootstrap = await fetchBootstrapCSRF();
+			if (version === epoch) {
+				csrfToken = bootstrap.csrf_token;
+				sessionMaximum = bootstrap.session_limits;
+				absoluteSeconds = sessionMaximum.absolute_seconds;
+				inactivitySeconds = sessionMaximum.inactivity_seconds;
+			}
 		} catch {
 			if (version === epoch) pageError = "No se pudo preparar el acceso. Comprueba la conexión.";
 		}
@@ -502,8 +535,12 @@
 
 	async function submitLogin(event: SubmitEvent): Promise<void> {
 		event.preventDefault();
-		if (busy || csrfToken === "") return;
+		if (busy || csrfToken === "" || !sessionMaximum) return;
 		const version = epoch;
+		if (!absoluteChoices.includes(absoluteSeconds) || !idleChoices.includes(inactivitySeconds)) {
+			loginError = "Selecciona límites de sesión válidos.";
+			return;
+		}
 		const selector = credentialID.trim();
 		if (!/^[0-9a-f]{32}$/.test(selector)) {
 			loginError = "El identificador de acceso debe tener 32 caracteres hexadecimales.";
@@ -521,7 +558,11 @@
 				credentials: "same-origin",
 				cache: "no-store",
 				headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
-				body: JSON.stringify({ credential_id: selector, password }),
+				body: JSON.stringify({
+					credential_id: selector, password,
+					...(absoluteSeconds !== sessionMaximum.absolute_seconds || inactivitySeconds !== sessionMaximum.inactivity_seconds ?
+						{ session_limits: { absolute_seconds: absoluteSeconds, inactivity_seconds: inactivitySeconds } } : {}),
+				}),
 			});
 			if (version !== epoch) return;
 			password = "";
@@ -530,7 +571,11 @@
 				credentialsInvalid = true;
 				return;
 			}
-			if (response.status === 503) {
+			if (response.status === 400) {
+					loginError = "Los límites de sesión no son válidos. Revisa la duración seleccionada.";
+					return;
+				}
+				if (response.status === 503) {
 				loginError = "El acceso está temporalmente ocupado. Espera un momento e inténtalo de nuevo.";
 				return;
 			}
@@ -650,6 +695,27 @@
 						required
 						bind:value={password}
 					/>
+					{#if sessionMaximum}
+						<details class="session-limit-details">
+							<summary>Limitar la duración de esta sesión</summary>
+							<fieldset aria-describedby="session-limit-help" disabled={busy}>
+								<legend>Duración de la sesión</legend>
+								<p id="session-limit-help">Puedes reducir los límites permitidos por el servidor para este acceso. No cambia otras sesiones ni se guarda como preferencia.</p>
+								<label for="session-absolute">Duración máxima</label>
+								<select id="session-absolute" name="absolute_seconds" value={absoluteSeconds} onchange={selectAbsolute}>
+									{#each absoluteChoices as seconds}
+										<option value={seconds}>{durationLabel(seconds)}{seconds === sessionMaximum.absolute_seconds ? " (máximo permitido)" : ""}</option>
+									{/each}
+								</select>
+								<label for="session-idle">Cerrar tras inactividad</label>
+								<select id="session-idle" name="inactivity_seconds" bind:value={inactivitySeconds}>
+									{#each idleChoices as seconds}
+										<option value={seconds}>{durationLabel(seconds)}{seconds === sessionMaximum.inactivity_seconds ? " (máximo permitido)" : ""}</option>
+									{/each}
+								</select>
+							</fieldset>
+						</details>
+					{/if}
 					{#if loginError}
 						<p id="login-error" class="error-message" role="alert">{loginError}</p>
 					{/if}

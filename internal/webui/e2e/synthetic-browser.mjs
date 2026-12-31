@@ -88,6 +88,56 @@ async function fixtureLogin(fixture, credentialID, password) {
 	return { cookie, csrf: result.json.csrf_token };
 }
 
+async function qualifyShortSession(fixture, page, loginButton, context) {
+	const boot = await fixtureRequest(fixture, "/api/csrf");
+	assert.equal(boot.status, 200);
+	assert.deepEqual(boot.json.session_limits, { absolute_seconds: 28800, inactivity_seconds: 1800 });
+	for (const limits of [
+		null, {},
+		{ absolute_seconds: 28801, inactivity_seconds: 300 },
+		{ absolute_seconds: 3600, inactivity_seconds: 1801 },
+		{ absolute_seconds: 60, inactivity_seconds: 61 },
+		{ absolute_seconds: 0, inactivity_seconds: 0 },
+		{ absolute_seconds: 3600, inactivity_seconds: 300, shift_scope: "forged" },
+	]) {
+		const denied = await fixtureRequest(fixture, "/api/login", {
+			method: "POST", csrf: boot.json.csrf_token,
+			body: { credential_id: fixture.credential_id, password: fixture.password, session_limits: limits },
+		});
+		assert.equal(denied.status, 400, "malformed or extended limits rejected");
+		assert.equal(denied.headers["set-cookie"], undefined, "invalid limits may not issue a cookie");
+	}
+	const independent = await fixtureLogin(fixture, fixture.read_only_credential_id, fixture.read_only_password);
+	await page.getByText("Limitar la duración de esta sesión", { exact: true }).click();
+	await page.getByLabel("Duración máxima").selectOption("3600");
+	await page.getByLabel("Cerrar tras inactividad").selectOption("300");
+	await page.locator(".session-limit-details").screenshot({ path: path.join(screenshotDirectory, "session-limits-desktop.png") });
+	await page.setViewportSize({ width: 390, height: 844 });
+	assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
+	await page.locator(".session-limit-details").screenshot({ path: path.join(screenshotDirectory, "session-limits-mobile.png") });
+	await page.getByLabel("Contraseña").fill(fixture.password);
+	const issued = page.waitForResponse(response => new URL(response.url()).pathname === "/api/login" && response.status() === 200);
+	await loginButton.click();
+	const issuedResponse = await issued;
+	assert.match(await issuedResponse.headerValue("set-cookie"), /Max-Age=3600(?:;|$)/, "cookie cannot outlive chosen absolute deadline");
+	await page.getByRole("heading", { name: "Agua de jamaica" }).waitFor();
+	await page.locator("#new-product").fill("Borrador de sesión breve");
+	fixtureProcess.stdin.write("advance-five-minutes\n");
+	await page.getByText("La sesión terminó. Vuelve a iniciar sesión para consultar el catálogo.").waitFor({ timeout: 8000 });
+	assert.equal(await page.locator(".product-row, #new-product").count(), 0);
+	assert.equal(await page.evaluate(async () => (await fetch("/api/session", {cache:"no-store"})).status), 401);
+	assert.equal((await fixtureRequest(fixture, "/api/session", independent)).status, 200, "default session unaffected by another user's shorter lifetime");
+	await page.screenshot({ path: path.join(screenshotDirectory, "short-session-expired.png"), fullPage: true });
+	assert.equal((await fixtureRequest(fixture, "/api/logout", { ...independent, method: "POST" })).status, 204);
+	await page.setViewportSize({ width: 1440, height: 900 });
+	await page.getByText("Limitar la duración de esta sesión", { exact: true }).click();
+	assert.equal(await page.getByLabel("Duración máxima").inputValue(), "28800");
+	assert.equal(await page.getByLabel("Cerrar tras inactividad").inputValue(), "1800");
+	await page.getByText("Limitar la duración de esta sesión", { exact: true }).click();
+	await page.getByLabel("Identificador de acceso").fill(fixture.credential_id);
+	console.log("PASS: server maxima, malformed or extended limits denied, browser-selected shorter cookie and idle expiry, isolated default session preserved, defaults restored.");
+}
+
 async function qualifyOwnSessions(fixture, page) {
 	const sameActor = await fixtureLogin(fixture, fixture.credential_id, fixture.password);
 	const foreign = await fixtureLogin(fixture, fixture.read_only_credential_id, fixture.read_only_password);
@@ -288,6 +338,7 @@ async function main() {
 	}
 	if (rejectedStatus !== 401) throw new Error(`invalid synthetic credentials returned HTTP ${rejectedStatus}`);
 	await page.getByText("No se pudo iniciar sesión. Revisa el identificador y la contraseña.").waitFor({ state: "visible" });
+	await qualifyShortSession(fixture, page, loginButton, browserContext);
 	await page.getByLabel("Contraseña").fill(fixture.password);
 	await page.getByRole("button", { name: "Iniciar sesión" }).click();
 	await page.getByRole("heading", { name: "Catálogo" }).waitFor({ state: "visible" });
