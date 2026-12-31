@@ -554,11 +554,12 @@ async function main() {
 	await page.locator("#new-product-category").selectOption({ label: "Panadería" });
 	await page.getByLabel("Precio inicial (MXN)").fill("1.23");
 	await page.getByRole("button", { name: "Crear categoría" }).click();
-	await page.getByRole("heading", { name: "Borrador categoría independiente" }).waitFor();
+	await page.getByRole("button", { name: "Borrador categoría independiente" }).waitFor();
 	assert.equal(await page.locator("#new-product").inputValue(), "Producto independiente");
+	await page.locator("#new-category").fill("Segunda categoría pendiente");
 	await page.getByRole("button", { name: "Crear producto" }).click();
 	await page.getByRole("heading", { name: "Producto independiente" }).waitFor();
-	assert.equal(await page.locator("#new-category").inputValue(), "");
+	assert.equal(await page.locator("#new-category").inputValue(), "Segunda categoría pendiente");
 	console.log("PASS: category and product creation drafts are independent.");
 	assert.equal(await page.getByRole("heading", { name: "Agua de jamaica" }).isVisible(), false);
 	await page.getByRole("button", { name: "Todos los productos" }).click();
