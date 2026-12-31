@@ -589,3 +589,16 @@ ok   github.com/Leonisaurov/punto-de-venta/internal/owner  0.651s
 ```
 
 This test is synthetic-only. It does not establish remote invitee identity, cryptographic proof of physical presence, production owner-only product policy, one-time durable intent/replay state, device credential storage/revocation, or atomic invitation consumption + binding. Those remain explicit gates; the eventual durable operation must share one transaction for current authority revalidation, invitation consume, revocable binding and audit/outbox, then reconcile an unknown response by the same server-side operation ID.
+
+### Phase 1C.11C final hosted qualification (2026-12-31 UTC)
+
+Exact final code/workflow SHA `fd67d1305dc561789f7b05cc87fc1d436ae89d65` passed [application/race/Firefox run 52926393007](https://github.com/Leonisaurov/punto-de-venta/actions/runs/52926393007) 3/3 and [platform run 52926397520](https://github.com/Leonisaurov/punto-de-venta/actions/runs/52926397520) 5/5. Application run passed Svelte check/build, full Go tests (including actual Vault/SQLite owner approval fixture), race command below, Linux build/smoke, Windows amd64/386 cross-build, and trusted-CA Firefox E2E. Matrix passed dependency/license, frontend and full Go tests on Linux amd64 and hosted Windows amd64/386.
+
+```text
+$ go test -race -count=1 -timeout=90s ./internal/authentication ./internal/owner ./internal/enrollment
+ok   github.com/Leonisaurov/punto-de-venta/internal/authentication  4.559s
+ok   github.com/Leonisaurov/punto-de-venta/internal/owner  32.971s
+ok   github.com/Leonisaurov/punto-de-venta/internal/enrollment  1.019s
+```
+
+No actual enrollment HTTP route, browser UI, invitation consume, persistent device binding, durable owner mutation or production authority was added. Firefox qualification is cumulative preservation evidence, not proof of attended primary-computer approval.
