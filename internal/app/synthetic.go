@@ -310,11 +310,11 @@ func (application *Application) serveSynthetic(ctx context.Context, onReady func
 		if fixtureHooks.start != nil {
 			fixtureHooks.start(sessions)
 		}
-		reader, err := catalogservice.NewSessionReader(lease, sessions)
+		currency, err := money.NewCurrency("MXN", 2)
 		if err != nil {
 			return err
 		}
-		currency, err := money.NewCurrency("MXN", 2)
+		reader, err := catalogservice.NewSessionReader(lease, sessions, currency)
 		if err != nil {
 			return err
 		}
@@ -361,6 +361,7 @@ func seedSyntheticIdentity(ctx context.Context, vault *keycustody.Vault, actorID
 				authorization.PermissionOrdersRead,
 				authorization.PermissionOrdersDraftEdit,
 				authorization.PermissionOrdersTableAssign,
+				authorization.PermissionOrdersTableManage,
 			} {
 				if _, err := tx.ExecContext(ctx, `INSERT INTO role_permission_grants (role_id, permission_id) VALUES (?, ?)`, roleID, string(permission)); err != nil {
 					return err

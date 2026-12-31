@@ -739,3 +739,10 @@ p {
 .orders-alert { background: #fff0ed; color: #732518; }
 .orders-success { background: #e5f3e9; color: #174c37; }
 @media (max-width: 760px) { .orders-grid { grid-template-columns: minmax(0, 1fr); } .orders-head { align-items: stretch; } }
+
+.order-choices { min-inline-size: 0; margin: .2rem 0; padding: .6rem; border: 1px solid var(--line); border-radius: .35rem; }
+.order-choices legend { font-weight: 650; }
+.orders-card .order-choice { display:flex; min-block-size: 2.75rem; gap:.65rem; align-items:center; overflow-wrap:anywhere; }
+.orders-card .order-choice input { inline-size:1.25rem; block-size:1.25rem; min-height:0; flex:0 0 auto; accent-color:var(--ink); }
+.order-quote { padding:.7rem; background:#e4f2e9; border-radius:.35rem; overflow-wrap:anywhere; }
+.line-options { display:block; margin-block-start:.2rem; }

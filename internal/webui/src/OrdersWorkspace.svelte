@@ -1,130 +1,293 @@
 <script lang="ts">
-	import { onMount } from "svelte";
+	import { onDestroy } from "svelte";
 	import { clearPendingOrder, loadPendingOrder, savePendingOrder, type OrdersClientContext, type PendingOrder } from "./pending-orders";
 
-	type Product = { id: string; name: string; price: string; currency: string; active: boolean; version: string };
-	type Line = { id: string; product_name: string; quantity: number; unit_price_minor: string; line_total_minor: string; version: number };
-	type Account = { id: string; version: number; modality: string; table_id?: string; currency_code: string; currency_scale: number };
+	import { initialSelections, quoteLine, type OrderProduct as Product, type Selection } from "./order-quote";
+	type Line = { id: string; product_name: string; quantity: string; unit_price_minor: string; line_total_minor: string; version: string; applied_options: { group_name:string; option_name:string; price_delta_minor:string }[] };
+	type Account = { id: string; version: string; modality: string; table_id?: string; currency_code: string; currency_scale: number };
 	type AccountView = { account: Account; draft_lines: Line[]; total_minor: string; confirmed: boolean };
-	type Table = { id: string; name: string; status: string; version: number; open_accounts: number };
+	type Table = { id: string; name: string; status: string; version: string; open_accounts: number };
 	type Snapshot = { accounts: AccountView[]; tables: Table[] };
-	let { csrf, context, products, online }: { csrf: string; context: OrdersClientContext | null; products: Product[]; online: boolean } = $props();
+	let { csrf, context, permissions, products, online }: { csrf: string; context: OrdersClientContext | null; permissions: string[]; products: Product[]; online: boolean } = $props();
+	const draftPermission = "orders.draft.edit";
+	const tableAssignPermission = "orders.table.assign";
+	const tableManagePermission = "orders.table.manage";
+	function permits(operation: unknown): boolean {
+		switch (operation) {
+			case "account.open": case "account.modality.set":
+			case "order.draft_line.add": case "order.draft_line.update":
+				return permissions.includes(draftPermission);
+			case "account.table.assign": return permissions.includes(tableAssignPermission);
+			case "table.create": case "table.rename": case "table.archive":
+				return permissions.includes(tableManagePermission);
+			default: return false;
+		}
+	}
 	let snapshot = $state<Snapshot>({ accounts: [], tables: [] });
 	let selected = $state("");
 	let selectedProduct = $state("");
-	let quantity = $state("1");
+ let quantity = $state("1");
+ let selectedVersion = $state("");
+ let selections = $state<Selection[]>([]);
+ let preparedProduct = $derived(products.find(item=>item.id===selectedProduct && item.active && item.version===selectedVersion));
+ let quote = $derived(preparedProduct ? quoteLine(preparedProduct,selections,quantity) : null);
+ function chooseProduct(id:string):void {
+  const product=products.find(item=>item.id===id&&item.active);
+  selectedProduct=id;
+  selectedVersion=product?.version??"";
+  selections=product?initialSelections(product):[];
+ }
+ function toggleChoice(groupID:string,optionID:string,checked:boolean,max:number):void {
+  selections=selections.map(item=>{
+   if(item.group_id!==groupID)return item;
+   const next=item.option_ids.filter(id=>id!==optionID);
+   if(checked && next.length<max)next.push(optionID);
+   return {...item,option_ids:next};
+  });
+ }
+ function choiceChecked(groupID:string,optionID:string):boolean {
+  return selections.some(item=>item.group_id===groupID&&item.option_ids.includes(optionID));
+ }
+ function choiceFull(groupID:string,max:number):boolean {
+  return (selections.find(item=>item.group_id===groupID)?.option_ids.length??0)>=max;
+ }
 	let tableName = $state("");
 	let message = $state("");
 	let error = $state("");
 	let busy = $state(false);
-	let pending = $state<PendingOrder | null>(null);
+	let pending = $state.raw<PendingOrder | null>(null);
+	let storageReady = $state(false);
 	let blockedIdentity = $state(false);
-	let mounted = false;
+	let mounted = true;
+	let refreshRequested = false;
+	let lastSessionKey: string | null = null;
 	let selectedView = $derived(snapshot.accounts.find((item) => item.account.id === selected));
 	const esc = (value: string) => encodeURIComponent(value);
 
-	async function load(): Promise<void> {
-		if (!csrf || !online) return;
+	type Session = OrdersClientContext & { csrf: string };
+	function currentSession(): Session | null {
+		return mounted && online && csrf && context
+			? { actor_id: context.actor_id, installation_id: context.installation_id, csrf } : null;
+	}
+	function stillCurrent(session: Session): boolean {
+		const now = currentSession();
+		return !!now && now.csrf === session.csrf && now.actor_id === session.actor_id && now.installation_id === session.installation_id;
+	}
+	function owns(entry: PendingOrder, session: Session): boolean {
+		return entry.actor_id === session.actor_id && entry.installation_id === session.installation_id;
+	}
+	async function load(session = currentSession()): Promise<void> {
+		if (!session) return;
 		try {
-			const response = await fetch("/api/orders", { credentials: "same-origin", cache: "no-store", headers: { "X-CSRF-Token": csrf }, signal: AbortSignal.timeout(8000) });
+			const response = await fetch("/api/orders", { credentials: "same-origin", cache: "no-store", headers: { "X-CSRF-Token": session.csrf }, signal: AbortSignal.timeout(8000) });
 			if (!response.ok) throw new Error("No se pudo consultar cuentas y mesas.");
 			const body: unknown = await response.json();
+			if (!stillCurrent(session)) return;
 			if (!body || typeof body !== "object" || !Array.isArray((body as Snapshot).accounts) || !Array.isArray((body as Snapshot).tables)) throw new Error("Respuesta inválida.");
 			snapshot = body as Snapshot;
-			if (!selected && snapshot.accounts[0]) selected = snapshot.accounts[0].account.id;
-			error = "";
-		} catch (cause) { error = cause instanceof Error ? cause.message : "No se pudo actualizar."; }
+			if (!snapshot.accounts.some(item => item.account.id === selected)) selected = snapshot.accounts[0]?.account.id ?? "";
+		} catch (cause) { if (stillCurrent(session)) error = cause instanceof Error ? cause.message : "No se pudo actualizar."; }
 	}
 
-	async function reconcile(): Promise<boolean> {
-		if (!pending || !context || pending.actor_id !== context.actor_id || pending.installation_id !== context.installation_id) {
-			blockedIdentity = Boolean(pending);
-			return false;
-		}
-		blockedIdentity = false;
-		const response = await fetch("/api/orders/reconcile", { method: "POST", credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(8000), headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf }, body: JSON.stringify(pending.body) });
+	async function readPending(session: Session): Promise<PendingOrder | null> {
+		const entry = (await loadPendingOrder()) ?? null;
+		if (!stillCurrent(session)) return null;
+		pending = entry;
+		blockedIdentity = !!entry && !owns(entry, session);
+		storageReady = true;
+		return entry;
+	}
+
+	async function finish(entry: PendingOrder, session: Session, text: string): Promise<void> {
+		await clearPendingOrder(entry);
+		if (!stillCurrent(session)) return;
+		await readPending(session);
+		if (!stillCurrent(session)) return;
+		message = text;
+		await load(session);
+	}
+
+	async function reconcile(entry: PendingOrder, session: Session): Promise<boolean> {
+		if (!stillCurrent(session) || !owns(entry, session)) return false;
+		const response = await fetch("/api/orders/reconcile", { method: "POST", credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(8000), headers: { "Content-Type": "application/json", "X-CSRF-Token": session.csrf }, body: JSON.stringify(entry.body) });
 		if (!response.ok) return false;
 		const result = await response.json() as { confirmed?: boolean };
-		if (result.confirmed) { await clearPendingOrder(); pending = null; message = "Se recuperó el resultado confirmado."; await load(); return true; }
+		if (result.confirmed === true) { await finish(entry, session, "Se recuperó el resultado confirmado."); return true; }
 		return false;
 	}
 
-	async function handleKnownConflict(response: Response): Promise<never> {
-		let code = "";
-		try { const payload = await response.json() as { code?: string }; code = payload.code ?? ""; } catch { /* retain ambiguity */ }
-		if (["version_conflict", "invalid_command", "invalid_quantity", "not_found"].includes(code)) {
-			await clearPendingOrder(); pending = null;
-			throw new Error("El servidor confirmó que no aplicó este intento. Actualiza y prepara uno nuevo.");
+	async function dispatch(entry: PendingOrder, session: Session): Promise<void> {
+		if (!stillCurrent(session) || !owns(entry, session)) throw new Error("La sesión cambió. Se conserva la intención original.");
+		if (!permits(entry.body.operation)) throw new Error("No tienes permiso vigente para recuperar este cambio. La intención se conserva.");
+		let response: Response;
+		try {
+			response = await fetch("/api/orders/mutations", { method: "POST", credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(8000), headers: { "Content-Type": "application/json", "X-CSRF-Token": session.csrf }, body: JSON.stringify(entry.body) });
+		} catch { throw new Error("No llegó confirmación. La intención quedó guardada para reconciliarla."); }
+		if ([400, 404, 409].includes(response.status)) {
+			let code = "";
+			let rejection = "";
+			try {
+				const payload = await response.json() as { code?: string; message?: string };
+				code = payload.code ?? "";
+				rejection = typeof payload.message === "string" ? payload.message : "";
+			} catch { /* retain ambiguity */ }
+			if (["version_conflict", "invalid_command", "invalid_quantity", "not_found", "amount_overflow", "currency_mismatch", "choice_required", "invalid_choice", "already_confirmed", "version_exhausted", "insufficient_stock", "inventory_reserved"].includes(code)) {
+				await finish(entry, session, "");
+				throw new Error(rejection || "El servidor rechazó este intento. Actualiza y prepara uno nuevo.");
+			}
 		}
-		throw new Error("El resultado sigue incierto. Se conserva la misma clave para reconciliarla; no generes otro intento.");
+		if (!response.ok) throw new Error("El resultado sigue incierto. Se conserva la intención para reconciliarla.");
+		await finish(entry, session, "Cambio guardado.");
 	}
 
 	async function send(operation: string, fields: Record<string, unknown>): Promise<void> {
-		if (busy || !online || !csrf || !context) { error = "La sesión o la conexión no está lista."; return; }
+		const session = currentSession();
+		if (!permits(operation)) { error = "No tienes permiso para realizar este cambio."; return; }
+		if (busy || !session || !storageReady) { error = "La sesión, conexión o almacenamiento no está listo."; return; }
 		busy = true; error = ""; message = "";
 		try {
-			if (pending && (pending.actor_id !== context.actor_id || pending.installation_id !== context.installation_id)) { blockedIdentity = true; throw new Error("Hay una intención pendiente de otra identidad. Inicia esa misma identidad para reconciliarla."); }
-			if (pending) {
-				if (await reconcile()) return;
-				// A pending command is always retried with its original key and body.
-				const response = await fetch("/api/orders/mutations", { method: "POST", credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(8000), headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf }, body: JSON.stringify(pending.body) });
-				if (response.status === 409) await handleKnownConflict(response);
-				if (!response.ok) throw new Error("El resultado sigue incierto; conserva la intención y vuelve a conectar para reconciliarla.");
-				await clearPendingOrder(); pending = null; message = "Cambio guardado."; await load(); return;
+			// Re-read durable state even if another tab has changed it.
+			const existing = await readPending(session);
+			if (!stillCurrent(session)) return;
+			if (existing) throw new Error("Existe una intención pendiente. Recupérala antes de preparar otro cambio.");
+			if (!permits(operation)) throw new Error("No tienes permiso para realizar este cambio.");
+			const entry: PendingOrder = { actor_id: session.actor_id, installation_id: session.installation_id, body: { operation, idempotency_key: crypto.randomUUID(), ...fields } };
+			if (!await savePendingOrder(entry)) {
+				await readPending(session);
+				throw new Error("Otra pestaña guardó una intención. Recupérala antes de continuar.");
 			}
-			const body = { operation, idempotency_key: crypto.randomUUID(), ...fields };
-			const entry: PendingOrder = { actor_id: context.actor_id, installation_id: context.installation_id, body };
-			await savePendingOrder(entry); pending = entry;
-			const response = await fetch("/api/orders/mutations", { method: "POST", credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(8000), headers: { "Content-Type": "application/json", "X-CSRF-Token": csrf }, body: JSON.stringify(body) });
-			if (response.status === 409) await handleKnownConflict(response);
-			if (!response.ok) throw new Error("No llegó confirmación. La intención quedó guardada para reconciliarla.");
-			await clearPendingOrder(); pending = null; message = "Cambio guardado."; await load();
-		} catch (cause) { error = cause instanceof Error ? cause.message : "No se pudo completar el cambio."; }
-		finally { busy = false; }
+			if (!stillCurrent(session)) return;
+			pending = entry;
+			await dispatch(entry, session);
+		} catch (cause) { if (stillCurrent(session)) error = cause instanceof Error ? cause.message : "No se pudo completar el cambio."; }
+		finally { endBusy(); }
+	}
+
+	function endBusy(): void {
+		if (!mounted) return;
+		busy = false;
+		if (refreshRequested) {
+			refreshRequested = false;
+			queueMicrotask(() => { if (mounted) void recover(); });
+		}
+	}
+
+	async function recover(retry = false): Promise<void> {
+		const session = currentSession();
+		if (!session) return;
+		if (busy) { refreshRequested = true; return; }
+		busy = true; error = "";
+		try {
+			const entry = await readPending(session);
+			if (!stillCurrent(session)) return;
+			await load(session);
+			if (entry && owns(entry, session) && permits(entry.body.operation) && !await reconcile(entry, session) && retry && stillCurrent(session)) {
+				// Only the explicit recovery action can retry a persisted mutation.
+				await dispatch(entry, session);
+			}
+		} catch (cause) { if (stillCurrent(session)) error = cause instanceof Error ? cause.message : "No se pudo recuperar la intención."; }
+		finally { endBusy(); }
 	}
 
 	function openAccount(): void { void send("account.open", {}); }
-	function setModality(account: Account, modality: string): void { void send("account.modality.set", { account_id: account.id, expected_account_version: String(account.version), modality }); }
-	function assign(account: Account, tableID: string): void { void send("account.table.assign", { account_id: account.id, expected_account_version: String(account.version), table_id: tableID }); }
-	function createTable(): void { void send("table.create", { name: tableName }); tableName = ""; }
-	function addLine(account: Account): void {
-		const product = products.find((item) => item.id === selectedProduct && item.active);
-		if (!product || !/^[1-9]\d*$/.test(quantity)) { error = "Elige un producto activo y una cantidad positiva."; return; }
-		void send("order.draft_line.add", { account_id: account.id, expected_account_version: String(account.version), product_id: product.id, expected_product_version: product.version, quantity });
-	}
+	function setModality(account: Account, modality: string): void { void send("account.modality.set", { account_id: account.id, expected_account_version: account.version, modality }); }
+	function assign(account: Account, tableID: string): void { void send("account.table.assign", { account_id: account.id, expected_account_version: account.version, table_id: tableID }); }
+	function createTable(): void { if (!permits("table.create")) return; void send("table.create", { name: tableName }); tableName = ""; }
+ function addLine(account: Account): void {
+  const product=preparedProduct;
+  if(!product||!quote||product.currency!==account.currency_code||product.currency_scale!==account.currency_scale){
+   error="Selecciona de nuevo el producto y revisa sus opciones, cantidad y precio.";return;
+  }
+  // Explicit empty groups are intentional selections, never implicit defaults.
+  void send("order.draft_line.add", {account_id:account.id, expected_account_version:account.version, product_id:product.id, expected_product_version:selectedVersion, quantity, selections:selections.map(item=>({group_id:item.group_id,option_ids:[...item.option_ids]}))});
+ }
+
 	function editLine(account: Account, line: Line): void {
+		if (!permits("order.draft_line.update")) return;
 		const next = prompt(`Nueva cantidad para ${line.product_name}`, String(line.quantity));
 		if (next === null || !/^[1-9]\d*$/.test(next)) return;
-		void send("order.draft_line.update", { account_id: account.id, expected_account_version: String(account.version), line_id: line.id, expected_line_version: String(line.version), quantity: next });
+		void send("order.draft_line.update", { account_id: account.id, expected_account_version: account.version, line_id: line.id, expected_line_version: line.version, quantity: next });
 	}
 
-	onMount(() => { mounted = true; void (async () => { try { pending = (await loadPendingOrder()) ?? null; } catch { error = "El almacenamiento seguro del borrador no está disponible; no se enviarán cambios."; } await load(); if (pending) await reconcile(); })(); });
-	$effect(() => { if (mounted && csrf && context && online) { void load(); if (pending) void reconcile(); } });
+	onDestroy(() => { mounted = false; });
+	$effect(() => {
+		// Session identity and connectivity are reactive, but the async
+		// recovery must not subscribe to the pending/busy values it changes.
+		const session = currentSession();
+		const key = session ? JSON.stringify([session.actor_id, session.installation_id, session.csrf]) : null;
+		if (key === lastSessionKey) return;
+		lastSessionKey = key;
+		// A context change invalidates the displayed snapshot and readiness.
+		snapshot = { accounts: [], tables: [] };
+		selected = "";
+  chooseProduct("");
+		storageReady = false;
+		pending = null;
+		blockedIdentity = false;
+		if (session) queueMicrotask(() => { if (stillCurrent(session)) void recover(); });
+	});
+
 </script>
 
 <section class="orders-workspace" aria-labelledby="orders-title">
-	<div class="orders-head"><div><h2 id="orders-title">Cuentas y mesas</h2><p>Pedidos sintéticos · cambios sujetos a versión y permisos vigentes.</p></div><button type="button" class="secondary-button" onclick={() => load()} disabled={busy || !online}>Actualizar</button></div>
+	<div class="orders-head"><div><h2 id="orders-title">Cuentas y mesas</h2><p>Pedidos sintéticos · cambios sujetos a versión y permisos vigentes.</p></div><button type="button" class="secondary-button" onclick={() => recover()} disabled={busy || !online}>Actualizar</button></div>
 	{#if !online}<p class="orders-alert" role="status">Sin conexión: las mutaciones están deshabilitadas.</p>{/if}
 	{#if blockedIdentity}<p class="orders-alert" role="alert">Existe una intención pendiente de otra identidad. No se muestra ni reenvía con esta sesión.</p>{/if}
+	{#if pending && !blockedIdentity}<p class="orders-alert" role="status">Hay un cambio pendiente de confirmación. {#if permits(pending.body.operation)}<button type="button" class="secondary-button" onclick={() => recover(true)} disabled={busy || !online}>Recuperar o reintentar</button>{:else}No tienes permiso vigente para recuperarlo. Se conserva sin reenviar.{/if}</p>{/if}
 	{#if error}<p class="orders-alert" role="alert">{error}</p>{/if}{#if message}<p class="orders-success" role="status">{message}</p>{/if}
 	<div class="orders-grid">
 		<section class="orders-card" aria-labelledby="accounts-heading"><h3 id="accounts-heading">Cuentas abiertas</h3>
-			<button class="primary-button" type="button" onclick={openAccount} disabled={busy || !online || blockedIdentity}>Abrir cuenta</button>
+			{#if !permissions.includes(draftPermission)}<p>Solo puedes consultar las cuentas; no tienes permiso para editarlas.</p>{/if}
+			{#if !permissions.includes(tableAssignPermission)}<p>No tienes permiso para asignar mesas.</p>{/if}
+			<button class="primary-button" type="button" onclick={openAccount} disabled={!permits("account.open") || busy || !online || blockedIdentity || !storageReady || !!pending}>Abrir cuenta</button>
 			{#if snapshot.accounts.length === 0}<p>No hay cuentas abiertas.</p>{:else}<label for="account-select">Cuenta seleccionada</label><select id="account-select" bind:value={selected}>{#each snapshot.accounts as row (row.account.id)}<option value={row.account.id}>Cuenta {row.account.id.slice(0, 8)} · {row.draft_lines.length} líneas</option>{/each}</select>{/if}
 		{#if selectedView}
 				<div class="orders-account"><p><strong>Modalidad:</strong> {selectedView.account.modality} · <strong>Total:</strong> {selectedView.account.currency_code} {minorDecimal(selectedView.total_minor, selectedView.account.currency_scale)}</p>
-					<label for="modality">Modalidad</label><select id="modality" value={selectedView.account.modality === "unassigned" ? "dine_in" : selectedView.account.modality} onchange={(event) => setModality(selectedView.account, (event.currentTarget as HTMLSelectElement).value)} disabled={busy || !online || blockedIdentity}><option value="dine_in">En mesa</option><option value="takeaway">Para llevar</option><option value="counter">Mostrador</option><option value="delivery">Entrega</option><option value="preorder">Preorden</option></select>
-					<label for="table-select">Mesa</label><select id="table-select" value={selectedView.account.table_id ?? ""} onchange={(event) => assign(selectedView.account, (event.currentTarget as HTMLSelectElement).value)} disabled={busy || !online || blockedIdentity}><option value="">Sin mesa</option>{#each snapshot.tables.filter((table) => table.status === "active") as table (table.id)}<option value={table.id}>{table.name} · {table.open_accounts} cuentas</option>{/each}</select>
-					<ul class="order-lines">{#each selectedView.draft_lines as line (line.id)}<li><span>{line.quantity} × {line.product_name} · {selectedView.account.currency_code} {minorDecimal(line.line_total_minor, selectedView.account.currency_scale)}</span><button type="button" class="secondary-button" onclick={() => editLine(selectedView.account, line)} disabled={busy || !online || blockedIdentity}>Editar cantidad</button></li>{/each}</ul>
-					{#if !selectedView.confirmed}<form onsubmit={(event) => { event.preventDefault(); addLine(selectedView.account); }}><label for="product-select">Producto</label><select id="product-select" bind:value={selectedProduct} required><option value="">Seleccionar producto</option>{#each products.filter((product) => product.active) as product (product.id)}<option value={product.id}>{product.name} · {product.currency} {product.price}</option>{/each}</select><label for="quantity">Cantidad</label><input id="quantity" inputmode="numeric" pattern="[1-9][0-9]*" bind:value={quantity} required /><button type="submit" class="primary-button" disabled={busy || !online || blockedIdentity}>Añadir línea</button></form>{:else}<p>Cuenta confirmada: las líneas están bloqueadas.</p>{/if}
+					<label for="modality">Modalidad</label><select id="modality" value={selectedView.account.modality} onchange={(event) => setModality(selectedView.account, (event.currentTarget as HTMLSelectElement).value)} disabled={!permits("account.modality.set") || busy || !online || blockedIdentity || !storageReady || !!pending}><option value="unassigned" disabled>Sin asignar</option><option value="dine_in">En mesa</option><option value="takeaway">Para llevar</option><option value="counter">Mostrador</option><option value="delivery">Entrega</option><option value="preorder">Preorden</option></select>
+					<label for="table-select">Mesa</label><select id="table-select" value={selectedView.account.table_id ?? ""} onchange={(event) => assign(selectedView.account, (event.currentTarget as HTMLSelectElement).value)} disabled={!permits("account.table.assign") || busy || !online || blockedIdentity || !storageReady || !!pending}><option value="">Sin mesa</option>{#each snapshot.tables.filter((table) => table.status === "active") as table (table.id)}<option value={table.id}>{table.name} · {table.open_accounts} cuentas</option>{/each}</select>
+					<ul class="order-lines">{#each selectedView.draft_lines as line (line.id)}<li><span>{line.quantity} × {line.product_name} · {selectedView.account.currency_code} {minorDecimal(line.line_total_minor, selectedView.account.currency_scale)}{#if line.applied_options?.length}<small class="line-options">{line.applied_options.map(option=>option.option_name).join(" · ")}</small>{/if}</span><button type="button" class="secondary-button" onclick={() => editLine(selectedView.account, line)} disabled={!permits("order.draft_line.update") || busy || !online || blockedIdentity || !storageReady || !!pending}>Editar cantidad</button></li>{/each}</ul>
+					{#if !selectedView.confirmed && permissions.includes(draftPermission)}
+     <form aria-label="Añadir producto a cuenta" onsubmit={(event) => { event.preventDefault(); addLine(selectedView.account); }}>
+      <label for="product-select">Producto</label>
+      <select id="product-select" name="product" value={selectedProduct} onchange={(event)=>chooseProduct(event.currentTarget.value)} required>
+       <option value="">Seleccionar producto</option>
+       {#each products.filter((product) => product.active) as product (product.id)}
+       <option value={product.id}>{product.name} · {product.currency} {product.price}{product.choice_groups.length?" (base)":""}</option>
+       {/each}
+      </select>
+      {#if selectedProduct && !preparedProduct}
+       <p>El catálogo cambió. Revisa la nueva versión antes de añadir.</p>
+       <button type="button" class="secondary-button" onclick={()=>chooseProduct(selectedProduct)}>Actualizar selección</button>
+      {/if}
+      {#if preparedProduct}
+       {#each preparedProduct.choice_groups as group (group.id)}
+        <fieldset class="order-choices">
+         <legend>{group.name} · {group.min_selections}–{group.max_selections} opciones</legend>
+         {#each group.options as option (option.id)}
+          <label class="order-choice">
+           <input type="checkbox" name={"choice-"+group.id} value={option.id} checked={choiceChecked(group.id,option.id)}
+            disabled={busy||!online||(!choiceChecked(group.id,option.id)&&choiceFull(group.id,group.max_selections))}
+            onchange={(event)=>toggleChoice(group.id,option.id,event.currentTarget.checked,group.max_selections)} />
+           <span>{option.name} · {preparedProduct.currency} {option.price_delta_minor.startsWith("-")?"":"+"}{minorDecimal(option.price_delta_minor,preparedProduct.currency_scale)}</span>
+          </label>
+         {/each}
+        </fieldset>
+       {/each}
+      {/if}
+      <label for="quantity">Cantidad</label><input id="quantity" name="quantity" maxlength="19" inputmode="numeric" pattern="[1-9][0-9]*" bind:value={quantity} required />
+      {#if preparedProduct && quote}
+       <p class="order-quote" role="status">Precio unitario: {preparedProduct.currency} {minorDecimal(quote.unit,preparedProduct.currency_scale)} · <strong>Total de la línea: {preparedProduct.currency} {minorDecimal(quote.total,preparedProduct.currency_scale)}</strong></p>
+      {:else if preparedProduct}<p>Completa las opciones y una cantidad válida para ver el precio.</p>{/if}
+      <button type="submit" class="primary-button" disabled={busy || !online || blockedIdentity || !storageReady || !!pending}>Añadir línea</button>
+     </form>{:else if selectedView.confirmed}<p>Cuenta confirmada: las líneas están bloqueadas.</p>{/if}
 				</div>
 			{/if}
 		</section>
-		<section class="orders-card" aria-labelledby="tables-heading"><h3 id="tables-heading">Mesas</h3><form onsubmit={(event) => { event.preventDefault(); createTable(); }}><label for="new-table">Nombre de mesa</label><input id="new-table" bind:value={tableName} maxlength="80" required /><button class="secondary-button" type="submit" disabled={busy || !online || blockedIdentity}>Crear mesa</button></form><ul class="order-lines">{#each snapshot.tables as table (table.id)}<li><span>{table.name} · {table.status} · {table.open_accounts} cuentas</span>{#if table.status === "active" && table.open_accounts === 0}<button class="secondary-button" type="button" onclick={() => void send("table.archive", { table_id: table.id, expected_account_version: String(table.version) })} disabled={busy || !online || blockedIdentity}>Archivar</button>{/if}</li>{/each}</ul></section>
+		<section class="orders-card" aria-labelledby="tables-heading"><h3 id="tables-heading">Mesas</h3>{#if permissions.includes(tableManagePermission)}<form onsubmit={(event) => { event.preventDefault(); createTable(); }}><label for="new-table">Nombre de mesa</label><input id="new-table" bind:value={tableName} maxlength="80" required /><button class="secondary-button" type="submit" disabled={busy || !online || blockedIdentity || !storageReady || !!pending}>Crear mesa</button></form>{:else}<p>Solo puedes consultar las mesas; no tienes permiso para administrarlas.</p>{/if}<ul class="order-lines">{#each snapshot.tables as table (table.id)}<li><span>{table.name} · {table.status} · {table.open_accounts} cuentas</span>{#if permissions.includes(tableManagePermission) && table.status === "active" && table.open_accounts === 0}<button class="secondary-button" type="button" onclick={() => void send("table.archive", { table_id: table.id, expected_account_version: table.version })} disabled={busy || !online || blockedIdentity || !storageReady || !!pending}>Archivar</button>{/if}</li>{/each}</ul></section>
 	</div>
 	<p class="synthetic-notice">Datos ficticios y temporales. No introduzcas datos reales. Las cuentas aún no envían a cocina ni procesan pagos.</p>
 </section>
 
 <script module lang="ts">
-	function minorDecimal(value: string, scale: number): string { const digits = value.replace(/^-/, ""); const padded = digits.padStart(scale + 1, "0"); return `${value.startsWith("-") ? "−" : ""}${padded.slice(0, -scale)}.${scale ? padded.slice(-scale) : ""}`; }
+	function minorDecimal(value: string, scale: number): string { const digits = value.replace(/^-/, ""); if (scale === 0) return (value.startsWith("-") ? "−" : "") + digits; const padded = digits.padStart(scale + 1, "0"); return `${value.startsWith("-") ? "−" : ""}${padded.slice(0, -scale)}.${scale ? padded.slice(-scale) : ""}`; }
 </script>

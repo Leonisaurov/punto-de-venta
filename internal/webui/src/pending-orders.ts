@@ -31,10 +31,60 @@ export function loadPendingOrder(): Promise<PendingOrder | undefined> {
 	return transaction("readonly", store => store.get("order")) as Promise<PendingOrder | undefined>;
 }
 
-export async function savePendingOrder(value: PendingOrder): Promise<void> {
-	await transaction("readwrite", store => store.put(value, "order"));
+// One durable outstanding intent per origin. The read and conditional
+// write/delete share a readwrite transaction, so concurrent tabs cannot
+// overwrite another intent or clear a newer one with an old response.
+async function changePendingOrder(
+	update: (current: PendingOrder | undefined, store: IDBObjectStore) => boolean,
+ slot = "order",
+): Promise<boolean> {
+	const database = await openDatabase();
+	return new Promise((resolve, reject) => {
+		const tx = database.transaction(storeName, "readwrite");
+		const store = tx.objectStore(storeName);
+		const request = store.get(slot);
+		let changed = false;
+		request.onsuccess = () => {
+			try { changed = update(request.result as PendingOrder | undefined, store); }
+			catch (error) { tx.abort(); reject(error); }
+		};
+		tx.oncomplete = () => { database.close(); resolve(changed); };
+		tx.onabort = tx.onerror = () => { database.close(); reject(tx.error ?? new Error("IndexedDB transaction failed")); };
+	});
 }
 
-export async function clearPendingOrder(): Promise<void> {
-	await transaction("readwrite", store => store.delete("order"));
+export function savePendingOrder(value: PendingOrder): Promise<boolean> {
+	return changePendingOrder((current, store) => {
+		if (current !== undefined) return false;
+		store.add(value, "order");
+		return true;
+	});
+}
+
+export function clearPendingOrder(expected: PendingOrder): Promise<boolean> {
+	return changePendingOrder((current, store) => {
+		if (!current || current.actor_id !== expected.actor_id ||
+			current.installation_id !== expected.installation_id ||
+			current.body.idempotency_key !== expected.body.idempotency_key) return false;
+		store.delete("order");
+		return true;
+	});
+}
+
+// Distinct slot: a catalog intent cannot replace an account intent, or vice versa.
+export function loadPendingCatalog(): Promise<PendingOrder | undefined> {
+ return transaction("readonly", store => store.get("catalog")) as Promise<PendingOrder | undefined>;
+}
+export function savePendingCatalog(value: PendingOrder): Promise<boolean> {
+ return changePendingOrder((current, store) => {
+  if (current !== undefined) return false;
+  store.add(value, "catalog"); return true;
+ }, "catalog");
+}
+export function clearPendingCatalog(expected: PendingOrder): Promise<boolean> {
+ return changePendingOrder((current, store) => {
+  if (!current || current.actor_id !== expected.actor_id || current.installation_id !== expected.installation_id ||
+   current.body.idempotency_key !== expected.body.idempotency_key) return false;
+  store.delete("catalog"); return true;
+ }, "catalog");
 }

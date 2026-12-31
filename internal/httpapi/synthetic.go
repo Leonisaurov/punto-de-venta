@@ -82,13 +82,30 @@ type categoryResponse struct {
 }
 
 type productResponse struct {
-	ID         string `json:"id"`
-	Name       string `json:"name"`
-	CategoryID string `json:"category_id"`
-	Price      string `json:"price"`
-	Currency   string `json:"currency"`
-	Active     bool   `json:"active"`
-	Version    string `json:"version"`
+	ID            string                     `json:"id"`
+	Name          string                     `json:"name"`
+	CategoryID    string                     `json:"category_id"`
+	Price         string                     `json:"price"`
+	PriceMinor    string                     `json:"price_minor"`
+	Currency      string                     `json:"currency"`
+	CurrencyScale uint8                      `json:"currency_scale"`
+	Active        bool                       `json:"active"`
+	Version       string                     `json:"version"`
+	ChoiceGroups  []orderChoiceGroupResponse `json:"choice_groups"`
+}
+
+type orderChoiceGroupResponse struct {
+	ID            string                      `json:"id"`
+	Name          string                      `json:"name"`
+	MinSelections int                         `json:"min_selections"`
+	MaxSelections int                         `json:"max_selections"`
+	Options       []orderChoiceOptionResponse `json:"options"`
+}
+type orderChoiceOptionResponse struct {
+	ID              string `json:"id"`
+	Name            string `json:"name"`
+	PriceDeltaMinor string `json:"price_delta_minor"`
+	Default         bool   `json:"default"`
 }
 
 type mutationRequest struct {
@@ -151,6 +168,7 @@ func NewSyntheticHandler(config SyntheticConfig) (http.Handler, error) {
 	mux.HandleFunc("POST /api/logout", handler.logout)
 	mux.HandleFunc("GET /api/catalog", handler.readCatalog)
 	mux.HandleFunc("POST /api/catalog/mutations", handler.mutateCatalog)
+	mux.HandleFunc("POST /api/catalog/reconcile", handler.reconcileCatalog)
 	mux.HandleFunc("GET /api/orders", handler.readOrders)
 	mux.HandleFunc("POST /api/orders/mutations", handler.mutateOrders)
 	mux.HandleFunc("POST /api/orders/reconcile", handler.reconcileOrders)
@@ -510,15 +528,29 @@ func (handler *syntheticHandler) readCatalog(w http.ResponseWriter, request *htt
 	for _, category := range data.Categories {
 		response.Categories = append(response.Categories, categoryResponse{ID: category.ID.String(), Name: category.Name, Active: category.IsActive, Version: strconv.FormatInt(category.Version, 10)})
 	}
+	// Choice rules and product revision originate in the same catalog read.
+	// Explicit decimal strings preserve exact cents even beyond JS Number.
+	groupsByProduct := make(map[string][]orderChoiceGroupResponse)
+	for _, group := range data.ChoiceGroups {
+		mapped := orderChoiceGroupResponse{ID: group.ID.String(), Name: group.Name, MinSelections: group.MinSelections, MaxSelections: group.MaxSelections, Options: make([]orderChoiceOptionResponse, 0, len(group.Options))}
+		for _, option := range group.Options {
+			mapped.Options = append(mapped.Options, orderChoiceOptionResponse{ID: option.ID.String(), Name: option.Name, PriceDeltaMinor: strconv.FormatInt(option.PriceDeltaMinor, 10), Default: option.IsDefault})
+		}
+		groupsByProduct[group.ProductID.String()] = append(groupsByProduct[group.ProductID.String()], mapped)
+	}
 	for _, product := range data.Products {
 		price, err := formatMoney(product.BasePrice)
 		if err != nil {
 			http.Error(w, "No se pudo cargar el catálogo.", http.StatusServiceUnavailable)
 			return
 		}
+		groups := groupsByProduct[product.ID.String()]
+		if groups == nil {
+			groups = make([]orderChoiceGroupResponse, 0)
+		}
 		response.Products = append(response.Products, productResponse{
 			ID: product.ID.String(), Name: product.Name, CategoryID: product.CategoryID.String(),
-			Price: price, Currency: product.BasePrice.Currency().Code(), Active: product.IsActive, Version: strconv.FormatInt(product.Version, 10),
+			Price: price, PriceMinor: strconv.FormatInt(product.BasePrice.MinorUnits(), 10), Currency: product.BasePrice.Currency().Code(), CurrencyScale: product.BasePrice.Currency().Scale(), Active: product.IsActive, Version: strconv.FormatInt(product.Version, 10), ChoiceGroups: groups,
 		})
 	}
 	writeSyntheticJSON(w, http.StatusOK, response)
@@ -534,17 +566,20 @@ func (handler *syntheticHandler) readOrders(w http.ResponseWriter, request *http
 		http.Error(w, "La sesión no está activa.", http.StatusUnauthorized)
 		return
 	}
-	accounts, err := handler.orders.ListOpenAccounts(request.Context(), token)
+	// Reject a stale client session header before returning another session's data.
+	if request.Header.Get("X-CSRF-Token") != "" {
+		expected, err := handler.sessions.SessionCSRFToken(token)
+		if err != nil || !handler.verifyCSRFHeader(request, expected) {
+			http.Error(w, "La sesión cambió.", http.StatusUnauthorized)
+			return
+		}
+	}
+	snapshot, err := handler.orders.ReadWorkspace(request.Context(), token)
 	if err != nil {
 		handler.writeOrderError(w, request, err)
 		return
 	}
-	tables, err := handler.orders.ListTables(request.Context(), token)
-	if err != nil {
-		handler.writeOrderError(w, request, err)
-		return
-	}
-	writeSyntheticJSON(w, http.StatusOK, map[string]any{"accounts": accounts, "tables": tables})
+	writeOrdersJSON(w, snapshot)
 }
 
 func (handler *syntheticHandler) mutateOrders(w http.ResponseWriter, request *http.Request) {
@@ -644,7 +679,7 @@ func (handler *syntheticHandler) mutateOrders(w http.ResponseWriter, request *ht
 		handler.writeOrderError(w, request, err)
 		return
 	}
-	writeSyntheticJSON(w, http.StatusOK, result)
+	writeOrdersJSON(w, result)
 }
 
 func (handler *syntheticHandler) reconcileOrders(w http.ResponseWriter, request *http.Request) {
@@ -703,7 +738,7 @@ func (handler *syntheticHandler) reconcileOrders(w http.ResponseWriter, request 
 		handler.writeOrderError(w, request, err)
 		return
 	}
-	writeSyntheticJSON(w, http.StatusOK, result)
+	writeOrdersJSON(w, result)
 }
 
 func (handler *syntheticHandler) validateOrderCSRF(w http.ResponseWriter, request *http.Request, token authentication.SessionToken) bool {
@@ -737,6 +772,26 @@ func (handler *syntheticHandler) writeOrderError(w http.ResponseWriter, request 
 		status, code, message = http.StatusNotFound, "not_found", "No se encontró el registro."
 	case errors.Is(err, orderservice.ErrInvalidQuantity):
 		status, code, message = http.StatusBadRequest, "invalid_quantity", "La cantidad debe ser positiva."
+	// These typed domain rejections are returned before commit (or after
+	// rollback). An exact already-committed command replays before apply.
+	case errors.Is(err, orderservice.ErrInvalidCommand):
+		status, code, message = http.StatusBadRequest, "invalid_command", "Revisa los datos de la operación."
+	case errors.Is(err, orderservice.ErrAmountOverflow):
+		status, code, message = http.StatusBadRequest, "amount_overflow", "El importe supera el máximo admitido. Reduce la cantidad."
+	case errors.Is(err, orderservice.ErrCurrencyMismatch):
+		status, code, message = http.StatusBadRequest, "currency_mismatch", "La moneda del producto no coincide con la cuenta."
+	case errors.Is(err, orderservice.ErrChoiceRequired):
+		status, code, message = http.StatusBadRequest, "choice_required", "Falta una opción obligatoria."
+	case errors.Is(err, orderservice.ErrInvalidChoice):
+		status, code, message = http.StatusBadRequest, "invalid_choice", "Revisa las opciones vigentes del producto."
+	case errors.Is(err, orderservice.ErrAlreadyConfirmed):
+		status, code, message = http.StatusConflict, "already_confirmed", "La cuenta ya está confirmada."
+	case errors.Is(err, orderservice.ErrVersionExhausted):
+		status, code, message = http.StatusConflict, "version_exhausted", "El registro alcanzó el máximo de versiones."
+	case errors.Is(err, orderservice.ErrInsufficientStock):
+		status, code, message = http.StatusConflict, "insufficient_stock", "No hay suficientes existencias disponibles."
+	case errors.Is(err, orderservice.ErrInventoryReserved):
+		status, code, message = http.StatusConflict, "inventory_reserved", "Existen unidades reservadas."
 	case err == nil:
 		status, code, message = http.StatusInternalServerError, "internal", "No se pudo procesar la operación."
 	case request.Context().Err() != nil:
@@ -760,6 +815,12 @@ func jsonContentType(request *http.Request) bool {
 }
 
 func (handler *syntheticHandler) mutateCatalog(w http.ResponseWriter, request *http.Request) {
+	handler.catalogCommand(w, request, false)
+}
+func (handler *syntheticHandler) reconcileCatalog(w http.ResponseWriter, request *http.Request) {
+	handler.catalogCommand(w, request, true)
+}
+func (handler *syntheticHandler) catalogCommand(w http.ResponseWriter, request *http.Request, reconcile bool) {
 	if !handler.verifyOrigin(request) {
 		http.Error(w, "solicitud no permitida", http.StatusForbidden)
 		return
@@ -820,10 +881,28 @@ func (handler *syntheticHandler) mutateCatalog(w http.ResponseWriter, request *h
 		handler.writeSessionError(w, request, err)
 		return
 	}
-	result, err := handler.catalog.Mutate(request.Context(), token, catalogservice.SessionCommand{Operation: input.Operation, Key: input.Key, ID: input.ID, ExpectedVersion: expected, Name: input.Name, CategoryID: input.CategoryID, PriceMinor: minor, CurrencyCode: input.CurrencyCode, CurrencyScale: input.CurrencyScale})
+	command := catalogservice.SessionCommand{Operation: input.Operation, Key: input.Key, ID: input.ID, ExpectedVersion: expected, Name: input.Name, CategoryID: input.CategoryID, PriceMinor: minor, CurrencyCode: input.CurrencyCode, CurrencyScale: input.CurrencyScale, PriceOmitted: input.PriceMinor == ""}
+	if reconcile {
+		result, err := handler.catalog.Reconcile(request.Context(), token, command)
+		if err != nil {
+			switch {
+			case errors.Is(err, authentication.ErrSessionInvalid):
+				handler.writeSessionError(w, request, err)
+			case errors.Is(err, catalogservice.ErrForbidden):
+				http.Error(w, "No tienes permiso para consultar este cambio.", http.StatusForbidden)
+			default:
+				http.Error(w, "No se pudo confirmar el cambio.", http.StatusServiceUnavailable)
+			}
+			return
+		}
+		writeSyntheticJSON(w, http.StatusOK, map[string]bool{"confirmed": result.State == catalogservice.ReconciliationConfirmed})
+		return
+	}
+	result, err := handler.catalog.Mutate(request.Context(), token, command)
 	if err != nil {
-		status := http.StatusBadRequest
+		status := http.StatusServiceUnavailable
 		message := "No se pudo guardar el cambio."
+		definitive := false
 		switch {
 		case errors.Is(err, authentication.ErrSessionInvalid):
 			status = http.StatusUnauthorized
@@ -833,15 +912,25 @@ func (handler *syntheticHandler) mutateCatalog(w http.ResponseWriter, request *h
 			message = "No tienes permiso para realizar este cambio."
 		case errors.Is(err, catalogservice.ErrVersionConflict):
 			status = http.StatusConflict
+			definitive = true
 			message = "El registro cambió. Actualiza el catálogo e inténtalo de nuevo."
 		case errors.Is(err, catalogservice.ErrDuplicateName):
 			status = http.StatusConflict
+			definitive = true
 			message = "Ya existe un registro activo con ese nombre."
 		case errors.Is(err, catalogservice.ErrIdempotencyConflict):
 			status = http.StatusConflict
 			message = "La clave de operación ya se usó para otro cambio."
+		case errors.Is(err, catalogservice.ErrMissingPrice):
+			status, definitive = http.StatusBadRequest, true
+			message = "Indica el precio inicial explícitamente; cero es válido."
+		case errors.Is(err, catalogservice.ErrInvalidCommand), errors.Is(err, catalogservice.ErrInvalidName), errors.Is(err, catalogservice.ErrInvalidPrice), errors.Is(err, catalogservice.ErrInvalidState), errors.Is(err, catalogservice.ErrNotFound), errors.Is(err, catalogservice.ErrVersionExhausted), errors.Is(err, catalogservice.ErrCurrencyMismatch):
+			status, definitive = http.StatusBadRequest, true
 		case request.Context().Err() != nil:
 			return
+		}
+		if definitive {
+			w.Header().Set("X-PVD-Catalog-Rejected", "1")
 		}
 		http.Error(w, message, status)
 		return

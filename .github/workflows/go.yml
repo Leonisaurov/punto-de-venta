@@ -171,6 +171,24 @@ jobs:
           PVD_E2E_SCREENSHOTS: ${{ runner.temp }}/pvd-synthetic-browser-screenshots
           PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/playwright-browsers
         run: node e2e/synthetic-browser.mjs
+      - name: Run independent trusted Firefox regressions
+        working-directory: internal/webui
+        env:
+          PVD_SYNTHETIC_FIXTURE_BINARY: ${{ runner.temp }}/pvd-synthetic-browser-fixture
+          PVD_E2E_SCREENSHOTS: ${{ runner.temp }}/pvd-synthetic-browser-screenshots
+          PLAYWRIGHT_BROWSERS_PATH: ${{ runner.temp }}/playwright-browsers
+        run: |
+          set -euo pipefail
+          for script in \
+            independent-catalog-recovery.mjs \
+            independent-catalog-price-presence.mjs \
+            independent-catalog-currency.mjs \
+            independent-order-rejection.mjs \
+            independent-order-permissions.mjs; do
+            export PVD_E2E_SCREENSHOTS="$RUNNER_TEMP/pvd-synthetic-browser-screenshots/${script%.mjs}"
+            echo "Running $script"
+            node "e2e/$script"
+          done
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:

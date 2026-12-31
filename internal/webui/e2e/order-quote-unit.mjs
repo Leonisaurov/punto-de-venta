@@ -1,0 +1,14 @@
+import assert from "node:assert/strict";
+import { initialSelections, quoteLine } from "../src/order-quote.ts";
+const product={id:"p",name:"synthetic",price:"0.00",price_minor:"0",currency:"MXN",currency_scale:2,active:true,version:"1",choice_groups:[]};
+assert.deepEqual(quoteLine(product,[],"9007199254740993"),{unit:"0",total:"0"});
+assert.equal(quoteLine({...product,price_minor:"1"},[],"9007199254740993").total,"9007199254740993");
+assert.equal(quoteLine({...product,price_minor:"9223372036854775807"},[],"2"),null);
+assert.equal(quoteLine(product,[],"9223372036854775808"),null);
+const configured={...product,price_minor:"4200",choice_groups:[{id:"g",name:"synthetic",min_selections:0,max_selections:1,options:[{id:"plus",name:"extra",price_delta_minor:"500",default:true},{id:"minus",name:"discount",price_delta_minor:"-4300",default:false}]}]};
+assert.deepEqual(quoteLine(configured,initialSelections(configured),"1"),{unit:"4700",total:"4700"});
+assert.deepEqual(quoteLine(configured,[{group_id:"g",option_ids:[]}],"1"),{unit:"4200",total:"4200"});
+assert.equal(quoteLine(configured,[{group_id:"g",option_ids:["minus"]}],"1"),null);
+assert.equal(quoteLine(configured,[{group_id:"g",option_ids:["plus","minus"]}],"1"),null);
+assert.equal(quoteLine(configured,[],"1"),null);
+console.log("PASS exact BigInt quotes, zero, >2^53, overflow, explicit empty, paid default, invalid discount and selections.");

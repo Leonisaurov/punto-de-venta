@@ -99,7 +99,7 @@ func TestSessionReaderUsesLeaseTransactionAndCurrentCatalogPermission(t *testing
 		if err != nil {
 			return err
 		}
-		reader, err := NewSessionReader(lease, sessions)
+		reader, err := NewSessionReader(lease, sessions, mustCurrency(t, "MXN", 2))
 		if err != nil {
 			return err
 		}
@@ -175,6 +175,39 @@ func TestSessionReaderUsesLeaseTransactionAndCurrentCatalogPermission(t *testing
 		if _, err := reader.Mutate(ctx, token, SessionCommand{Operation: "category.archive", Key: "category-intent-4", ID: createdResult.ID, ExpectedVersion: version}); err != nil {
 			return err
 		}
+		// Browser-controlled currency/scale cannot override the configured catalog
+		// currency. Every rejected create leaves all durable records intact and
+		// no confirmed idempotency result.
+		currencyBefore, err := sessionMutationRecordCounts(ctx, lease)
+		if err != nil {
+			return err
+		}
+		for _, bad := range []SessionCommand{
+			{Operation: "product.create", Key: "wrong-code", Name: "Foreign fixture", CategoryID: categoryID.String(), PriceMinor: 100, CurrencyCode: "USD", CurrencyScale: 2},
+			{Operation: "product.create", Key: "wrong-scale", Name: "Wrong scale fixture", CategoryID: categoryID.String(), PriceMinor: 100, CurrencyCode: "MXN", CurrencyScale: 3},
+		} {
+			if _, err := reader.Mutate(ctx, token, bad); !errors.Is(err, ErrCurrencyMismatch) {
+				return fmt.Errorf("invalid configured currency %s/%d: got %v, want ErrCurrencyMismatch", bad.CurrencyCode, bad.CurrencyScale, err)
+			}
+			proof, err := reader.Reconcile(ctx, token, bad)
+			if err != nil || proof.State != ReconciliationInconclusive {
+				return fmt.Errorf("rejected catalog create left a confirmed result: %v", err)
+			}
+		}
+		omittedPrice := SessionCommand{Operation: "product.create", Key: "missing-price", Name: "No explicit price", CategoryID: categoryID.String(), CurrencyCode: "MXN", CurrencyScale: 2, PriceOmitted: true}
+		if _, err := reader.Mutate(ctx, token, omittedPrice); !errors.Is(err, ErrMissingPrice) {
+			return fmt.Errorf("missing price accepted: %v", err)
+		}
+		if proof, err := reader.Reconcile(ctx, token, omittedPrice); err != nil || proof.State != ReconciliationInconclusive {
+			return fmt.Errorf("missing-price rejection left confirmation: %v", err)
+		}
+		currencyAfter, err := sessionMutationRecordCounts(ctx, lease)
+		if err != nil {
+			return err
+		}
+		if currencyBefore != currencyAfter {
+			return errors.New("wrong currency created domain/audit/outbox/idempotency records")
+		}
 		zeroProduct, err := reader.Mutate(ctx, token, SessionCommand{Operation: "product.create", Key: "product-zero", Name: "Artículo gratuito", CategoryID: categoryID.String(), PriceMinor: 0, CurrencyCode: "MXN", CurrencyScale: 2})
 		if err != nil {
 			return err
@@ -190,6 +223,33 @@ func TestSessionReaderUsesLeaseTransactionAndCurrentCatalogPermission(t *testing
 		if zeroResult.Price != "0.00" || zeroResult.Version != "1" {
 			return errors.New("zero price or exact version was not preserved")
 		}
+		// A previously committed old-format canonical zero record is still
+		// recoverable; an omitted price is never grounds for a new mutation.
+		legacyZero := SessionCommand{Operation: "product.create", Key: "product-zero", Name: "Artículo gratuito", CategoryID: categoryID.String(), CurrencyCode: "MXN", CurrencyScale: 2, PriceOmitted: true}
+		zeroBefore, err := sessionMutationRecordCounts(ctx, lease)
+		if err != nil {
+			return err
+		}
+		proof, err := reader.Reconcile(ctx, token, legacyZero)
+		if err != nil || proof.State != ReconciliationConfirmed || !bytes.Equal(proof.Result, zeroProduct) {
+			return fmt.Errorf("old normalized zero proof lost: %v", err)
+		}
+		replay, err := reader.Mutate(ctx, token, legacyZero)
+		if err != nil || !bytes.Equal(replay, zeroProduct) {
+			return fmt.Errorf("old normalized zero replay lost: %v", err)
+		}
+		legacyZero.Key = "another-omitted-zero"
+		if _, err := reader.Mutate(ctx, token, legacyZero); !errors.Is(err, ErrMissingPrice) {
+			return fmt.Errorf("new omitted price reused legacy zero semantics: %v", err)
+		}
+		zeroAfter, err := sessionMutationRecordCounts(ctx, lease)
+		if err != nil {
+			return err
+		}
+		if zeroBefore != zeroAfter {
+			return errors.New("legacy replay or missing-price rejection mutated durable records")
+		}
+
 		targetCategory, err := reader.Mutate(ctx, token, SessionCommand{Operation: "category.create", Key: "category-target", Name: "Destino activo"})
 		if err != nil {
 			return err
@@ -284,6 +344,26 @@ func TestSessionReaderUsesLeaseTransactionAndCurrentCatalogPermission(t *testing
 		}
 		if replay, err := reader.Mutate(ctx, token, priceCmd); err != nil || string(saved) != string(replay) {
 			return errors.New("price replay failed")
+		}
+		// The reader's configured currency is explicit, not hardcoded. Emulate
+		// reopening the lease-bound reader with a different configuration only in
+		// this fixture: the old committed response must still be replayable, but
+		// a new key cannot make a new wrong-currency write.
+		if _, err := NewSessionReader(lease, sessions, money.Currency{}); !errors.Is(err, ErrInvalidCurrency) {
+			return fmt.Errorf("invalid configured currency accepted: %v", err)
+		}
+		changedReader, err := NewSessionReader(lease, sessions, mustCurrency(t, "USD", 2))
+		if err != nil {
+			return err
+		}
+		if replay, err := changedReader.Mutate(ctx, token, priceCmd); err != nil || string(saved) != string(replay) {
+			return fmt.Errorf("historical exact replay lost after currency change: %v", err)
+		}
+		changedCurrencyCommand := priceCmd
+		changedCurrencyCommand.Key = "price-new-key-wrong-currency"
+		changedCurrencyCommand.ExpectedVersion = 3
+		if _, err := changedReader.Mutate(ctx, token, changedCurrencyCommand); !errors.Is(err, ErrCurrencyMismatch) {
+			return fmt.Errorf("new write bypassed changed currency: %v", err)
 		}
 		historicalHashes, err := sessionCommandHashes(priceCmd)
 		if err != nil {
@@ -500,7 +580,7 @@ func TestSessionReaderReplaysFirstV8FingerprintAfterV8ToV9Migration(t *testing.T
 		if err != nil {
 			return err
 		}
-		reader, err := NewSessionReader(lease, oldSession)
+		reader, err := NewSessionReader(lease, oldSession, mustCurrency(t, "MXN", 2))
 		if err != nil {
 			return err
 		}
@@ -559,7 +639,7 @@ func TestSessionReaderReplaysFirstV8FingerprintAfterV8ToV9Migration(t *testing.T
 		if err != nil {
 			return err
 		}
-		reader, err := NewSessionReader(lease, sessions)
+		reader, err := NewSessionReader(lease, sessions, mustCurrency(t, "MXN", 2))
 		if err != nil {
 			return err
 		}
@@ -692,7 +772,7 @@ func TestSessionReaderReconcilesOnlyExactAuthorizedPersistedCommand(t *testing.T
 		if err != nil {
 			return err
 		}
-		reader, err := NewSessionReader(lease, sessions)
+		reader, err := NewSessionReader(lease, sessions, mustCurrency(t, "MXN", 2))
 		if err != nil {
 			return err
 		}
@@ -912,7 +992,7 @@ func TestSessionReaderReconcilesOnlyExactAuthorizedPersistedCommand(t *testing.T
 		if err != nil {
 			return err
 		}
-		reader, err := NewSessionReader(lease, sessions)
+		reader, err := NewSessionReader(lease, sessions, mustCurrency(t, "MXN", 2))
 		if err != nil {
 			return err
 		}

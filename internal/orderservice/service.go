@@ -578,38 +578,34 @@ func (service *Service) AssignAccountTable(ctx context.Context, token authentica
 }
 
 func (service *Service) ListTables(ctx context.Context, token authentication.SessionToken) ([]DiningTable, error) {
-	if service == nil || service.lease == nil || ctx == nil {
-		return nil, ErrInvalidService
-	}
 	var tables []DiningTable
-	err := service.lease.Transaction(ctx, func(tx *sql.Tx) error {
-		auth, err := service.sessions.Validate(ctx, tx, token)
-		if err != nil {
-			return err
-		}
-		principal, policy, err := identity.ResolveForInstallation(ctx, tx, auth.ActorID, service.lease, nil)
-		if err != nil {
-			return persistenceError(ctx)
-		}
-		if !authorization.Evaluate(policy, &principal, authorization.PermissionOrdersRead).Allowed {
-			return ErrForbidden
-		}
-		rows, err := tx.QueryContext(ctx, `SELECT t.id,t.display_name,t.status,t.version,t.created_by,t.created_at,t.updated_at,(SELECT count(*) FROM order_accounts a WHERE a.table_id=t.id AND a.status='open') FROM dining_tables t ORDER BY t.status,t.display_name COLLATE NOCASE,t.id`)
-		if err != nil {
-			return persistenceError(ctx)
-		}
-		defer rows.Close()
-		for rows.Next() {
-			var table DiningTable
-			if err := rows.Scan(&table.ID, &table.Name, &table.Status, &table.Version, &table.CreatedBy, &table.CreatedAt, &table.UpdatedAt, &table.OpenAccounts); err != nil {
-				return persistenceError(ctx)
-			}
-			tables = append(tables, table)
-		}
-		return rows.Err()
+	err := service.withOrdersRead(ctx, token, func(tx *sql.Tx) error {
+		var err error
+		tables, err = listTables(ctx, tx)
+		return err
 	})
 	if err != nil {
 		return nil, err
+	}
+	return tables, nil
+}
+
+func listTables(ctx context.Context, tx *sql.Tx) ([]DiningTable, error) {
+	tables := make([]DiningTable, 0)
+	rows, err := tx.QueryContext(ctx, `SELECT t.id,t.display_name,t.status,t.version,t.created_by,t.created_at,t.updated_at,(SELECT count(*) FROM order_accounts a WHERE a.table_id=t.id AND a.status='open') FROM dining_tables t ORDER BY t.status,t.display_name COLLATE NOCASE,t.id`)
+	if err != nil {
+		return nil, persistenceError(ctx)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var table DiningTable
+		if err := rows.Scan(&table.ID, &table.Name, &table.Status, &table.Version, &table.CreatedBy, &table.CreatedAt, &table.UpdatedAt, &table.OpenAccounts); err != nil {
+			return nil, persistenceError(ctx)
+		}
+		tables = append(tables, table)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, persistenceError(ctx)
 	}
 	return tables, nil
 }
@@ -1021,8 +1017,8 @@ func (service *Service) execute(ctx context.Context, token authentication.Sessio
 // ReconciliationResult reports only a persisted exact result. Legacy hashes
 // are read-compatible for v7 records, but they are never written by this code.
 type ReconciliationResult struct {
-	Confirmed bool
-	Result    json.RawMessage
+	Confirmed bool            `json:"confirmed"`
+	Result    json.RawMessage `json:"result,omitempty"`
 }
 
 // Reconcile is a read-only recovery path for an exact add command. It checks

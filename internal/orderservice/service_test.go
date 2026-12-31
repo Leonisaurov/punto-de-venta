@@ -161,7 +161,7 @@ func (fixture *orderFixture) withServices(t *testing.T, fn func(context.Context,
 		if err != nil {
 			return err
 		}
-		catalogReader, err := catalogservice.NewSessionReader(lease, sessions)
+		catalogReader, err := catalogservice.NewSessionReader(lease, sessions, currency)
 		if err != nil {
 			return err
 		}
@@ -1544,11 +1544,11 @@ func TestModalityPersistsExactCurrentTotalAndReplay(t *testing.T) {
 		if wire.Result.Total != 2*price {
 			return fmt.Errorf("outbox total=%d", wire.Result.Total)
 		}
-		table, err := service.CreateTable(ctx, token, CreateTableCommand{Key: "table-create-main", Name: "Mesa 7"})
+		table, err := service.CreateTable(ctx, token, CreateTableCommand{Key: "table-create-main", Name: "  Mesa 7  "})
 		if err != nil {
 			return err
 		}
-		if err := reconcile(ReconcileCommand{Operation: "table.create", Key: "table-create-main", Name: "Mesa 7"}); err != nil {
+		if err := reconcile(ReconcileCommand{Operation: "table.create", Key: "table-create-main", Name: "  Mesa 7  "}); err != nil {
 			return err
 		}
 		second, err := service.OpenAccount(ctx, tokenB, "table-open-second")
@@ -1616,8 +1616,11 @@ func TestModalityPersistsExactCurrentTotalAndReplay(t *testing.T) {
 		if err != nil || len(currentTables) != 1 {
 			return fmt.Errorf("read table before rename: tables=%d err=%v", len(currentTables), err)
 		}
-		renamed, err := service.UpdateTableName(ctx, token, UpdateTableCommand{Key: "table-rename", TableID: table.ID.String(), Name: "Terraza 2", ExpectedVersion: currentTables[0].Version})
+		renamed, err := service.UpdateTableName(ctx, token, UpdateTableCommand{Key: "table-rename", TableID: table.ID.String(), Name: "  Terraza 2  ", ExpectedVersion: currentTables[0].Version})
 		if err != nil {
+			return err
+		}
+		if err := reconcile(ReconcileCommand{Operation: "table.rename", Key: "table-rename", TableID: table.ID.String(), Name: "  Terraza 2  ", ExpectedAccountVersion: currentTables[0].Version}); err != nil {
 			return err
 		}
 		archived, err := service.ArchiveTable(ctx, token, ArchiveTableCommand{Key: "table-archive", TableID: table.ID.String(), ExpectedVersion: renamed.Version})
@@ -1774,6 +1777,6 @@ func TestModalityPersistsExactCurrentTotalAndReplay(t *testing.T) {
 		if modalityRollbackView.Account.Modality != ModalityUnassigned || modalityRollbackView.Account.Version != 1 {
 			return fmt.Errorf("failed modality mutation persisted: %+v", modalityRollbackView.Account)
 		}
-		return nil
+		return verifyIndependentOrdersWorkspace(t, ctx, service, token, tokenB, rollbackTable, rollbackAccount)
 	})
 }

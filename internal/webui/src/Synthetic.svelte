@@ -1,18 +1,11 @@
 <script lang="ts">
 	import { onMount, tick } from "svelte";
 	import OrdersWorkspace from "./OrdersWorkspace.svelte";
-	import type { OrdersClientContext } from "./pending-orders";
+	import { isOrderQuoteData, type OrderProduct } from "./order-quote";
+	import { loadPendingCatalog, savePendingCatalog, clearPendingCatalog, type PendingOrder, type OrdersClientContext } from "./pending-orders";
 
 	type Category = { id: string; name: string; active: boolean; version: string };
-	type Product = {
-		id: string;
-		name: string;
-		category_id: string;
-		price: string;
-		currency: string;
-		active: boolean;
-		version: string;
-	};
+	type Product = OrderProduct & { category_id:string };
 	type Catalog = { categories: Category[]; products: Product[]; permissions: string[] };
 	type SessionResponse = { authenticated: true; csrf_token: string; client_context?: OrdersClientContext };
 	type SessionLimits = { absolute_seconds: number; inactivity_seconds: number };
@@ -72,8 +65,22 @@
 	let editingProductCategoryID = $state("");
 	let editingCategoryID = $state("");
 	let editingCategoryName = $state("");
-	let pendingIntent = "";
-	let pendingKey = "";
+	let catalogPending = $state<PendingOrder | undefined>();
+ let catalogStorageReady = $state(false);
+ let catalogRecoveryNotice = $state("");
+ let catalogWriteBlocked = $derived(!catalogStorageReady || !!catalogPending);
+ function catalogOwns(entry: PendingOrder): boolean {
+  return !!ordersContext && entry.actor_id === ordersContext.actor_id && entry.installation_id === ordersContext.installation_id;
+ }
+ function catalogPermits(operation: unknown): boolean {
+  switch(operation) {
+   case "category.create": case "product.create": return can("catalog.create");
+   case "category.update": case "product.update": return can("catalog.edit");
+   case "category.archive": case "product.archive": return can("catalog.archive");
+   case "product.price.modify": return can("catalog.price.modify");
+   default: return false;
+  }
+ }
 	function decimalMinor(value: string): string | null {
 		const match = /^(0|[1-9]\d*)(?:\.(\d{1,2}))?$/.exec(value.trim());
 		if (!match) return null;
@@ -138,7 +145,7 @@
 					typeof product.category_id === "string" &&
 					typeof product.price === "string" &&
 					/^[A-Z]{3}$/.test(String(product.currency)) &&
-					typeof product.active === "boolean",
+					typeof product.active === "boolean" && isOrderQuoteData(product),
 			) && Array.isArray(value.permissions) && value.permissions.every((permission) => typeof permission === "string")
 		);
 	}
@@ -289,7 +296,8 @@
 		csrfToken = credentialID = password = search = selectedCategoryID = "";
 		sessionMaximum = null;
 		absoluteSeconds = inactivitySeconds = 0;
-		draftCategoryName = draftProductName = draftCategory = newPrice = pendingKey = pendingIntent = "";
+		draftCategoryName = draftProductName = draftCategory = newPrice = "";
+  catalogPending = undefined; catalogStorageReady = false; catalogRecoveryNotice = "";
 		editingProductVersion = editingCategoryVersion = "";
 		draftPrice = "0.00";
 		priceTarget = null;
@@ -357,13 +365,27 @@
 			if (!isCatalogResponse(payload) || !payload.permissions.includes("catalog.read")) throw new Error();
 			if (catalog && JSON.stringify(payload.permissions) !== JSON.stringify(catalog.permissions)) {
 				const token = csrfToken;
+				const context = ordersContext;
+				// The successful catalog response was bound to this CSRF
+				// synchronizer; retain only the unchanged authenticated identity.
+				// The protected UI/drafts are still cleared on permission changes.
 				clearProtected();
 				csrfToken = token;
+				ordersContext = context;
 				return loadCatalog(true);
 			}
 			archiveTarget = "";
 			catalog = payload;
-			priceTarget = null;
+   try {
+    const outstanding = await loadPendingCatalog();
+    if (!current()) return;
+    catalogPending = outstanding;
+    catalogStorageReady = !!ordersContext;
+   } catch {
+    if (!current()) return;
+    catalogStorageReady = false;
+   }
+   priceTarget = null;
 			if (!catalog.categories.some((category) => category.id === selectedCategoryID)) selectedCategoryID = "";
 			view = "catalog";
 		} catch {
@@ -373,40 +395,93 @@
 		}
 	}
 
-	async function mutate(operation: string, fields: Record<string, string | number>): Promise<boolean> {
-		if (busy || !csrfToken || !catalog || view !== "catalog") return false;
-		const version = epoch;
-		busy = true;
-		mutationError = "";
-		try {
-			const intent = JSON.stringify([operation, fields]);
-			if (pendingIntent !== intent) { pendingIntent = intent; pendingKey = crypto.randomUUID(); }
-			const response = await fetch("/api/catalog/mutations", {
-				method: "POST", credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(8000),
-				headers: { "Content-Type": "application/json", "X-CSRF-Token": csrfToken },
-				body: JSON.stringify({operation, idempotency_key: pendingKey, ...fields}),
-			});
-			if (version !== epoch) return false;
-			if (response.status === 401) { await requireLogin(true); return false; }
-			if (response.status === 403) { await bootstrap(); return false; }
-			if (response.status >= 500) throw new Error();
-			if (!response.ok) {
-				const message = await response.text();
-				if (version === epoch) mutationError = message.trim() || "No se pudo guardar el cambio.";
-				return false;
-			}
-			pendingIntent = pendingKey = "";
-			if (operation === "category.create") draftCategoryName = "";
-			if (operation === "product.create") { draftProductName = ""; draftPrice = "0.00"; draftCategory = ""; }
-			await loadCatalog();
-			return version === epoch;
-		} catch {
-			if (version === epoch) disconnected();
-			return false;
-		} finally {
-			if (version === epoch) busy = false;
-		}
-	}
+ async function dispatchCatalog(entry: PendingOrder, version: number, token: string): Promise<boolean> {
+  const current = () => version === epoch && token === csrfToken && catalogOwns(entry);
+  if (!current() || !catalogPermits(entry.body.operation)) return false;
+  const response = await fetch("/api/catalog/mutations", {
+   method: "POST", credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(8000),
+   headers: { "Content-Type": "application/json", "X-CSRF-Token": token },
+   body: JSON.stringify(entry.body),
+  });
+  if (response.ok || response.headers.get("X-PVD-Catalog-Rejected") === "1") {
+   await clearPendingCatalog(entry);
+   if (!current()) return false;
+   const outstanding = await loadPendingCatalog();
+   if (!current()) return false;
+   catalogPending = outstanding;
+  }
+  if (!current()) return false;
+  if (response.status === 401) { await requireLogin(true); return false; }
+  if (response.status === 403) { await bootstrap(); return false; }
+  if (!response.ok) {
+   const message = await response.text();
+   if (current()) mutationError = catalogPending ? "Resultado incierto. Comprueba el cambio pendiente antes de repetirlo." : message.trim() || "No se pudo guardar el cambio.";
+   return false;
+  }
+  if (entry.body.operation === "category.create") draftCategoryName = "";
+  if (entry.body.operation === "product.create") { draftProductName = ""; draftPrice = "0.00"; draftCategory = ""; }
+  await loadCatalog();
+  return version === epoch;
+ }
+
+ async function mutate(operation: string, fields: Record<string, string | number>): Promise<boolean> {
+  if (busy || !csrfToken || !catalog || view !== "catalog" || !ordersContext || catalogWriteBlocked || !catalogPermits(operation)) return false;
+  const version = epoch, token = csrfToken;
+  const entry: PendingOrder = {actor_id:ordersContext.actor_id,installation_id:ordersContext.installation_id,body:{operation,idempotency_key:crypto.randomUUID(),...fields}};
+  busy = true; mutationError = ""; catalogRecoveryNotice = "";
+  try {
+   if (!await savePendingCatalog(entry)) {
+    const existing = await loadPendingCatalog();
+    if (version === epoch) { catalogPending = existing; mutationError = "Otra pestaña guardó un cambio. Compruébalo antes de continuar."; }
+    return false;
+   }
+   if (version !== epoch || token !== csrfToken || !catalogOwns(entry)) return false;
+   catalogPending = entry;
+   return await dispatchCatalog(entry,version,token);
+  } catch {
+   if (version === epoch) disconnected();
+   return false;
+  } finally {
+   if (version === epoch) busy = false;
+  }
+ }
+
+ async function recoverCatalog(retry = false): Promise<void> {
+  if (busy || !csrfToken || !ordersContext || view !== "catalog") return;
+  const version = epoch, token = csrfToken;
+  const current = () => version === epoch && token === csrfToken;
+  busy = true; mutationError = ""; catalogRecoveryNotice = "";
+  try {
+   const entry = await loadPendingCatalog();
+   if (!current()) return;
+   catalogPending = entry;
+   if (!entry || !catalogOwns(entry) || !catalogPermits(entry.body.operation)) return;
+   const response = await fetch("/api/catalog/reconcile", {method:"POST", credentials:"same-origin",cache:"no-store",signal:AbortSignal.timeout(8000),
+    headers:{"Content-Type":"application/json","X-CSRF-Token":token},body:JSON.stringify(entry.body)});
+   if (!current()) return;
+   if (response.status === 401) { await requireLogin(true); return; }
+   if (response.status === 403) { await bootstrap(); return; }
+   if (!response.ok) throw new Error();
+   const result: unknown = await response.json();
+   if (!current() || !catalogOwns(entry) || !catalogPermits(entry.body.operation)) return;
+   if (!isRecord(result) || typeof result.confirmed !== "boolean") throw new Error();
+   if (result.confirmed) {
+    await clearPendingCatalog(entry);
+    if (!current()) return;
+    await loadCatalog();
+    if (current()) catalogRecoveryNotice = "Cambio pendiente confirmado. El catálogo muestra el estado actual.";
+   } else if (retry) {
+    // Recheck the durable slot; never substitute a new key for this intent.
+    const outstanding = await loadPendingCatalog();
+    if (!current() || outstanding?.body.idempotency_key !== entry.body.idempotency_key) return;
+    if (await dispatchCatalog(entry,version,token) && current()) catalogRecoveryNotice = "Cambio pendiente confirmado.";
+   } else catalogRecoveryNotice = "El cambio sigue sin confirmación. Puedes reintentar la misma operación.";
+  } catch {
+   if (current()) mutationError = "No se pudo comprobar el cambio pendiente. Se conserva para recuperarlo.";
+  } finally {
+   if (current()) busy = false;
+  }
+ }
 
 	function startProductEdit(product: Product): void {
 		priceTarget = null;
@@ -495,6 +570,7 @@
 			if (initial || JSON.stringify(payload.permissions) !== JSON.stringify(catalog?.permissions)) {
 				clearProtected();
 				csrfToken = payload.csrf_token;
+				ordersContext = payload.client_context ?? null;
 				await loadCatalog(true);
 			}
 		} catch {
@@ -764,7 +840,7 @@
 				</div>
 			</div>
 			{#if ordersOpen && can("orders.read")}
-				<OrdersWorkspace csrf={csrfToken} context={ordersContext} products={catalog?.products ?? []} online={view === "catalog" && !suspended} />
+				<OrdersWorkspace csrf={csrfToken} context={ordersContext} permissions={catalog?.permissions ?? []} products={catalog?.products ?? []} online={view === "catalog" && !suspended} />
 			{/if}
 			<section id="own-sessions-panel" class="session-panel" aria-labelledby="own-sessions-title" hidden={!sessionsOpen}>
 				{#if sessionsOpen}
@@ -812,12 +888,27 @@
 				<button class="secondary-button" aria-pressed={showArchived} onclick={() => setArchived(true)} type="button">Archivados</button>
 			</div>
 			{#if mutationError}<p class="error-message" role="alert">{mutationError}</p>{/if}
+   {#if catalogRecoveryNotice}<p class="notice" role="status">{catalogRecoveryNotice}</p>{/if}
+   {#if catalogPending}
+    <section class="login-panel" aria-label="Cambio pendiente de catálogo">
+     <p class="notice" role="status">Hay un cambio de catálogo sin confirmación. Compruébalo antes de realizar otro.</p>
+     {#if catalogOwns(catalogPending) && catalogPermits(catalogPending.body.operation)}
+      <button class="secondary-button" type="button" onclick={() => recoverCatalog()} disabled={busy}>Comprobar cambio pendiente</button>
+      <button class="secondary-button" type="button" onclick={() => recoverCatalog(true)} disabled={busy}>Reintentar el mismo cambio</button>
+     {:else}
+      <p>La sesión o los permisos actuales no permiten recuperar este cambio.</p>
+     {/if}
+    </section>
+   {:else if !catalogStorageReady && (can("catalog.create") || can("catalog.edit") || can("catalog.archive") || can("catalog.price.modify"))}
+    <p class="notice" role="status">El almacenamiento de recuperación no está disponible. No se enviarán cambios de catálogo.</p>
+   {/if}
+
 			{#if can("catalog.create")}
 			<section class="login-panel" aria-labelledby="create-category-title">
 				<h2 id="create-category-title">Crear categoría</h2>
 				<form onsubmit={(event) => { event.preventDefault(); void mutate("category.create", {name:draftCategoryName}); }}>
 					<label for="new-category">Nombre</label><input id="new-category" bind:value={draftCategoryName} required maxlength="120" />
-					<button class="primary-button" disabled={busy || showArchived}>Crear categoría</button>
+					<button class="primary-button" disabled={busy || catalogWriteBlocked || showArchived}>Crear categoría</button>
 				</form>
 			</section>
 			<section class="login-panel" aria-labelledby="create-product-title">
@@ -826,7 +917,7 @@
 					<label for="new-product">Nombre</label><input id="new-product" bind:value={draftProductName} required maxlength="120" />
 					<label for="new-product-category">Categoría</label><select id="new-product-category" bind:value={draftCategory} required><option value="">Selecciona</option>{#each catalog?.categories.filter((item)=>item.active) ?? [] as category}<option value={category.id}>{category.name}</option>{/each}</select>
 					<label for="new-product-price">Precio inicial (MXN)</label><input id="new-product-price" inputmode="decimal" bind:value={draftPrice} required />
-					<button class="primary-button" disabled={busy || showArchived}>Crear producto</button>
+					<button class="primary-button" disabled={busy || catalogWriteBlocked || showArchived}>Crear producto</button>
 				</form>
 			</section>
 			{/if}
@@ -861,20 +952,20 @@
 												<label for={`edit-category-${category.id}`}>Nuevo nombre de categoría</label>
 												<input id={`edit-category-${category.id}`} bind:value={editingCategoryName} required maxlength="120" />
 												{#if category.version !== editingCategoryVersion}<p role="alert">La categoría cambió desde que abriste este formulario. Tu borrador no se guardará sobre la versión nueva.</p><button type="button" class="secondary-button" onclick={() => startCategoryEdit(category)}>Empezar con la versión actual</button>{/if}
-												<div class="form-actions"><button class="primary-button" type="submit" disabled={busy}>Guardar nombre</button><button class="secondary-button" type="button" onclick={cancelCategoryEdit} disabled={busy}>Cancelar</button></div>
+												<div class="form-actions"><button class="primary-button" type="submit" disabled={busy || catalogWriteBlocked}>Guardar nombre</button><button class="secondary-button" type="button" onclick={cancelCategoryEdit} disabled={busy}>Cancelar</button></div>
 											</form>
 										{:else}
-											<button type="button" class="secondary-button" onclick={() => startCategoryEdit(category)} disabled={busy}>Renombrar</button>
+											<button type="button" class="secondary-button" onclick={() => startCategoryEdit(category)} disabled={busy || catalogWriteBlocked}>Renombrar</button>
 										{/if}
 										{#if can("catalog.archive")}
 											{#if archiveTarget === category.id}
 												<div class="form-actions">
 													<span>¿Archivar «{category.name}»?</span>
-													<button type="button" class="secondary-button" disabled={busy} onclick={() => { archiveTarget = ""; void mutate("category.archive", {id: category.id, expected_version: category.version}); }}>Confirmar archivo</button>
-													<button type="button" class="secondary-button" disabled={busy} onclick={() => archiveTarget = ""}>Cancelar archivo</button>
+													<button type="button" class="secondary-button" disabled={busy || catalogWriteBlocked} onclick={() => { archiveTarget = ""; void mutate("category.archive", {id: category.id, expected_version: category.version}); }}>Confirmar archivo</button>
+													<button type="button" class="secondary-button" disabled={busy || catalogWriteBlocked} onclick={() => archiveTarget = ""}>Cancelar archivo</button>
 												</div>
 											{:else}
-												<button type="button" class="secondary-button" disabled={busy} onclick={() => archiveTarget = category.id}>Archivar</button>
+												<button type="button" class="secondary-button" disabled={busy || catalogWriteBlocked} onclick={() => archiveTarget = category.id}>Archivar</button>
 											{/if}
 										{/if}
 									</div>
@@ -920,12 +1011,12 @@
 												<label for={`price-${product.id}`}>Nuevo precio (MXN)</label>
 												<input id={`price-${product.id}`} inputmode="decimal" maxlength="20" bind:value={newPrice} required />
 												<div class="form-actions">
-													<button class="primary-button" type="submit" disabled={busy}>Guardar precio</button>
-													<button class="secondary-button" type="button" onclick={() => { priceTarget = null; mutationError = ""; }} disabled={busy}>Cancelar</button>
+													<button class="primary-button" type="submit" disabled={busy || catalogWriteBlocked}>Guardar precio</button>
+													<button class="secondary-button" type="button" onclick={() => { priceTarget = null; mutationError = ""; }} disabled={busy || catalogWriteBlocked}>Cancelar</button>
 												</div>
 											</form>
 										{:else}
-											<button class="secondary-button" type="button" disabled={busy} onclick={() => {
+											<button class="secondary-button" type="button" disabled={busy || catalogWriteBlocked} onclick={() => {
 												cancelProductEdit();
 												cancelCategoryEdit();
 												priceTarget = product;
@@ -943,21 +1034,21 @@
 													{#each catalog?.categories.filter((item) => item.active) ?? [] as category (category.id)}<option value={category.id}>{category.name}</option>{/each}
 													</select>
 												{#if product.version !== editingProductVersion}<p role="alert">El producto cambió desde que abriste este formulario. Tu borrador no se guardará sobre la versión nueva.</p><button type="button" class="secondary-button" onclick={() => startProductEdit(product)}>Empezar con la versión actual</button>{/if}
-												<div class="form-actions"><button class="primary-button" type="submit" disabled={busy}>Guardar cambios</button><button class="secondary-button" type="button" onclick={cancelProductEdit} disabled={busy}>Cancelar</button></div>
+												<div class="form-actions"><button class="primary-button" type="submit" disabled={busy || catalogWriteBlocked}>Guardar cambios</button><button class="secondary-button" type="button" onclick={cancelProductEdit} disabled={busy}>Cancelar</button></div>
 											</form>
 										{:else}
-											<button class="secondary-button" type="button" onclick={() => startProductEdit(product)} disabled={busy}>Editar nombre/categoría</button>
+											<button class="secondary-button" type="button" onclick={() => startProductEdit(product)} disabled={busy || catalogWriteBlocked}>Editar nombre/categoría</button>
 										{/if}
 									{/if}
 									{#if !showArchived && can("catalog.archive")}
 										{#if archiveTarget === product.id}
 											<div class="form-actions">
 												<span>¿Archivar «{product.name}»?</span>
-												<button type="button" class="secondary-button" disabled={busy} onclick={() => { archiveTarget = ""; void mutate("product.archive", {id: product.id, expected_version: product.version}); }}>Confirmar archivo</button>
-												<button type="button" class="secondary-button" disabled={busy} onclick={() => archiveTarget = ""}>Cancelar archivo</button>
+												<button type="button" class="secondary-button" disabled={busy || catalogWriteBlocked} onclick={() => { archiveTarget = ""; void mutate("product.archive", {id: product.id, expected_version: product.version}); }}>Confirmar archivo</button>
+												<button type="button" class="secondary-button" disabled={busy || catalogWriteBlocked} onclick={() => archiveTarget = ""}>Cancelar archivo</button>
 											</div>
 										{:else}
-											<button type="button" class="secondary-button" disabled={busy} onclick={() => archiveTarget = product.id}>Archivar</button>
+											<button type="button" class="secondary-button" disabled={busy || catalogWriteBlocked} onclick={() => archiveTarget = product.id}>Archivar</button>
 										{/if}
 									{/if}
 								</li>

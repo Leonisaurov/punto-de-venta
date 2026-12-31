@@ -30,6 +30,7 @@ var (
 	ErrIdentifierGeneration = errors.New("catalog identifier generation failed")
 	ErrInvalidName          = catalog.ErrInvalidName
 	ErrInvalidPrice         = catalog.ErrInvalidBasePrice
+	ErrMissingPrice         = errors.New("catalog price must be supplied explicitly")
 	ErrNotFound             = catalog.ErrNotFound
 	ErrInvalidState         = catalog.ErrInvalidState
 	ErrVersionConflict      = catalog.ErrVersionConflict

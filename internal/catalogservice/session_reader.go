@@ -78,6 +78,10 @@ type SessionCommand struct {
 	CurrencyCode    string
 	CurrencyScale   uint8
 	ChoiceGroups    []ChoiceGroupInput `json:",omitempty"`
+	// PriceOmitted records missing/null/empty HTTP price input. Deliberate
+	// typed zero remains valid. The historic fingerprint used the normalized
+	// integer amount, so do not change persisted key compatibility.
+	PriceOmitted bool `json:"-"`
 }
 
 // ReconciliationState describes only what the authoritative idempotency
@@ -154,6 +158,17 @@ func (reader *SessionReader) Mutate(ctx context.Context, token authentication.Se
 		}
 		if !errors.Is(err, sql.ErrNoRows) {
 			return storageError(ctx)
+		}
+		// A new price-bearing command must use the same configured currency as
+		// account creation. This follows the actor-scoped replay check: an exact
+		// historical committed response remains readable, not a second write.
+		if command.Operation == "product.create" || command.Operation == "product.price.modify" {
+			if command.PriceOmitted {
+				return ErrMissingPrice
+			}
+			if command.CurrencyCode != reader.currency.Code() || command.CurrencyScale != reader.currency.Scale() {
+				return ErrCurrencyMismatch
+			}
 		}
 		occurred := time.Now().UTC().Format(time.RFC3339Nano)
 		result, err = applySessionCommand(ctx, tx, actor, command, occurred)
@@ -546,13 +561,18 @@ func formatServiceMoney(value money.Money) (string, error) {
 type SessionReader struct {
 	lease    *keycustody.StoreLease
 	sessions *authentication.Service
+	currency money.Currency
 }
 
-func NewSessionReader(lease *keycustody.StoreLease, sessions *authentication.Service) (*SessionReader, error) {
+func NewSessionReader(lease *keycustody.StoreLease, sessions *authentication.Service, currency money.Currency) (*SessionReader, error) {
 	if lease == nil || sessions == nil {
 		return nil, ErrInvalidService
 	}
-	return &SessionReader{lease: lease, sessions: sessions}, nil
+	validated, err := money.NewCurrency(currency.Code(), currency.Scale())
+	if err != nil {
+		return nil, ErrInvalidCurrency
+	}
+	return &SessionReader{lease: lease, sessions: sessions, currency: validated}, nil
 }
 
 func (reader *SessionReader) Read(ctx context.Context, token authentication.SessionToken) (SessionCatalog, error) {
@@ -596,6 +616,10 @@ func (reader *SessionReader) read(ctx context.Context, token authentication.Sess
 			authorization.PermissionCatalogEdit,
 			authorization.PermissionCatalogPriceModify,
 			authorization.PermissionCatalogArchive,
+			authorization.PermissionOrdersRead,
+			authorization.PermissionOrdersDraftEdit,
+			authorization.PermissionOrdersTableAssign,
+			authorization.PermissionOrdersTableManage,
 		} {
 			if authorization.Evaluate(policy, &principal, permission).Allowed {
 				permissions = append(permissions, permission)

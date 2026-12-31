@@ -311,18 +311,32 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 	await workspace.screenshot({ path: path.join(screenshotDirectory, "orders-tables-mobile.png") });
 	await page.setViewportSize({ width: 1440, height: 900 });
 
-	// Commit at the real server, then deliberately drop the browser response.
-	let lostResponse = false;
-	await page.route("**/api/orders/mutations", async route => {
-		if (lostResponse) return route.continue();
-		const response = await route.fetch();
-		assert.equal(response.status(), 200, "open account must commit before response is dropped");
-		lostResponse = true;
-		await route.abort("failed");
-	});
-	await workspace.getByRole("button", { name: "Abrir cuenta" }).click();
-	await workspace.getByRole("alert").filter({ hasText: "La intención quedó guardada" }).waitFor();
-	await page.unroute("**/api/orders/mutations");
+ // Two tabs share the same authenticated origin and durable intent store.
+ const peer = await page.context().newPage();
+ await peer.goto(fixture.url, {waitUntil:"networkidle"});
+ await peer.getByRole("button", {name:"Cuentas y mesas"}).click();
+ const peerWorkspace = peer.getByRole("region", {name:"Cuentas y mesas"});
+ await peerWorkspace.getByRole("button", {name:"Abrir cuenta"}).waitFor();
+ // Use the real request's exact body, cookie and CSRF via the trusted test CA.
+ // Playwright's Node request context does not use the Firefox NSS trust DB.
+ let lostResponse = false;
+ let commitKey;
+ await page.route("**/api/orders/mutations", async route => {
+  if (lostResponse) return route.continue();
+  const request=route.request();
+  const headers=await request.allHeaders();
+  const body=request.postDataJSON();
+  const response=await fixtureRequest(fixture,"/api/orders/mutations",{method:"POST",cookie:headers.cookie,csrf:headers["x-csrf-token"],body});
+  assert.equal(response.status,200,"open account commits before response is dropped");
+  commitKey=body.idempotency_key;
+  lostResponse=true;
+  await route.abort("failed");
+ });
+ await workspace.getByRole("button", { name: "Abrir cuenta" }).click();
+ await workspace.getByRole("alert").filter({hasText:"La intención quedó guardada"}).waitFor();
+ await page.unroute("**/api/orders/mutations");
+ assert.equal(lostResponse,true);
+
 	const durablePending = await page.evaluate(async () => {
 		const database = await new Promise((resolve, reject) => { const request = indexedDB.open("punto-de-venta-synthetic-pending-v1", 1); request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error); });
 		return await new Promise((resolve, reject) => { const request = database.transaction("commands", "readonly").objectStore("commands").get("order"); request.onsuccess = () => { resolve(request.result); database.close(); }; request.onerror = () => reject(request.error); });
@@ -337,6 +351,50 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 	const foreignWrite = await fixtureRequest(fixture, "/api/orders/mutations", { ...foreign, method: "POST", body: durablePending.body });
 	assert.equal(foreignWrite.status, 403, "a read-only actor cannot create an account with valid CSRF");
 	assert.equal((await fixtureRequest(fixture, "/api/logout", { ...foreign, method: "POST" })).status, 204);
+ assert.equal(durablePending.body.idempotency_key,commitKey);
+ let peerMutationRequests=0;
+ await peer.route("**/api/orders/mutations",async route=>{peerMutationRequests++;await route.continue()});
+ // An unrelated click in an already-open second tab must not replace the intent.
+ await peerWorkspace.getByRole("button",{name:"Abrir cuenta"}).click();
+ await peerWorkspace.getByRole("button",{name:"Recuperar o reintentar"}).waitFor();
+ assert.equal(peerMutationRequests,0);
+ await peerWorkspace.getByRole("button",{name:"Recuperar o reintentar"}).click();
+ await peerWorkspace.getByText("Se recuperó el resultado confirmado.").waitFor();
+ assert.equal(peerMutationRequests,0,"confirmed recovery must not POST another mutation");
+ const recovered=await peer.evaluate(async()=>fetch("/api/orders",{cache:"no-store"}).then(r=>r.json()));
+ assert.equal(recovered.accounts.length,1);
+ await peerWorkspace.screenshot({path:path.join(screenshotDirectory,"orders-two-tab-committed-recovered.png")});
+ console.log("PASS: committed response lost, peer recovered same intent using only reconcile, no mutation request, accounts=1");
+  // Distinguish an unsent mutation from a committed response lost.
+ await peer.unroute("**/api/orders/mutations");
+ let unsent = false;
+ await peer.route("**/api/orders/mutations",async route=>{
+  assert.equal(route.request().postDataJSON().operation,"table.create");
+  unsent=true;
+  await route.abort("failed");
+ });
+ await peerWorkspace.getByLabel("Nombre de mesa").fill("Mesa sin envío");
+ await peerWorkspace.getByRole("button",{name:"Crear mesa"}).click();
+ await peerWorkspace.getByRole("alert").filter({hasText:"La intención quedó guardada"}).waitFor();
+ assert.equal(unsent,true);
+ await peer.unroute("**/api/orders/mutations");
+ let originalRetries=0;
+ await page.route("**/api/orders/mutations",async route=>{originalRetries++; await route.continue();});
+ await workspace.getByRole("button",{name:"Actualizar",exact:true}).click();
+ await workspace.getByRole("button",{name:"Recuperar o reintentar"}).waitFor();
+ const beforeRetry=await peer.evaluate(async()=>fetch("/api/orders",{cache:"no-store"}).then(r=>r.json()));
+ assert.equal(beforeRetry.tables.filter(t=>t.name==="Mesa sin envío").length,0);
+ assert.equal(originalRetries,0,"passive refresh must not dispatch an uncommitted intent");
+ await workspace.getByRole("button",{name:"Recuperar o reintentar"}).click();
+ await workspace.getByText(/Mesa sin envío · active · 0 cuentas/).waitFor();
+ assert.equal(originalRetries,1);
+ const afterRetry=await peer.evaluate(async()=>fetch("/api/orders",{cache:"no-store"}).then(r=>r.json()));
+ assert.equal(afterRetry.tables.filter(t=>t.name==="Mesa sin envío").length,1);
+ await page.unroute("**/api/orders/mutations");
+ console.log("PASS: unsent intent remained pending on passive refresh; explicit retry sent once and created exactly one table");
+ await workspace.screenshot({path:path.join(screenshotDirectory,"orders-two-tab-unsent-retried.png")});
+ await peer.close();
+
 	await page.getByRole("button", { name: "Cerrar sesión" }).click();
 	await page.getByRole("heading", { name: "Iniciar sesión" }).waitFor();
 	await page.reload({ waitUntil: "networkidle" });
@@ -345,27 +403,87 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 	await loginButton.click();
 	await page.getByRole("heading", { name: "Catálogo" }).waitFor();
 	await page.getByRole("button", { name: "Cuentas y mesas" }).click();
-	await workspace.getByText(/Cuenta [0-9a-f]{8} · 0 líneas/).waitFor();
+	await workspace.getByLabel("Cuenta seleccionada").waitFor();
 	const afterRecovery = await page.evaluate(async () => fetch("/api/orders", { credentials: "same-origin", cache: "no-store" }).then(response => response.json()));
-	assert.equal(afterRecovery.json.accounts.length, 1, "reconciliation must recover one committed account, not repeat the mutation");
-	const accountRow = afterRecovery.json.accounts[0];
+	assert.equal(afterRecovery.accounts.length, 1, "reconciliation must recover one committed account, not repeat the mutation");
+	const accountRow = afterRecovery.accounts[0];
 	await workspace.getByLabel("Modalidad").selectOption("takeaway");
 	await workspace.getByText(/Modalidad:\s*takeaway/).waitFor();
-	await workspace.getByLabel("Mesa").selectOption({ label: /Mesa Firefox/ });
-	await workspace.getByLabel("Producto").selectOption({ label: /Agua de jamaica/ });
+	await workspace.getByLabel("Mesa", {exact:true}).selectOption(afterRecovery.tables.find(item=>item.name==="Mesa Firefox").id);
+ await workspace.getByText(/Mesa Firefox · active · 1 cuentas/).waitFor();
+	const waterOption=workspace.getByLabel("Producto",{exact:true}).locator("option").filter({hasText:"Agua de jamaica"}); await workspace.getByLabel("Producto",{exact:true}).selectOption(await waterOption.getAttribute("value"));
 	await workspace.getByLabel("Cantidad").fill("2");
 	await workspace.getByRole("button", { name: "Añadir línea" }).click();
 	await workspace.getByText(/2 × Agua de jamaica/).waitFor();
-	await workspace.getByText(/MXN 95\.00/).waitFor();
+	await workspace.getByText(/2 × Agua de jamaica · MXN 95\.00/).waitFor();
 	page.once("dialog", dialog => dialog.accept("3"));
 	await workspace.getByRole("button", { name: "Editar cantidad" }).click();
-	await workspace.getByText(/MXN 142\.50/).waitFor();
+	await workspace.getByText(/3 × Agua de jamaica · MXN 142\.50/).waitFor();
 	const recoveredAfterEdits = await fixtureRequest(fixture, "/api/orders", await fixtureLogin(fixture, fixture.credential_id, fixture.password));
 	assert.equal(recoveredAfterEdits.json.accounts[0].account.modality, "takeaway");
 	assert.equal(recoveredAfterEdits.json.accounts[0].account.table_id, accountRow.account.table_id ?? recoveredAfterEdits.json.tables.find(item => item.name === "Mesa Firefox").id);
 	assert.equal(recoveredAfterEdits.json.accounts[0].draft_lines[0].line_total_minor, "14250");
 	await page.screenshot({ path: path.join(screenshotDirectory, "orders-account-reconciled.png"), fullPage: true });
-	console.log("PASS: HTTPS Firefox account/table/modality/line flows, responsive screenshots, exact durable intent before POST, dropped committed response recovered by same key after reload, single account.");
+	console.log("PASS: HTTPS Firefox account/table/modality/line flows, responsive screenshots, exact durable intent before POST, dropped committed response recovered by same key in peer tab, single account after reload.");
+}
+
+async function qualifyOrderQuote(fixture,page) {
+ const a=await fixtureLogin(fixture,fixture.credential_id,fixture.password);
+ try {
+  fixtureProcess.stdin.write("seed-paid-default\n");
+  let product;
+  for(let i=0;i<30;i++){
+   const state=await fixtureRequest(fixture,"/api/catalog",a);
+   product=state.json?.products.find(p=>p.name==="Café de olla");
+   if(product?.version==="2")break;
+   await new Promise(resolve=>setTimeout(resolve,100));
+  }
+  assert.equal(product.version,"2");
+  assert.equal(product.choice_groups[0].options[0].price_delta_minor,"500");
+  await page.getByRole("button",{name:"Actualizar catálogo"}).click();
+  const w=page.getByRole("region",{name:"Cuentas y mesas"});
+  await w.getByLabel("Producto",{exact:true}).selectOption(product.id);
+  await w.getByLabel("Cantidad",{exact:true}).fill("1");
+  const extra=w.getByRole("checkbox",{name:/Leche/});
+  assert.equal(await extra.isChecked(),true);
+  await w.getByText(/Total de la línea: MXN 47\.00/).waitFor();
+  await w.screenshot({path:path.join(screenshotDirectory,"orders-paid-default-visible.png")});
+  await extra.uncheck();
+  await w.getByText(/Total de la línea: MXN 42\.00/).waitFor();
+  await w.getByRole("button",{name:"Añadir línea"}).click();
+  await w.getByText(/1 × Café de olla · MXN 42\.00/).waitFor();
+  let snap=await fixtureRequest(fixture,"/api/orders",a);
+  const plain=snap.json.accounts[0].draft_lines.find(line=>line.product_id===product.id&&line.line_total_minor==="4200");
+  assert.equal(plain.applied_options.length,0);
+  await extra.check();
+  await w.getByText(/Total de la línea: MXN 47\.00/).waitFor();
+  await w.getByRole("button",{name:"Añadir línea"}).click();
+  await w.getByText(/1 × Café de olla · MXN 47\.00/).waitFor();
+  snap=await fixtureRequest(fixture,"/api/orders",a);
+  const paid=snap.json.accounts[0].draft_lines.find(line=>line.product_id===product.id&&line.line_total_minor==="4700");
+  assert.equal(paid.applied_options.length,1);
+  assert.equal(snap.json.accounts[0].total_minor,"23150");
+  await w.screenshot({path:path.join(screenshotDirectory,"orders-paid-default-committed.png")});
+  const price=await fixtureRequest(fixture,"/api/catalog/mutations",{...a,method:"POST",body:{operation:"product.price.modify",idempotency_key:crypto.randomUUID(),id:product.id,expected_version:"2",price_minor:"4300",currency_code:"MXN",currency_scale:2}});
+  assert.equal(price.status,200);
+  await page.getByRole("button",{name:"Actualizar catálogo"}).click();
+  await w.getByText(/El catálogo cambió/).waitFor();
+  let sent=0;
+  await page.route("**/api/orders/mutations",async route=>{sent++;await route.continue()});
+  await w.getByRole("button",{name:"Añadir línea"}).click();
+  await w.getByRole("alert").filter({hasText:"Selecciona de nuevo"}).waitFor();
+  assert.equal(sent,0);
+  await w.getByRole("button",{name:"Actualizar selección"}).click();
+  await w.getByText(/Total de la línea: MXN 48\.00/).waitFor();
+  await page.unroute("**/api/orders/mutations");
+  await page.setViewportSize({width:390,height:844});
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+  await w.screenshot({path:path.join(screenshotDirectory,"orders-paid-default-mobile.png")});
+  await page.setViewportSize({width:1440,height:900});
+  const restore=await fixtureRequest(fixture,"/api/catalog/mutations",{...a,method:"POST",body:{operation:"product.price.modify",idempotency_key:crypto.randomUUID(),id:product.id,expected_version:"3",price_minor:"4200",currency_code:"MXN",currency_scale:2}});
+  assert.equal(restore.status,200);
+  console.log("PASS: paid default visible (4700); explicit empty (4200); exact persisted lines; stale quote sends zero; updated quote (4800); responsive Firefox");
+ } finally { await fixtureRequest(fixture,"/api/logout",{...a,method:"POST"}); }
 }
 
 async function main() {
@@ -508,6 +626,9 @@ async function main() {
 	await qualifyOwnSessions(fixture, page);
 	await qualifySelectiveShiftEnd(fixture, page, loginButton);
 	await qualifyOrdersWorkspace(fixture, page, loginButton);
+ await qualifyOrderQuote(fixture,page);
+ await page.getByRole("button",{name:"Volver al catálogo"}).click();
+ await page.getByRole("heading",{name:"Crear categoría"}).waitFor();
 	await page.screenshot({ path: path.join(screenshotDirectory, "desktop-catalog.png"), fullPage: true });
 	await page.getByLabel("Nombre", { exact: true }).first().fill("Categoría Firefox");
 	await page.getByRole("button", { name: "Crear categoría" }).click();

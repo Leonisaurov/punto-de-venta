@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"strings"
 
 	"github.com/Leonisaurov/punto-de-venta/internal/authentication"
 	"github.com/Leonisaurov/punto-de-venta/internal/authorization"
@@ -42,11 +43,16 @@ func (service *Service) ReconcileMutation(ctx context.Context, token authenticat
 	var err error
 	switch command.Operation {
 	case "table.create":
+		command.Name = strings.TrimSpace(command.Name)
+		if command.Name == "" || len([]rune(command.Name)) > 80 {
+			return ReconciliationResult{}, ErrInvalidCommand
+		}
 		permission = authorization.PermissionOrdersTableManage
 		intent = struct{ Key, Name string }{command.Key, command.Name}
 	case "table.rename":
+		command.Name = strings.TrimSpace(command.Name)
 		accountID, err = parseID(command.TableID)
-		if err != nil || command.ExpectedAccountVersion <= 0 || command.Name == "" {
+		if err != nil || command.ExpectedAccountVersion <= 0 || command.Name == "" || len([]rune(command.Name)) > 80 {
 			return ReconciliationResult{}, ErrInvalidCommand
 		}
 		permission = authorization.PermissionOrdersTableManage
