@@ -588,6 +588,7 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 		revokedMoveBody = body;
 		const headers = await route.request().allHeaders();
 		revokedMoveCommit = await fixtureRequest(fixture, "/api/orders/mutations", { method: "POST", cookie: headers.cookie, csrf: headers["x-csrf-token"], body });
+		if (revokedMoveCommit.status !== 200) console.log(`DEBUG reverse move response: ${JSON.stringify({ status: revokedMoveCommit.status, body, response: revokedMoveCommit.json })}`);
 		assert.equal(revokedMoveCommit.status, 200, `reverse confirmed-line move should commit before its response is dropped: ${JSON.stringify(revokedMoveCommit.json)}`);
 		await route.abort("failed");
 	});
