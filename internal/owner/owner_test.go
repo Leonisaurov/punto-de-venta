@@ -225,8 +225,14 @@ func TestAttendedApprovalRequiresLocalConfirmationFreshOwnerPasswordAndExactInte
 		t.Fatal(err)
 	}
 	called := 0
+	confirmedIntent := intent
 	request := ApprovalRequest{ActorID: testOwnerActorID, CredentialID: fixture.credential, Password: testOwnerPassword,
-		Intent: intent, ConfirmAtPrimaryComputer: func(context.Context) error { return nil }}
+		Intent: intent, ConfirmAtPrimaryComputer: func(_ context.Context, confirmed ApprovalIntent) error {
+			if confirmed != confirmedIntent {
+				return errors.New("local confirmation intent mismatch")
+			}
+			return nil
+		}}
 	effect := func(_ context.Context, _ *sql.Tx, got ApprovalIntent) error {
 		called++
 		if got != intent {
@@ -247,6 +253,39 @@ func TestAttendedApprovalRequiresLocalConfirmationFreshOwnerPasswordAndExactInte
 	if called != 0 {
 		t.Fatalf("effect called after denials: %d", called)
 	}
+	cancelledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	confirmations := 0
+	cancelledRequest := request
+	cancelledRequest.ConfirmAtPrimaryComputer = func(context.Context, ApprovalIntent) error {
+		confirmations++
+		return nil
+	}
+	if err := fixture.enroller.ApproveAtPrimaryComputer(cancelledCtx, fixture.vault, cancelledRequest, effect); !errors.Is(err, ErrApprovalRejected) {
+		t.Fatalf("pre-cancelled approval error = %v; want ErrApprovalRejected", err)
+	}
+	if confirmations != 0 {
+		t.Fatalf("pre-cancelled request invoked local confirmation %d times", confirmations)
+	}
+	callbackCancelled, stopCallback := context.WithCancel(ctx)
+	cancelDuringConfirmation := request
+	cancelDuringConfirmation.ConfirmAtPrimaryComputer = func(context.Context, ApprovalIntent) error {
+		stopCallback()
+		return nil
+	}
+	if err := fixture.enroller.ApproveAtPrimaryComputer(callbackCancelled, fixture.vault, cancelDuringConfirmation, effect); !errors.Is(err, ErrApprovalRejected) {
+		t.Fatalf("cancelled-during-confirmation approval error = %v; want ErrApprovalRejected", err)
+	}
+	stopCallback()
+	otherIntent, err := NewApprovalIntent(installationID, "00000000000000000000000000000005", "00000000000000000000000000000006")
+	if err != nil {
+		t.Fatal(err)
+	}
+	confirmedIntent = otherIntent
+	if err := fixture.enroller.ApproveAtPrimaryComputer(ctx, fixture.vault, request, effect); !errors.Is(err, ErrApprovalRejected) {
+		t.Fatalf("confirmation for a different intent error = %v; want ErrApprovalRejected", err)
+	}
+	confirmedIntent = intent
 	if err := fixture.enroller.ApproveAtPrimaryComputer(ctx, fixture.vault, request, effect); err != nil {
 		t.Fatalf("valid attended owner approval: %v", err)
 	}

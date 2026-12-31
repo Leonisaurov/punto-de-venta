@@ -30,11 +30,13 @@ func NewApprovalIntent(installationID, enrollmentID, deviceChallengeID string) (
 }
 
 type ApprovalRequest struct {
-	ActorID                  identity.ActorID
-	CredentialID             credential.CredentialID
+	ActorID      identity.ActorID
+	CredentialID credential.CredentialID
+	// Password is sensitive input. This package never logs or serializes the
+	// request; callers must not include it in diagnostics or persistent state.
 	Password                 string
 	Intent                   ApprovalIntent
-	ConfirmAtPrimaryComputer func(context.Context) error
+	ConfirmAtPrimaryComputer func(context.Context, ApprovalIntent) error
 }
 
 type ApprovalEffect func(context.Context, *sql.Tx, ApprovalIntent) error
@@ -50,7 +52,10 @@ func (enroller *Enroller) ApproveAtPrimaryComputer(ctx context.Context, vault *k
 	if enroller == nil || ctx == nil || vault == nil || request.ConfirmAtPrimaryComputer == nil || effect == nil || request.Password == "" || !stableID(request.installation()) || !stableID(request.Intent.enrollmentID) || !stableID(request.Intent.deviceChallengeID) {
 		return ErrApprovalRejected
 	}
-	if err := request.ConfirmAtPrimaryComputer(ctx); err != nil {
+	if ctx.Err() != nil {
+		return ErrApprovalRejected
+	}
+	if err := request.ConfirmAtPrimaryComputer(ctx, request.Intent); err != nil || ctx.Err() != nil {
 		return ErrApprovalRejected
 	}
 	return vault.WithStoreLease(ctx, func(lease *keycustody.StoreLease) error {

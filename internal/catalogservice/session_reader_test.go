@@ -1,12 +1,14 @@
 package catalogservice
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"path/filepath"
 	"strconv"
+	"sync"
 	"testing"
 	"time"
 
@@ -422,4 +424,296 @@ func sessionMutationRecordCounts(ctx context.Context, lease *keycustody.StoreLea
 		return nil
 	})
 	return counts, err
+}
+
+func TestSessionReaderReconcilesOnlyExactAuthorizedPersistedCommand(t *testing.T) {
+	ctx := context.Background()
+	directory := filepath.Join(t.TempDir(), "synthetic-reconciliation-installation")
+	const unlock = "synthetic reconciliation unlock passphrase"
+	vault, _, err := keycustody.Initialize(ctx, directory, unlock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if vault != nil {
+			_ = vault.Close()
+		}
+	}()
+	actor, err := identity.ParseActorID("00000000000000000000000000000081")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const role = "00000000000000000000000000000082"
+	currency, err := money.NewCurrency("MXN", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	basePrice, err := money.ParseDecimal(currency, "5.00")
+	if err != nil {
+		t.Fatal(err)
+	}
+	categoryID, err := catalog.NewID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	productID, err := catalog.NewID()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := vault.WithStore(func(store *storage.Store) error {
+		return store.Transaction(ctx, func(tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO roles(role_id,name,is_enabled) VALUES(?, 'synthetic reconciliation clerk', 1)`, role); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO actors(actor_id,role_id,is_enabled) VALUES(?,?,1)`, actor.String(), role); err != nil {
+				return err
+			}
+			for _, permission := range []authorization.Permission{authorization.PermissionCatalogCreate, authorization.PermissionCatalogEdit, authorization.PermissionCatalogArchive, authorization.PermissionCatalogPriceModify} {
+				if _, err := tx.ExecContext(ctx, `INSERT INTO role_permission_grants(role_id,permission_id) VALUES(?,?)`, role, string(permission)); err != nil {
+					return err
+				}
+			}
+			if err := catalog.InsertCategory(ctx, tx, catalog.Category{ID: categoryID, Name: "Categoría de reconciliación", IsActive: true, Version: 1}); err != nil {
+				return err
+			}
+			return catalog.InsertProduct(ctx, tx, catalog.Product{ID: productID, Name: "Producto de reconciliación", CategoryID: categoryID, BasePrice: basePrice, IsActive: true, Version: 1})
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var credentialID credential.CredentialID
+	var committed json.RawMessage
+	command := SessionCommand{Operation: "product.price.modify", Key: "uncertain-commit-same-key", ID: productID.String(), ExpectedVersion: 1, PriceMinor: 9007199254740993, CurrencyCode: "MXN", CurrencyScale: 2}
+	if err := vault.WithStoreLease(ctx, func(lease *keycustody.StoreLease) error {
+		installation, err := lease.InstallationID()
+		if err != nil {
+			return err
+		}
+		verifier, err := credential.NewLeaseVerifier(lease, credential.CandidateOWASP9MiB, 1, 0)
+		if err != nil {
+			return err
+		}
+		credentialID, err = verifier.CreatePasswordCredential(ctx, actor, "synthetic reconciliation password")
+		if err != nil {
+			return err
+		}
+		config := authentication.SyntheticConfig()
+		config.InstallationScope = installation
+		sessions, err := authentication.NewService(verifier, config)
+		if err != nil {
+			return err
+		}
+		defer sessions.Close()
+		token, err := sessions.Login(ctx, credentialID, "synthetic reconciliation password", authentication.SessionOptions{AbsoluteLifetime: time.Hour, InactivityLifetime: 30 * time.Minute})
+		if err != nil {
+			return err
+		}
+		reader, err := NewSessionReader(lease, sessions)
+		if err != nil {
+			return err
+		}
+		expiredToken, err := sessions.Login(ctx, credentialID, "synthetic reconciliation password", authentication.SessionOptions{AbsoluteLifetime: time.Nanosecond, InactivityLifetime: time.Second})
+		if err != nil {
+			return err
+		}
+		time.Sleep(time.Millisecond)
+		if _, err := reader.Reconcile(ctx, expiredToken, command); !errors.Is(err, authentication.ErrSessionInvalid) {
+			return errors.New("expired current session still reconciled a result")
+		}
+		// Simulate a lost response: the mutation committed, but the caller only
+		// receives the response by querying the same command/key after reconnect.
+		committed, err = reader.Mutate(ctx, token, command)
+		if err != nil {
+			return err
+		}
+		if !bytes.Contains(committed, []byte(`"price":"90071992547409.93"`)) {
+			return errors.New("reconciled exact-money response lost integer precision")
+		}
+		before, err := sessionMutationRecordCounts(ctx, lease)
+		if err != nil {
+			return err
+		}
+		const concurrentReads = 8
+		readResults := make(chan ReconciliationResult, concurrentReads)
+		readErrors := make(chan error, concurrentReads)
+		var wait sync.WaitGroup
+		for i := 0; i < concurrentReads; i++ {
+			wait.Add(1)
+			go func() {
+				defer wait.Done()
+				result, err := reader.Reconcile(ctx, token, command)
+				readResults <- result
+				readErrors <- err
+			}()
+		}
+		wait.Wait()
+		close(readResults)
+		close(readErrors)
+		for err := range readErrors {
+			if err != nil {
+				return err
+			}
+		}
+		for result := range readResults {
+			if result.State != ReconciliationConfirmed || string(result.Result) != string(committed) {
+				return errors.New("concurrent reconciliation did not return the exact persisted result")
+			}
+		}
+		after, err := sessionMutationRecordCounts(ctx, lease)
+		if err != nil || before != after {
+			return errors.New("reconciliation changed catalog, audit, outbox, or idempotency state")
+		}
+		wrongRequest := command
+		wrongRequest.PriceMinor++
+		wrong, err := reader.Reconcile(ctx, token, wrongRequest)
+		if err != nil || wrong.State != ReconciliationInconclusive || len(wrong.Result) != 0 {
+			return errors.New("mismatched request fingerprint revealed a persisted result")
+		}
+		wrongOperation := SessionCommand{Operation: "product.update", Key: command.Key, ID: command.ID, ExpectedVersion: 2, Name: "Cambio ajeno", CategoryID: categoryID.String()}
+		wrong, err = reader.Reconcile(ctx, token, wrongOperation)
+		if err != nil || wrong.State != ReconciliationInconclusive || len(wrong.Result) != 0 {
+			return errors.New("mismatched operation revealed a persisted result")
+		}
+		missingCommand := command
+		missingCommand.Key = "not-yet-committed"
+		missing, err := reader.Reconcile(ctx, token, missingCommand)
+		if err != nil || missing.State != ReconciliationInconclusive || len(missing.Result) != 0 {
+			return errors.New("missing operation was not reported as inconclusive")
+		}
+		if err := createReconciliationRollbackTrigger(ctx, lease); err != nil {
+			return err
+		}
+		rolledBack := SessionCommand{Operation: "category.create", Key: "rollback-before-commit", Name: "No persistir"}
+		beforeRollback, err := sessionMutationRecordCounts(ctx, lease)
+		if err != nil {
+			return err
+		}
+		if _, err := reader.Mutate(ctx, token, rolledBack); !errors.Is(err, ErrPersistence) {
+			return errors.New("injected pre-commit idempotency failure did not roll back")
+		}
+		afterRollback, err := sessionMutationRecordCounts(ctx, lease)
+		if err != nil || beforeRollback != afterRollback {
+			return errors.New("failed command left domain, audit, outbox, or idempotency state")
+		}
+		rolledBackResult, err := reader.Reconcile(ctx, token, rolledBack)
+		if err != nil || rolledBackResult.State != ReconciliationInconclusive || len(rolledBackResult.Result) != 0 {
+			return errors.New("rolled-back command was reported as confirmed")
+		}
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `DROP TRIGGER test_reject_reconcile_idempotency`)
+			return err
+		}); err != nil {
+			return err
+		}
+		if _, err := reader.Reconcile(ctx, token, command); err != nil {
+			return err
+		}
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `DELETE FROM role_permission_grants WHERE role_id=? AND permission_id=?`, role, string(authorization.PermissionCatalogPriceModify))
+			return err
+		}); err != nil {
+			return err
+		}
+		if _, err := reader.Reconcile(ctx, token, command); !errors.Is(err, ErrForbidden) {
+			return errors.New("revoked current permission still exposed reconciliation result")
+		}
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `INSERT INTO role_permission_grants(role_id,permission_id) VALUES(?,?)`, role, string(authorization.PermissionCatalogPriceModify))
+			return err
+		}); err != nil {
+			return err
+		}
+		otherActor, err := identity.ParseActorID("00000000000000000000000000000083")
+		if err != nil {
+			return err
+		}
+		const otherRole = "00000000000000000000000000000084"
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO roles(role_id,name,is_enabled) VALUES(?, 'synthetic other actor', 1)`, otherRole); err != nil {
+				return err
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO actors(actor_id,role_id,is_enabled) VALUES(?,?,1)`, otherActor.String(), otherRole); err != nil {
+				return err
+			}
+			_, err := tx.ExecContext(ctx, `INSERT INTO role_permission_grants(role_id,permission_id) VALUES(?,?)`, otherRole, string(authorization.PermissionCatalogPriceModify))
+			return err
+		}); err != nil {
+			return err
+		}
+		otherCredential, err := verifier.CreatePasswordCredential(ctx, otherActor, "synthetic different actor password")
+		if err != nil {
+			return err
+		}
+		otherToken, err := sessions.Login(ctx, otherCredential, "synthetic different actor password", authentication.SessionOptions{AbsoluteLifetime: time.Hour, InactivityLifetime: 30 * time.Minute})
+		if err != nil {
+			return err
+		}
+		otherResult, err := reader.Reconcile(ctx, otherToken, command)
+		if err != nil || otherResult.State != ReconciliationInconclusive || len(otherResult.Result) != 0 {
+			return errors.New("another actor's scope revealed the stored idempotency result")
+		}
+		sessions.RevokeSession(token)
+		if _, err := reader.Reconcile(ctx, token, command); !errors.Is(err, authentication.ErrSessionInvalid) {
+			return errors.New("expired/revoked session still reconciled a result")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("exercise exact authorized read-only reconciliation: %v", err)
+	}
+
+	if err := vault.Close(); err != nil {
+		t.Fatal(err)
+	}
+	vault = nil
+	reopened, err := keycustody.Open(directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vault = reopened
+	if err := vault.UnlockOwner(ctx, unlock); err != nil {
+		t.Fatal(err)
+	}
+	if err := vault.WithStoreLease(ctx, func(lease *keycustody.StoreLease) error {
+		verifier, err := credential.NewLeaseVerifier(lease, credential.CandidateOWASP9MiB, 1, 0)
+		if err != nil {
+			return err
+		}
+		config := authentication.SyntheticConfig()
+		installation, err := lease.InstallationID()
+		if err != nil {
+			return err
+		}
+		config.InstallationScope = installation
+		sessions, err := authentication.NewService(verifier, config)
+		if err != nil {
+			return err
+		}
+		defer sessions.Close()
+		token, err := sessions.Login(ctx, credentialID, "synthetic reconciliation password", authentication.SessionOptions{AbsoluteLifetime: time.Hour, InactivityLifetime: 30 * time.Minute})
+		if err != nil {
+			return err
+		}
+		reader, err := NewSessionReader(lease, sessions)
+		if err != nil {
+			return err
+		}
+		result, err := reader.Reconcile(ctx, token, command)
+		if err != nil {
+			return err
+		}
+		if result.State != ReconciliationConfirmed || string(result.Result) != string(committed) {
+			return errors.New("restart/relogin did not recover the exact committed result")
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("reconcile the durable result after encrypted Vault restart and relogin: %v", err)
+	}
+}
+
+func createReconciliationRollbackTrigger(ctx context.Context, lease *keycustody.StoreLease) error {
+	return lease.Transaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `CREATE TRIGGER test_reject_reconcile_idempotency BEFORE INSERT ON idempotency_records WHEN NEW.idempotency_key='rollback-before-commit' BEGIN SELECT RAISE(ABORT, 'synthetic idempotency failure'); END`)
+		return err
+	})
 }

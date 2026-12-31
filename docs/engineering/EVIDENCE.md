@@ -602,3 +602,35 @@ ok   github.com/Leonisaurov/punto-de-venta/internal/enrollment  1.019s
 ```
 
 No actual enrollment HTTP route, browser UI, invitation consume, persistent device binding, durable owner mutation or production authority was added. Firefox qualification is cumulative preservation evidence, not proof of attended primary-computer approval.
+
+### Phase 1C.12 + 1C.11C cancellation follow-up — local evidence (hosted pending)
+
+`SessionReader.Reconcile` reuses the existing encrypted installation's `idempotency_records`. It accepts the original complete `SessionCommand`, validates current session and permission, derives actor scope from the authenticated token and lease, and returns the stored result only when the existing SHA-256 fingerprint matches exactly. Missing and hash/operation-mismatched keys return the same empty `ReconciliationInconclusive` state. It performs no catalog, audit, outbox, or idempotency writes and never invokes the mutation. A fresh session after closing/reopening/unlocking the encrypted Vault and relogging as the same actor recovered the exact previously committed response. Eight concurrent reads returned the same response and left all five domain/audit/outbox/idempotency counts unchanged. A trigger-injected idempotency insert failure rolled back the catalog change and reconciliation stayed inconclusive. Current permission revocation and expired/revoked sessions fail closed; another actor's scope reveals no result. Exact `9007199254740993` minor units remain the decimal string `90071992547409.93`.
+
+Approval cancellation follow-up passes: pre-canceled context skips the confirmation callback; cancellation inside it is detected before credential/effect work; the callback receives the exact opaque intent and confirmation for another intent is rejected. `ApprovalRequest.Password` is sensitive caller input and is not logged or serialized by this implementation; no observed disclosure is claimed.
+
+```text
+$ GOCACHE=/tmp/pdv-gocache GOPATH=/tmp/pdv-gopath /tmp/go/bin/go test -p=1 -parallel=1 -timeout=90s ./internal/catalogservice ./internal/owner -run 'Test(SessionReaderReconcilesOnlyExactAuthorizedPersistedCommand|AttendedApprovalRequiresLocalConfirmationFreshOwnerPasswordAndExactIntent)$' -count=1 -v
+=== RUN   TestSessionReaderReconcilesOnlyExactAuthorizedPersistedCommand
+--- PASS: TestSessionReaderReconcilesOnlyExactAuthorizedPersistedCommand (0.87s)
+PASS
+ok   github.com/Leonisaurov/punto-de-venta/internal/catalogservice  0.881s
+=== RUN   TestAttendedApprovalRequiresLocalConfirmationFreshOwnerPasswordAndExactIntent
+--- PASS: TestAttendedApprovalRequiresLocalConfirmationFreshOwnerPasswordAndExactIntent (0.55s)
+PASS
+ok   github.com/Leonisaurov/punto-de-venta/internal/owner  0.555s
+```
+
+```text
+$ GOCACHE=/tmp/pdv-gocache GOPATH=/tmp/pdv-gopath /tmp/go/bin/go test -p=1 -parallel=1 -timeout=120s ./internal/catalogservice ./internal/owner -count=1
+ok   github.com/Leonisaurov/punto-de-venta/internal/catalogservice  5.205s
+ok   github.com/Leonisaurov/punto-de-venta/internal/owner  5.723s
+```
+
+```text
+$ CGO_ENABLED=1 GOCACHE=/tmp/pdv-gocache GOPATH=/tmp/pdv-gopath /tmp/go/bin/go test -race -p=1 -parallel=1 -timeout=120s ./internal/catalogservice ./internal/owner -run 'Test(SessionReaderReconcilesOnlyExactAuthorizedPersistedCommand|AttendedApprovalRequiresLocalConfirmationFreshOwnerPasswordAndExactIntent)$' -count=1
+ok   github.com/Leonisaurov/punto-de-venta/internal/catalogservice  5.399s
+ok   github.com/Leonisaurov/punto-de-venta/internal/owner  3.172s
+```
+
+All results above are local Linux/Go 1.27.5 synthetic-fixture evidence. Full hosted application/race/Firefox and Linux/Windows matrix are pending for the final source SHA. Not tested here: public API/browser persistence, production sessions, physical power-loss durability, device binding, sales/cash or unknown-commit behavior outside current catalog idempotency semantics. Never treat inconclusive as proof of non-commit or retry with a new key.

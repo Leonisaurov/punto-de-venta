@@ -37,6 +37,25 @@ type SessionCommand struct {
 	CurrencyScale   uint8
 }
 
+// ReconciliationState describes only what the authoritative idempotency
+// record proves. An inconclusive result may mean no record exists yet, a
+// request is still in flight, or the supplied operation/key/fingerprint does
+// not match. It never authorizes retry with another key.
+type ReconciliationState uint8
+
+const (
+	ReconciliationInconclusive ReconciliationState = iota
+	ReconciliationConfirmed
+)
+
+// ReconciliationResult is read-only evidence for the exact command supplied
+// by the currently authenticated actor. Result is present only when the
+// persisted request fingerprint matches exactly.
+type ReconciliationResult struct {
+	State  ReconciliationState
+	Result json.RawMessage
+}
+
 // Mutate authorizes the live session and current permission before consulting
 // actor-scoped idempotency, then commits the domain change and records together
 // in the lease-owned transaction.
@@ -62,17 +81,8 @@ func (reader *SessionReader) Mutate(ctx context.Context, token authentication.Se
 		if err != nil {
 			return err
 		}
-		permission := authorization.PermissionCatalogCreate
-		switch command.Operation {
-		case "category.create", "product.create":
-			permission = authorization.PermissionCatalogCreate
-		case "category.update", "product.update":
-			permission = authorization.PermissionCatalogEdit
-		case "product.price.modify":
-			permission = authorization.PermissionCatalogPriceModify
-		case "category.archive", "product.archive":
-			permission = authorization.PermissionCatalogArchive
-		default:
+		permission, ok := sessionCommandPermission(command.Operation)
+		if !ok {
 			return ErrInvalidCommand
 		}
 		if !authorization.Evaluate(policy, &principal, permission).Allowed {
@@ -110,6 +120,82 @@ func (reader *SessionReader) Mutate(ctx context.Context, token authentication.Se
 		return nil, err
 	}
 	return result, nil
+}
+
+// Reconcile validates the current session, actor, installation and operation
+// permission before reading the existing idempotency record for this exact
+// command. It does not invoke a mutation or write domain, audit, outbox, or
+// idempotency state. Absence and a mismatched fingerprint intentionally have
+// the same inconclusive response so a guessed key cannot reveal record
+// existence. An inconclusive result is not evidence that an in-flight command
+// did not commit and must never trigger a retry under a new key.
+func (reader *SessionReader) Reconcile(ctx context.Context, token authentication.SessionToken, command SessionCommand) (ReconciliationResult, error) {
+	if reader == nil || reader.lease == nil || reader.sessions == nil || ctx == nil {
+		return ReconciliationResult{}, ErrInvalidService
+	}
+	if command.Operation == "" || !validIdempotencyKey(command.Key) {
+		return ReconciliationResult{}, ErrInvalidCommand
+	}
+	request, err := json.Marshal(command)
+	if err != nil {
+		return ReconciliationResult{}, ErrInvalidCommand
+	}
+	hash := sha256.Sum256(request)
+	result := ReconciliationResult{State: ReconciliationInconclusive}
+	err = reader.lease.Transaction(ctx, func(tx *sql.Tx) error {
+		authenticated, err := reader.sessions.Validate(ctx, tx, token)
+		if err != nil {
+			return err
+		}
+		principal, policy, err := identity.ResolveForInstallation(ctx, tx, authenticated.ActorID, reader.lease, nil)
+		if err != nil {
+			return err
+		}
+		permission, ok := sessionCommandPermission(command.Operation)
+		if !ok {
+			return ErrInvalidCommand
+		}
+		if !authorization.Evaluate(policy, &principal, permission).Allowed {
+			return ErrForbidden
+		}
+		actor, err := catalog.ParseID(string(principal.UserID()))
+		if err != nil {
+			return ErrInvalidActor
+		}
+		var savedHash []byte
+		var saved string
+		err = tx.QueryRowContext(ctx, `SELECT request_hash, response_json FROM idempotency_records WHERE scope=? AND idempotency_key=?`, actorScope(actor), command.Key).Scan(&savedHash, &saved)
+		if errors.Is(err, sql.ErrNoRows) || (err == nil && !bytes.Equal(savedHash, hash[:])) {
+			return nil
+		}
+		if err != nil {
+			return storageError(ctx)
+		}
+		if !json.Valid([]byte(saved)) {
+			return ErrPersistence
+		}
+		result = ReconciliationResult{State: ReconciliationConfirmed, Result: json.RawMessage(append([]byte(nil), saved...))}
+		return nil
+	})
+	if err != nil {
+		return ReconciliationResult{}, err
+	}
+	return result, nil
+}
+
+func sessionCommandPermission(operation string) (authorization.Permission, bool) {
+	switch operation {
+	case "category.create", "product.create":
+		return authorization.PermissionCatalogCreate, true
+	case "category.update", "product.update":
+		return authorization.PermissionCatalogEdit, true
+	case "product.price.modify":
+		return authorization.PermissionCatalogPriceModify, true
+	case "category.archive", "product.archive":
+		return authorization.PermissionCatalogArchive, true
+	default:
+		return "", false
+	}
 }
 
 func applySessionCommand(ctx context.Context, tx *sql.Tx, actor catalog.ID, c SessionCommand, at string) (json.RawMessage, error) {

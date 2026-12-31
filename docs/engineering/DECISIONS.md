@@ -310,3 +310,11 @@ A synthetic regression demonstrated that JSON could serialize the earlier secret
 ## Phase 1C.11A cumulative CI qualification preparation
 
 The validated synthetic candidate needs hosted native Windows/Linux and trusted Firefox verification before further integration. Add a targeted Linux race check for the isolated invitation lifecycle to the existing application qualification job, not a new job. Include the package in storage integration push/PR path filters and its explicit native test graph; the existing full Go suite already runs it. Keep CGO disabled for native portable executable builds; the race test alone selects CGO_ENABLED=1. Update artifact/summary label to match the cumulative candidate. Both workflow_dispatch triggers are retained; feature-branch pushes alone do not trigger qualification. Static validation is not hosted execution or a race result.
+
+## Phase 1C.11C follow-up — cancellation and exact attended intent
+
+The trusted local confirmation callback receives the exact opaque `ApprovalIntent` and is not invoked if its context is already canceled. Cancellation is checked again immediately after callback return, before credential proof or effect. No reusable proof is issued. `ApprovalRequest.Password` stays in-memory input and must not be logged or serialized; code review found no package logging/serialization path and does not claim an observed leak.
+
+## Phase 1C.12 — query existing catalog idempotency result
+
+Reuse `idempotency_records` and the `SessionReader` live lease boundary. A reconciliation request contains the complete original `SessionCommand`; derive actor/scope from the current token and installation, revalidate current permission before lookup, and compare the exact existing SHA-256 request fingerprint. Return the stored result only on exact match. Missing and mismatched records have the same empty/inconclusive response. This is a read-only lookup; it never retries or mutates. Client persistence/UX remains separate and must preserve the same operation key/intent across reconnection without retaining credentials or session tokens. Do not create a parallel ledger or infer that an inconclusive result was never committed.
