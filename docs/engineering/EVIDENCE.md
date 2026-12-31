@@ -383,3 +383,23 @@ Entry template:
 - Local follow-up on source commit `aebd587cac1d71967ceb686fba83cf17e821bb3c`: frontend locked install, Svelte check (0 errors, 0 warnings) and Vite 8.4.2 build passed after redirecting npm cache to private task-local storage. First installation could not create its default home cache; lockfile unchanged. Relevant native Go package regression `GOMAXPROCS=1 CGO_ENABLED=0 go test -p=1 -parallel=1 -timeout=90s -tags browserfixture ./internal/authentication ./internal/app ./internal/httpapi ./internal/catalogservice -count=1` passed all four packages (exit 0; process-group peak sampled RSS 255 MiB). Build-tagged fixture and HTTP packages compiled; `go build -p=1 -tags browserfixture -trimpath -o <private fixture> ./tools/ci-synthetic-browser` passed.
 - PASS: Playwright 1.66.1, real headless Firefox 162.0.1, private NSS profile with exported temporary CA trusted and HTTPS validation enabled. The first browser launch could not locate its profile in the default home; using private writable HOME, TMPDIR and XDG paths solved it without reducing TLS/sandbox protection. `node e2e/synthetic-browser.mjs` exited 0: `PASS: two sessions in ended shift rejected, former CSRF mutation denied, other shift preserved, open Firefox cleared draft.` Remaining inherited idle expiry, delayed response, identity isolation, offline, simulated visibility/focus, cookie switch, reload/back, permission and credential revocation regressions passed. 23 real screenshots retained privately (one new `shift-ended.png`); no real data. Browser process-group sampled peak RSS 259 MiB; guarded reserve 2560 MiB. No native suspension/physical devices tested.
 - Publication limitation: local candidate can be restored from a privacy-reviewed, verified Git bundle; Dot's shell has no authenticated GitHub push, no account login attempted, and the available connector cannot set the verified noreply author identity. Do not publish a commit that may leak private author metadata. Native agent must import the candidate, push normally and trigger exact-SHA hosted Go/Linux/Windows/Firefox runs. Local synthetic qualification PASS; hosted/platform qualification remains pending.
+
+### Phase 1C.9A candidate — local synthetic session inventory and revocation (2026-12-31 UTC)
+
+Source `d4912076e679f107d94e3ab4b0d0d7b1dd0bed8d`: separate local candidate branch, extends locally verified 1C.8. No remote CI or production use. Actual verified Go 1.27.5 Linux amd64, CGO=0, one worker, private task-local caches; sampled process-group guard admitted at 3072 MiB cap and 2560 MiB minimum system available reserve, no kernel-enforced cap claimed. Targeted app and regression command:
+
+```bash
+$ go test -p=1 -parallel=1 -timeout=60s -tags browserfixture ./internal/authentication ./internal/app ./internal/httpapi ./internal/catalogservice -count=1 -v
+=== RUN   TestOwnSessionInventoryAndSelectiveRevocation
+    own_sessions_test.go:122: PASS: opaque IDs, passive inventory, actor isolation, stale CSRF, current-session protection, selective and repeated revocation.
+--- PASS: TestOwnSessionInventoryAndSelectiveRevocation (0.23s)
+=== RUN   TestOwnSessionInventoryRejectsInvalidCredentialBinding
+--- PASS: TestOwnSessionInventoryRejectsInvalidCredentialBinding (0.15s)
+ok  github.com/Leonisaurov/punto-de-venta/internal/authentication  1.495s
+    synthetic_app_test.go:357: PASS: HTTPS inventory and revocation; forged origin, stale CSRF and caller deletion denied; selected cookie invalidated, caller preserved.
+ok  github.com/Leonisaurov/punto-de-venta/internal/app  3.004s
+ok  github.com/Leonisaurov/punto-de-venta/internal/httpapi  0.011s
+ok  github.com/Leonisaurov/punto-de-venta/internal/catalogservice  7.400s
+```
+
+Guard exit 0, peak RSS 245.7 MiB. Excerpt, irrelevant regression output omitted. The focused initial test failed because the fixture attempted a second enabled password for one actor; corrected fixture uses generation renewal, then the four-package regression passed. Local app test uses actual HTTPS and distinct trusted cookie jars. Plain demo route rejection passed. Own-session UI/browser accessibility, native Windows/Linux hosted qualification and real devices NOT TESTED. No schema/dependency changes; no production readiness claimed.

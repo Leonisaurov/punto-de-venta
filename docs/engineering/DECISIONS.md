@@ -283,3 +283,7 @@ For each later decision append one compact entry:
 ## Phase 1C.8 candidate — server-owned test shift assignment
 
 For SEC-02, exercise the existing session manager's selective revocation rather than introducing a second token or a public shift-close route. A `browserfixture`-only stdin control revokes a fixed synthetic scope; normal HTTP login accepts the existing credential and password only. The other fixture identity and unscoped sessions must remain valid. Keep real jornada lifecycle, accounting, administrator policy and production admission separate. No schema or dependency change.
+
+## Phase 1C.9A candidate — self-service volatile sessions
+
+Use an independent random non-bearer selector scoped by the currently authenticated actor and installation. Keep listing passive and revoke another own session only; current logout remains separate. A foreign or stale selector is an opaque no-op. Require CSRF even for own-session inventory to reject stale-page cookie swaps. Do not introduce a persistent session table, client-selected actor, device fingerprinting, administrator role or production routes. UI and complete hosted qualification follow separately.
