@@ -407,3 +407,10 @@ Reuse `idempotency_records` and the `SessionReader` live lease boundary. A recon
 ### Confirmed-line movement is an assignment, not a new confirmation
 
 A synthetic confirmed-line move must retain its original immutable `order_confirmation_lines` snapshot and `inventory_reservations` ownership. The live line may move only with an explicit `orders.confirmed_line.move` grant and expected versions for both confirmed accounts and each line. The source and destination must share currency/scale, modality and table assignment. The atomic transfer audit/outbox pair carries before/after snapshots; it does not claim preparation state, create a destination confirmation, change reservation totals or move payment. This is service-only until protected HTTP/UI recovery is separately qualified.
+
+## DEC-2C.1 — preparation task policy remains unselected
+
+- Status: schema-v13 immutable preparation rounds and line snapshots are the verified synthetic foundation. No station assignment or mutable task state is implemented.
+- The master spec lists category station defaults/product exceptions and shared or independent work, three acceptance modes, and multiple post-confirmation edit policies; it does not select a default. This repository also has no `orders.preparation.*` permission. Choosing one of these in service code would silently invent a business policy and authorization boundary.
+- Before a task lifecycle slice, define a fictional station registry and who can manage it; explicit line routing and duplicate semantics; whether one line can generate tasks for multiple stations and whether a shared task is completed once; the acceptance mode and legal transitions; and what happens to pending/in-preparation/prepared tasks after a confirmed-line move or edit. The next bounded implementation must create work only from new v13 rounds, use current explicit permission before replay, and commit task state, history, audit/outbox and exact idempotency result atomically. It must not backfill schema-v12 confirmations.
+- No production routing, station authentication, device binding, kitchen delivery, stock movement or payment behavior is implied by this decision.
