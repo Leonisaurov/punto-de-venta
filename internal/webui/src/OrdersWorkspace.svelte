@@ -61,6 +61,7 @@
 	let confirmedSelectionScope = $state("");
 	let confirmedMoveTargetID = $state("");
 	let joinTargetID = $state("");
+	let joinTargetScope = $state("");
 	let message = $state("");
 	let error = $state("");
 	let busy = $state(false);
@@ -75,6 +76,9 @@
 	let joinTargets = $derived(selectedView && !selectedView.confirmed && !selectedView.account.table_id
 		? snapshot.accounts.filter(item => item.account.id !== selectedView.account.id && item.account.status === "open" && !item.confirmed && !item.account.table_id && item.account.modality === selectedView.account.modality && item.account.currency_code === selectedView.account.currency_code && item.account.currency_scale === selectedView.account.currency_scale)
 		: []);
+	let selectedJoinTarget = $derived(joinTargets.find(item => item.account.id === joinTargetID));
+	let currentJoinTargetScope = $derived(selectedJoinTarget ? `${selectedJoinTarget.account.id}:${selectedJoinTarget.account.version}` : "");
+	let joinTargetValid = $derived(!!selectedJoinTarget && joinTargetScope === currentJoinTargetScope);
 	let transferSelectionValid = $derived(!!selectedView && transferSelectionScope === currentTransferScope && selectedTransferLines.length > 0 && selectedTransferLines.every(id => selectedView.draft_lines.some(line => line.id === id)));
 	let currentConfirmedScope = $derived(selectedView?.confirmed ? `${selectedView.account.id}:${selectedView.account.version}` : "");
 	let confirmedMoveTargets = $derived(selectedView?.confirmed
@@ -229,6 +233,7 @@
 		transferSelectionScope = id && snapshot.accounts.find(item => item.account.id === id)
 			? `${id}:${snapshot.accounts.find(item => item.account.id === id)!.account.version}` : "";
 		joinTargetID = "";
+		joinTargetScope = "";
 	}
 	function setModality(account: Account, modality: string): void { void send("account.modality.set", { account_id: account.id, expected_account_version: account.version, modality }); }
 	function assign(account: Account, tableID: string): void { void send("account.table.assign", { account_id: account.id, expected_account_version: account.version, table_id: tableID }); }
@@ -244,10 +249,16 @@
 		selectedTransferLines = [];
 	}
 	function joinSelected(): void {
-		const target = joinTargets.find(item => item.account.id === joinTargetID)?.account;
-		if (!selectedView || !target) return;
+		const target = selectedJoinTarget?.account;
+		if (!selectedView || !target || !joinTargetValid) return;
 		void send("account.draft.join", { account_id: selectedView.account.id, expected_account_version: selectedView.account.version, destination_account_id: target.id, expected_destination_version: target.version });
 		joinTargetID = "";
+		joinTargetScope = "";
+	}
+	function chooseJoinTarget(id: string): void {
+		joinTargetID = id;
+		const target = joinTargets.find(item => item.account.id === id)?.account;
+		joinTargetScope = target ? `${target.id}:${target.version}` : "";
 	}
 	function toggleConfirmedLine(line: Line, checked: boolean): void {
 		if (!selectedView?.confirmed) return;
@@ -318,7 +329,7 @@
 					<ul class="order-lines">{#each selectedView.draft_lines as line (line.id)}<li><span>{line.quantity} × {line.product_name} · {selectedView.account.currency_code} {minorDecimal(line.line_total_minor, selectedView.account.currency_scale)}{#if line.applied_options?.length}<small class="line-options">{line.applied_options.map(option=>option.option_name).join(" · ")}</small>{/if}</span><button type="button" class="secondary-button" onclick={() => editLine(selectedView.account, line)} disabled={selectedView.confirmed || !permits("order.draft_line.update") || busy || !online || blockedIdentity || !storageReady || !!pending}>Editar cantidad</button>{#if !selectedView.confirmed}<label class="transfer-line-choice"><input type="checkbox" checked={transferSelectionValid && selectedTransferLines.includes(line.id)} onchange={(event) => toggleTransferLine(line.id, event.currentTarget.checked)} disabled={!permits("account.draft.split") || busy || !online || blockedIdentity || !storageReady || !!pending} /> Dividir {line.product_name} · {line.quantity}</label>{:else}<label class="transfer-line-choice"><input type="checkbox" checked={confirmedSelectionValid && selectedConfirmedLines.some(item => item.line_id === line.id)} onchange={(event) => toggleConfirmedLine(line, event.currentTarget.checked)} disabled={!permits("account.confirmed_lines.move") || busy || !online || blockedIdentity || !storageReady || !!pending} /> Mover línea confirmada {line.product_name} · {line.quantity}</label>{/if}</li>{/each}</ul>
 					{#if !selectedView.confirmed && selectedView.draft_lines.length > 0 && permits("account.draft.split")}<button class="secondary-button" type="button" onclick={splitSelected} disabled={!transferSelectionValid || busy || !online || blockedIdentity || !storageReady || !!pending}>Dividir líneas seleccionadas</button>{/if}
 					{#if !selectedView.confirmed && selectedView.draft_lines.length > 0 && permits("account.draft.join")}
-						<label for="join-target">Integrar esta cuenta en</label><select id="join-target" bind:value={joinTargetID} disabled={busy || !online || blockedIdentity || !storageReady || !!pending}><option value="">Selecciona otra cuenta compatible</option>{#each joinTargets as candidate (candidate.account.id)}<option value={candidate.account.id}>Cuenta {candidate.account.id.slice(0, 8)} · {minorDecimal(candidate.total_minor, candidate.account.currency_scale)}</option>{/each}</select><button class="secondary-button" type="button" onclick={joinSelected} disabled={!joinTargetID || busy || !online || blockedIdentity || !storageReady || !!pending}>Integrar cuenta</button>
+						<label for="join-target">Integrar esta cuenta en</label><select id="join-target" value={joinTargetID} onchange={(event) => chooseJoinTarget(event.currentTarget.value)} disabled={busy || !online || blockedIdentity || !storageReady || !!pending}><option value="">Selecciona otra cuenta compatible</option>{#each joinTargets as candidate (candidate.account.id)}<option value={candidate.account.id}>Cuenta {candidate.account.id.slice(0, 8)} · {minorDecimal(candidate.total_minor, candidate.account.currency_scale)}</option>{/each}</select>{#if joinTargetID && !joinTargetValid}<p role="status">El destino cambió. Revísalo y vuelve a seleccionarlo antes de integrar.</p>{/if}<button class="secondary-button" type="button" onclick={joinSelected} disabled={!joinTargetValid || busy || !online || blockedIdentity || !storageReady || !!pending}>Integrar cuenta</button>
 					{/if}
 					{#if selectedView.confirmed && selectedView.draft_lines.length > 0 && permits("account.confirmed_lines.move")}
 						<label for="confirmed-move-target">Mover líneas confirmadas a</label><select id="confirmed-move-target" bind:value={confirmedMoveTargetID} disabled={busy || !online || blockedIdentity || !storageReady || !!pending}><option value="">Selecciona otra cuenta confirmada compatible</option>{#each confirmedMoveTargets as candidate (candidate.account.id)}<option value={candidate.account.id}>Cuenta {candidate.account.id.slice(0, 8)} · {minorDecimal(candidate.total_minor, candidate.account.currency_scale)}</option>{/each}</select><button class="secondary-button" type="button" onclick={moveConfirmedSelected} disabled={!confirmedMoveTargetID || !confirmedSelectionValid || busy || !online || blockedIdentity || !storageReady || !!pending}>Mover líneas confirmadas</button>

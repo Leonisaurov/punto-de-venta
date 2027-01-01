@@ -521,6 +521,27 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 	await workspace.getByLabel("Cuenta seleccionada").selectOption(otherAccount.account.id);
 	assert.equal(await workspace.getByRole("button", { name: "Dividir líneas seleccionadas" }).isDisabled(), true, "selection from another account may not enable split");
 	assert.equal(await workspace.locator('input[type="checkbox"]').evaluateAll(items => items.every(item => !item.checked)), true, "no transfer line from another account remains selected");
+	// Destination selection is a reviewed versioned intent too. Move the source
+	// to the target's modality, select it, then advance the target twice while
+	// keeping it compatible. Refreshing must invalidate the old consent.
+	await workspace.getByLabel("Modalidad").selectOption("takeaway");
+	await page.getByText("Cambio guardado.", { exact: true }).waitFor();
+	await workspace.getByLabel("Integrar esta cuenta en").selectOption(newAccount.account.id);
+	let beforeJoinRace = await page.evaluate(async () => fetch("/api/orders", { cache: "no-store" }).then(response => response.json()));
+	let joinTarget = beforeJoinRace.accounts.find(item => item.account.id === newAccount.account.id).account;
+	const actorLogin = await fixtureLogin(fixture, fixture.credential_id, fixture.password);
+	for (const modality of ["counter", "takeaway"]) {
+		const changed = await fixtureRequest(fixture, "/api/orders/mutations", { ...actorLogin, method: "POST", body: { operation: "account.modality.set", idempotency_key: `join-target-revision-${modality}`, account_id: joinTarget.id, expected_account_version: joinTarget.version, modality } });
+		assert.equal(changed.status, 200, `compatible target version advance should succeed: ${JSON.stringify(changed.json)}`);
+		joinTarget = changed.json.account;
+	}
+	await workspace.getByRole("button", { name: "Actualizar", exact: true }).click();
+	await workspace.getByText("El destino cambió. Revísalo y vuelve a seleccionarlo antes de integrar.").waitFor();
+	assert.equal(await workspace.getByRole("button", { name: "Integrar cuenta" }).isDisabled(), true, "a destination selection from an older version must not authorize the latest version");
+	await workspace.screenshot({ path: path.join(screenshotDirectory, "orders-stale-join-target-requires-review.png"), fullPage: true });
+	await workspace.getByLabel("Integrar esta cuenta en").selectOption("");
+	await workspace.getByLabel("Integrar esta cuenta en").selectOption(newAccount.account.id);
+	assert.equal(await workspace.getByRole("button", { name: "Integrar cuenta" }).isDisabled(), false, "explicitly reviewing the current target version should enable join");
 	await workspace.getByLabel("Mesa", { exact: true }).selectOption(table.json.tables.find(item => item.name === "Mesa Firefox").id);
 	await page.getByText("Cambio guardado.", { exact: true }).waitFor();
 	await workspace.getByText(/Mesa Firefox · active · 1 cuentas/).waitFor();
@@ -846,8 +867,10 @@ async function main() {
 	await qualifyOwnSessions(fixture, page);
 	await qualifySelectiveShiftEnd(fixture, page, loginButton);
 	await qualifyOrdersWorkspace(fixture, page, loginButton);
- await page.getByRole("button",{name:"Volver al catálogo"}).click();
- await page.getByRole("heading",{name:"Crear categoría"}).waitFor();
+	// Reset this transient view after the orders E2E. Reloading is a safe GET
+	// and keeps the authenticated session while returning to the catalog shell.
+	await page.goto(fixture.url, { waitUntil: "networkidle" });
+	await page.getByRole("heading", { name: "Crear categoría" }).waitFor();
 	await page.screenshot({ path: path.join(screenshotDirectory, "desktop-catalog.png"), fullPage: true });
 	await page.getByLabel("Nombre", { exact: true }).first().fill("Categoría Firefox");
 	await page.getByRole("button", { name: "Crear categoría" }).click();
