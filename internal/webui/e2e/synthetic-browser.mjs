@@ -618,8 +618,8 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 		confirmedMoveBody = body;
 		const headers = await route.request().allHeaders();
 		confirmedMoveCommit = await fixtureRequest(fixture, "/api/orders/mutations", { method: "POST", cookie: headers.cookie, csrf: headers["x-csrf-token"], body });
-		if (confirmedMoveCommit.status !== 200) console.error(`confirmed-line move fixture request/response: ${JSON.stringify({ body, response: confirmedMoveCommit })}`);
-		assert.equal(confirmedMoveCommit.status, 200, `confirmed-line move should commit before its response is dropped: ${JSON.stringify(confirmedMoveCommit.json)}`);
+		if (confirmedMoveCommit.status !== 200) throw new Error(`confirmed-line move fixture request/response: ${JSON.stringify({ body, response: confirmedMoveCommit })}`);
+		assert.equal(confirmedMoveCommit.status, 200, "confirmed-line move should commit before its response is dropped");
 		confirmedMoveDropped = true;
 		await route.abort("failed");
 	});
@@ -658,7 +658,8 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 		const headers = await route.request().allHeaders();
 		revokedMoveHeaders = headers;
 		revokedMoveCommit = await fixtureRequest(fixture, "/api/orders/mutations", { method: "POST", cookie: headers.cookie, csrf: headers["x-csrf-token"], body });
-		assert.equal(revokedMoveCommit.status, 200, `reverse confirmed-line move should commit before its response is dropped: ${JSON.stringify(revokedMoveCommit.json)}`);
+		if (revokedMoveCommit.status !== 200) throw new Error(`reverse confirmed-line move fixture request/response: ${JSON.stringify({ body, response: revokedMoveCommit })}`);
+		assert.equal(revokedMoveCommit.status, 200, "reverse confirmed-line move should commit before its response is dropped");
 		await route.abort("failed");
 	});
 	await workspace.getByRole("button", { name: "Mover líneas confirmadas" }).click();
