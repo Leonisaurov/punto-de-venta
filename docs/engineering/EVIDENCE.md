@@ -1007,7 +1007,7 @@ PASS (exit 0)
 The browser code and screenshots are unchanged in this service/storage follow-up; the exact-SHA trusted Firefox workflow still passed its complete HTTPS suite. No UI station controls were started. No real data, physical station/device, production, merge or release was used.
 
 
-## Phase 2C.2 — station-scoped synthetic API (hosted qualification pending)
+## Phase 2C.2 — station-scoped synthetic API (qualified 2027-01-01)
 
 Worktree base was `0337d85f796d884f8273329b301305876972a2a4` on `codex/phase-1c11a-invitations`; no worktree changes existed before this slice. The implementation adds schema v16, explicit default-deny `orders.preparation.read`, active actor/station membership checks, station discovery and filtered task queue API routes, and redacted task-transition/reconciliation responses. Membership/session/permission validation is performed in the same lease transaction before idempotency lookup. No membership is seeded by migration.
 
@@ -1021,4 +1021,4 @@ PASS: all Go packages (cmd/punto, app, authentication, authorization, catalog, c
 ? internal/backup, internal/webui, tools/ci-synthetic-browser [no test files]
 ```
 
-Exact branch SHA, hosted application/race/Firefox and storage/platform results, push status, and final diff check will be recorded after publishing the implementation. **NOT TESTED in this slice:** station UI, browser IndexedDB task intent recovery, client clearing after station/session revocation, trusted Firefox station flow, desktop/compact screenshots, physical device, production station membership, and real kitchen operations.
+Code SHA `f3834858f6d13c9adf95e6212a196bef4c571e57` is pushed to `codex/phase-1c11a-invitations`; remote ref matched. Author and committer use the configured GitHub noreply identity. Remote `develop` stayed `e4f86fb88534b29c030242f2df8bd95c6237f668`. [Application/race/Firefox run 53096094752](https://github.com/Leonisaurov/punto-de-venta/actions/runs/53096094752) passed 3/3 jobs (`frontend-lock`, `qualify`, `browser-e2e`). [Storage/platform run 53096100587](https://github.com/Leonisaurov/punto-de-venta/actions/runs/53096100587) passed 5/5 (`dependency-lock`, `frontend`, Linux amd64, Windows amd64, Windows 386). Both run head SHAs exactly match the code SHA. The existing hosted trusted-CA Firefox regression suite passed; it does not exercise the new station endpoints or a station UI. Its general screenshot artifact is `phase-2-orders-synthetic-browser-screenshots`, artifact `18384880621`, 5,725,563 bytes, SHA-256 `d0a8278dc1a845ccd18b3bf942eb318136b57cd2655cd2cf6980249fb6a12537`; it contains no station-specific captures. `git diff --check` passed (exit 0). **NOT TESTED in this slice:** station UI, browser IndexedDB task intent recovery, client clearing after station/session revocation, trusted Firefox station flow, desktop/compact screenshots, physical device, production station membership, and real kitchen operations.

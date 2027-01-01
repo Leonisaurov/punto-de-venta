@@ -1,12 +1,14 @@
 # Phase 2 — synthetic orders and preparation
 
-## Current checkpoint — station-scoped preparation API (local qualification; hosted pending)
+## Current checkpoint — station-scoped preparation API (qualified synthetic service/API)
+
+Code SHA `f3834858f6d13c9adf95e6212a196bef4c571e57` is pushed on `codex/phase-1c11a-invitations`. Exact-SHA [application/race/Firefox run 53096094752](https://github.com/Leonisaurov/punto-de-venta/actions/runs/53096094752) passed 3/3; [storage/platform run 53096100587](https://github.com/Leonisaurov/punto-de-venta/actions/runs/53096100587) passed 5/5. Remote `develop` remains `e4f86fb88534b29c030242f2df8bd95c6237f668`.
 
 This slice adds schema v16 `preparation_station_memberships` with no seeded members. Memberships are installation-local, actor-specific, revocable by versioned `active` changes, and never inferred from a role or product route. A new default-deny `orders.preparation.read` grant gates station discovery and queue reads; `orders.preparation.work` remains separately required for task transitions. The existing strict transitions remain `pending → in_progress → prepared`.
 
 `GET /api/preparation/stations` lists active stations only for current members with read permission. `GET /api/preparation/queue?station_id=…` returns only tasks for that active membership. Queue/action projections omit account IDs, operator IDs, totals, prices, currency and customer data. Transition and reconciliation validate current session, permission, task station and membership inside the same Vault transaction before idempotency lookup, so an exact replay or reconciliation after membership revocation is denied. A task or station ID from another station is not disclosed. POST mutations retain the existing CSRF, Origin, HTTPS and exact idempotency-key path.
 
-Local Go suite passes on the current worktree; this is not yet hosted qualification. No station fixture membership is created by migration. Existing records migrate without changing tasks, snapshots, event or audit history. Existing explicitly configured fixture routes still create tasks on new confirmation; an absent route remains an unqualified legacy-fixture omission, not a real-product exemption.
+The full local Go suite and exact-SHA hosted workflows pass. Hosted Firefox ran the existing trusted-CA account regressions; those tests do not exercise a station screen or station API flow. No station fixture membership is created by migration. Existing records migrate without changing tasks, snapshots, event or audit history. Existing explicitly configured fixture routes still create tasks on new confirmation; an absent route remains an unqualified legacy-fixture omission, not a real-product exemption.
 
 Boundaries: no Spanish station UI, client-side protected-data clearing, durable browser intent/reconciliation workflow for task actions, real Firefox screenshot, station administration, category/product routing editor, task cancellation/rework, delivery, payment, fiscal behavior, physical stock, production or real data has been qualified in this slice. Next: add the responsive accessible station UI with IndexedDB exact-intent retention, explicit reconciliation after uncertain outcomes, and clearing on session/station loss; qualify two sessions and desktop/compact Firefox before adding further kitchen operations.
 
