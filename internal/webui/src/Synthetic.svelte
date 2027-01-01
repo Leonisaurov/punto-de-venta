@@ -8,7 +8,7 @@
 	type Category = { id: string; name: string; active: boolean; version: string };
 	type Product = OrderProduct & { category_id:string };
 	type Catalog = { categories: Category[]; products: Product[]; permissions: string[] };
-	type SessionResponse = { authenticated: true; csrf_token: string; client_context?: OrdersClientContext };
+	type SessionResponse = { authenticated: true; csrf_token: string; permissions: string[]; client_context?: OrdersClientContext };
 	type SessionLimits = { absolute_seconds: number; inactivity_seconds: number };
 	type CSRFResponse = { csrf_token: string; session_limits: SessionLimits };
 	type OwnSession = { id: string; current: boolean; created_at: string; last_activity: string };
@@ -16,6 +16,7 @@
 
 	let view = $state<View>("loading");
 	let catalog = $state<Catalog | null>(null);
+	let sessionPermissions = $state<string[]>([]);
 	let credentialID = $state("");
 	let password = $state("");
 	let sessionMaximum = $state<SessionLimits | null>(null);
@@ -291,6 +292,7 @@
 		readSequence++;
 		probing = busy = catalogLoading = false;
 		catalog = null;
+		sessionPermissions = [];
 		ordersContext = null;
 		ordersOpen = false;
 		preparationOpen = false;
@@ -540,7 +542,7 @@
 	}
 
 	function can(permission: string): boolean {
-		return catalog?.permissions.includes(permission) ?? false;
+		return sessionPermissions.includes(permission);
 	}
 
 	function setArchived(value: boolean): void { archiveTarget = ""; showArchived = value; selectedCategoryID = ""; void loadCatalog(); }
@@ -555,7 +557,7 @@
 			if (!response.ok) throw new Error();
 			const payload: unknown = await response.json();
 			if (version !== epoch) return;
-			if (!isSessionResponse(payload) || !("permissions" in payload) || !Array.isArray(payload.permissions)
+			if (!isSessionResponse(payload) || !Array.isArray(payload.permissions)
 				|| !payload.permissions.every((p) => typeof p === "string")) throw new Error();
 			if (retryLogout) {
 				if (logoutToken !== payload.csrf_token) return requireLogin(true);
@@ -567,13 +569,21 @@
 			csrfToken = payload.csrf_token;
 			ordersContext = payload.client_context ?? null;
 			if (!payload.permissions.includes("catalog.read")) {
-				if (!catalogError) denyCatalog();
+				if (initial || JSON.stringify(payload.permissions) !== JSON.stringify(sessionPermissions)) clearProtected();
+				csrfToken = payload.csrf_token;
+				ordersContext = payload.client_context ?? null;
+				sessionPermissions = payload.permissions;
+				catalog = null;
+				catalogError = "";
+				view = "catalog";
 				return;
 			}
+			sessionPermissions = payload.permissions;
 			if (initial || JSON.stringify(payload.permissions) !== JSON.stringify(catalog?.permissions)) {
 				clearProtected();
 				csrfToken = payload.csrf_token;
 				ordersContext = payload.client_context ?? null;
+				sessionPermissions = payload.permissions;
 				await loadCatalog(true);
 			}
 		} catch {
@@ -824,19 +834,19 @@
 		<main class={ordersOpen ? "catalog-page orders-mode" : "catalog-page"}>
 			<div class="catalog-heading">
 				<div>
-					<h1>Catálogo</h1>
-					<p>Entorno sintético · catálogo {showArchived ? "archivado" : "activo"}</p>
+					<h1>{can("catalog.read") ? "Catálogo" : "Estación de preparación"}</h1>
+					<p>Entorno sintético{can("catalog.read") ? ` · catálogo ${showArchived ? "archivado" : "activo"}` : " · acceso limitado a estaciones autorizadas"}</p>
 				</div>
 				<div class="catalog-actions">
-					{#if can("orders.read")}
+					{#if can("catalog.read") && can("orders.read")}
 						<button class="secondary-button" type="button" onclick={() => ordersOpen = !ordersOpen} aria-pressed={ordersOpen}>{ordersOpen ? "Volver al catálogo" : "Cuentas y mesas"}</button>
 					{/if}
-					{#if catalog?.permissions.includes("orders.preparation.read")}
+					{#if sessionPermissions.includes("orders.preparation.read")}
 						<button class="secondary-button" type="button" onclick={() => preparationOpen = !preparationOpen} aria-pressed={preparationOpen}>{preparationOpen ? "Ocultar preparación" : "Estación de preparación"}</button>
 					{/if}
-					<button class="secondary-button" type="button" onclick={() => loadCatalog()} disabled={catalogLoading || busy}>
-						{catalogLoading ? "Actualizando…" : "Actualizar catálogo"}
-					</button>
+					{#if can("catalog.read")}
+						<button class="secondary-button" type="button" onclick={() => loadCatalog()} disabled={catalogLoading || busy}>{catalogLoading ? "Actualizando…" : "Actualizar catálogo"}</button>
+					{/if}
 					<button class="secondary-button" type="button" onclick={toggleOwnSessions} aria-expanded={sessionsOpen} aria-controls="own-sessions-panel" disabled={busy || sessionRevoking}>
 						{sessionsOpen ? "Ocultar mis sesiones" : "Mis sesiones"}
 					</button>
@@ -845,11 +855,12 @@
 					</button>
 				</div>
 			</div>
-			{#if ordersOpen && can("orders.read")}
-				<OrdersWorkspace csrf={csrfToken} context={ordersContext} permissions={catalog?.permissions ?? []} products={catalog?.products ?? []} online={view === "catalog" && !suspended} />
-			{/if}
 			{#if preparationOpen}
-				<PreparationWorkspace csrf={csrfToken} context={ordersContext} permissions={catalog?.permissions ?? []} online={view === "catalog" && !suspended} />
+				<PreparationWorkspace csrf={csrfToken} context={ordersContext} permissions={sessionPermissions} online={view === "catalog" && !suspended} />
+			{/if}
+			{#if sessionPermissions.includes("catalog.read")}
+			{#if ordersOpen && can("orders.read")}
+				<OrdersWorkspace csrf={csrfToken} context={ordersContext} permissions={sessionPermissions} products={catalog?.products ?? []} online={view === "catalog" && !suspended} />
 			{/if}
 			<section id="own-sessions-panel" class="session-panel" aria-labelledby="own-sessions-title" hidden={!sessionsOpen}>
 				{#if sessionsOpen}
@@ -1067,6 +1078,7 @@
 				</section>
 			</div>
 			<p class="synthetic-notice catalog-notice">Datos ficticios y temporales. No introduzcas datos reales.</p>
+			{/if}
 		</main>
 	{/if}
 </div>

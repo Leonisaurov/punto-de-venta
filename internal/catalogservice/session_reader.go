@@ -606,12 +606,9 @@ func (reader *SessionReader) read(ctx context.Context, token authentication.Sess
 		if err != nil {
 			return err
 		}
-		decision := authorization.Evaluate(policy, &principal, authorization.PermissionCatalogRead)
-		if !decision.Allowed {
-			return ErrForbidden
-		}
-		permissions := []authorization.Permission{authorization.PermissionCatalogRead}
+		permissions := make([]authorization.Permission, 0)
 		for _, permission := range []authorization.Permission{
+			authorization.PermissionCatalogRead,
 			authorization.PermissionCatalogCreate,
 			authorization.PermissionCatalogEdit,
 			authorization.PermissionCatalogPriceModify,
@@ -621,6 +618,8 @@ func (reader *SessionReader) read(ctx context.Context, token authentication.Sess
 			authorization.PermissionOrdersTableAssign,
 			authorization.PermissionOrdersTableManage,
 			authorization.PermissionOrdersConfirmedLineMove,
+			authorization.PermissionOrdersPreparationRead,
+			authorization.PermissionOrdersPreparationWork,
 		} {
 			if authorization.Evaluate(policy, &principal, permission).Allowed {
 				permissions = append(permissions, permission)
@@ -629,6 +628,9 @@ func (reader *SessionReader) read(ctx context.Context, token authentication.Sess
 		if permissionsOnly {
 			result.Permissions = permissions
 			return nil
+		}
+		if !authorization.Evaluate(policy, &principal, authorization.PermissionCatalogRead).Allowed {
+			return ErrForbidden
 		}
 		categories, err := catalog.ListCategories(ctx, tx, includeArchived)
 		if err != nil {

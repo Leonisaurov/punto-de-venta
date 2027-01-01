@@ -8,7 +8,7 @@
 	type Station = { id: string; code: string; name: string };
 	type Task = {
 		task_id: string; station_code: string; step_code: string; table?: string; modality: string;
-		product: string; quantity: string; state: "pending" | "in_progress" | "prepared"; version: string; created_at: string;
+		product: string; options: Array<{group_name:string;option_name:string}>; quantity: string; state: "pending" | "in_progress" | "prepared"; version: string; created_at: string;
 	};
 	let { csrf, context, permissions, online }: { csrf: string; context: OrdersClientContext | null; permissions: string[]; online: boolean } = $props();
 	let stations = $state<Station[]>([]);
@@ -17,17 +17,18 @@
 	let busy = $state(false);
 	let ready = $state(false);
 	let networkAvailable = $state(typeof navigator === "undefined" || navigator.onLine);
-	let pending = $state.raw<PendingOrder | null>(null);
-	let pendingOtherIdentity = $state(false);
+	let pendingByTask = $state.raw<Record<string, PendingOrder>>({});
+	let pendingOtherByTask = $state<Record<string, boolean>>({});
 	let notice = $state("");
 	let error = $state("");
 	let requestSequence = 0;
+	let busyOwner = 0;
 	let identityKey = "";
 	let mounted = true;
 	let authorizedToRead = $derived(permissions.includes("orders.preparation.read"));
 	let authorizedToWork = $derived(permissions.includes("orders.preparation.work"));
 	let activeStation = $derived(stations.find(station => station.id === selectedStation));
-	let canAct = $derived(online && networkAvailable && authorizedToWork && !!activeStation && ready && !pending && !pendingOtherIdentity && !busy);
+	let canAct = $derived(online && networkAvailable && authorizedToWork && !!activeStation && ready && !busy);
 
 	type Session = { csrf: string; actor_id: string; installation_id: string };
 	function currentSession(): Session | null {
@@ -40,12 +41,19 @@
 	function owns(intent: PendingOrder, session: Session): boolean {
 		return intent.actor_id === session.actor_id && intent.installation_id === session.installation_id;
 	}
-	function clearProtected(): void {
+	function clearQueuePreservingStation(): void {
 		requestSequence++;
-		stations = [];
+		busyOwner = 0;
+		busy = false;
 		tasks = [];
-		selectedStation = "";
+		pendingByTask = {};
+		pendingOtherByTask = {};
 		ready = false;
+	}
+	function clearProtected(): void {
+		clearQueuePreservingStation();
+		stations = [];
+		selectedStation = "";
 	}
 
 	function validStations(value: unknown): value is { stations: Station[] } {
@@ -55,17 +63,26 @@
 		return isRecord(value) && Array.isArray(value.tasks) && value.tasks.length <= 200 && value.tasks.every(item => isRecord(item) &&
 			typeof item.task_id === "string" && typeof item.station_code === "string" && typeof item.step_code === "string" &&
 			(typeof item.table === "undefined" || typeof item.table === "string") && typeof item.modality === "string" &&
-			typeof item.product === "string" && typeof item.quantity === "string" && /^(0|[1-9][0-9]*)$/.test(item.quantity) &&
+			typeof item.product === "string" && Array.isArray(item.options) && item.options.every(option => isRecord(option) && typeof option.group_name === "string" && typeof option.option_name === "string") && typeof item.quantity === "string" && /^(0|[1-9][0-9]*)$/.test(item.quantity) &&
 			(item.state === "pending" || item.state === "in_progress" || item.state === "prepared") &&
 			typeof item.version === "string" && /^(0|[1-9][0-9]*)$/.test(item.version) && typeof item.created_at === "string" && Number.isFinite(Date.parse(item.created_at)));
 	}
 	function isRecord(value: unknown): value is Record<string, unknown> { return !!value && typeof value === "object" && !Array.isArray(value); }
 
-	async function readPending(session: Session): Promise<void> {
-		const entry = await loadPendingPreparation();
-		if (!stillCurrent(session)) return;
-		pendingOtherIdentity = !!entry && !owns(entry, session);
-		pending = entry && owns(entry, session) ? entry : null;
+	function taskIntent(taskID: string): PendingOrder | null { return pendingByTask[taskID] ?? null; }
+	function taskIntentOther(taskID: string): boolean { return pendingOtherByTask[taskID] ?? false; }
+	function taskCanAct(taskID: string): boolean { return canAct && !taskIntent(taskID) && !taskIntentOther(taskID); }
+	async function readPending(session: Session, items: Task[], sequence?: number): Promise<void> {
+		const own: Record<string, PendingOrder> = {};
+		const other: Record<string, boolean> = {};
+		for (const task of items) {
+			const entry = await loadPendingPreparation(task.task_id);
+			if (!stillCurrent(session, sequence)) return;
+			if (entry && owns(entry, session)) own[task.task_id] = entry;
+			else if (entry) other[task.task_id] = true;
+		}
+		pendingByTask = own;
+		pendingOtherByTask = other;
 	}
 
 	async function refresh(): Promise<void> {
@@ -76,27 +93,31 @@
 			return;
 		}
 		const sequence = ++requestSequence;
+		busyOwner = sequence;
 		busy = true;
+		let stationListReady = false;
 		error = "";
 		notice = "";
 		try {
-			await readPending(session);
-			if (!stillCurrent(session, sequence)) return;
 			const response = await fetch("/api/preparation/stations", { credentials: "same-origin", cache: "no-store", headers: { "X-CSRF-Token": session.csrf }, signal: AbortSignal.timeout(8000) });
 			if (!stillCurrent(session, sequence)) return;
 			if (!response.ok) throw new Error("No tienes acceso actual a una estación. El tablero protegido se ocultó.");
 			const payload: unknown = await response.json();
+			if (!stillCurrent(session, sequence)) return;
 			if (!validStations(payload)) throw new Error("La lista de estaciones no es válida.");
 			stations = payload.stations;
+			stationListReady = true;
 			if (!stations.some(station => station.id === selectedStation)) selectedStation = stations[0]?.id ?? "";
 			if (!selectedStation) { tasks = []; ready = true; return; }
 			await loadQueue(session, sequence, selectedStation);
+			if (!stillCurrent(session, sequence)) return;
+			await readPending(session, tasks, sequence);
 		} catch (cause) {
 			if (stillCurrent(session, sequence)) {
-				clearProtected();
+				if (stationListReady) clearQueuePreservingStation(); else clearProtected();
 				error = cause instanceof Error ? cause.message : "No se pudo consultar la estación. El tablero se ocultó.";
 			}
-		} finally { if (stillCurrent(session, sequence)) busy = false; }
+		} finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; } }
 	}
 
 	async function loadQueue(session: Session, sequence: number, stationID: string): Promise<void> {
@@ -104,6 +125,7 @@
 		if (!stillCurrent(session, sequence)) return;
 		if (!response.ok) throw new Error("La membresía de estación ya no está activa. Se ocultó el tablero protegido.");
 		const payload: unknown = await response.json();
+		if (!stillCurrent(session, sequence)) return;
 		if (!validTasks(payload)) throw new Error("La cola de tareas no es válida.");
 		tasks = payload.tasks;
 		ready = true;
@@ -119,35 +141,37 @@
 		if (!session) return;
 		const sequence = ++requestSequence;
 		busy = true;
+		busyOwner = sequence;
 		error = "";
-		try { await loadQueue(session, sequence, next); }
-		catch (cause) { if (stillCurrent(session, sequence)) { clearProtected(); error = cause instanceof Error ? cause.message : "No se pudo consultar la estación."; } }
-		finally { if (stillCurrent(session, sequence)) busy = false; }
+		try { await loadQueue(session, sequence, next); if (!stillCurrent(session, sequence)) return; await readPending(session, tasks, sequence); }
+		catch (cause) { if (stillCurrent(session, sequence)) { clearQueuePreservingStation(); error = cause instanceof Error ? cause.message : "No se pudo consultar la estación."; } }
+		finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; } }
 	}
 
 	async function transition(task: Task, nextState: "in_progress" | "prepared"): Promise<void> {
 		const session = currentSession();
-		if (!session || !activeStation || !canAct) { error = "La sesión, conexión o autorización no está disponible."; return; }
+		if (!session || !activeStation || !taskCanAct(task.task_id)) { error = "La sesión, conexión o autorización no está disponible."; return; }
+		const sequence = ++requestSequence;
+		busyOwner = sequence;
 		busy = true;
 		error = "";
 		notice = "";
 		try {
-			await readPending(session);
-			if (!stillCurrent(session)) return;
-			if (pending || pendingOtherIdentity) throw new Error("Hay una intención pendiente. Revísala antes de preparar otra acción.");
+			await readPending(session, tasks, sequence);
+			if (!stillCurrent(session, sequence)) return;
+			if (taskIntent(task.task_id) || taskIntentOther(task.task_id)) throw new Error("Esta tarea tiene una intención pendiente. Comprueba el resultado antes de continuar.");
 			if (!authorizedToWork) throw new Error("No tienes permiso vigente para cambiar el estado.");
 			const entry: PendingOrder = { actor_id: session.actor_id, installation_id: session.installation_id, body: {
 				operation: "preparation.task.transition", idempotency_key: crypto.randomUUID(), task_id: task.task_id,
 				expected_task_version: task.version, next_state: nextState,
 			} };
-			if (!await savePendingPreparation(entry)) { await readPending(session); throw new Error("Otra pestaña guardó una intención. Revísala antes de continuar."); }
-			if (!stillCurrent(session)) return;
-			pending = entry;
+			if (!await savePendingPreparation(task.task_id, entry)) { await readPending(session, tasks, sequence); throw new Error("Otra pestaña guardó una intención para esta tarea. Revísala antes de continuar."); }
+			if (!stillCurrent(session, sequence)) return;
+			pendingByTask = { ...pendingByTask, [task.task_id]: entry };
 			const response = await fetch("/api/orders/mutations", { method: "POST", credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(8000), headers: { "Content-Type": "application/json", "X-CSRF-Token": session.csrf }, body: JSON.stringify(entry.body) });
-			if (!stillCurrent(session)) return;
+			if (!stillCurrent(session, sequence)) return;
 			if (response.status === 409) {
-				await markPendingPreparationConflict(entry);
-				await readPending(session);
+				await markPendingPreparationConflict(task.task_id, entry);
 				await refresh();
 				throw new Error("La tarea cambió en otra sesión. Se conserva la intención exacta como conflicto; actualiza y retírala explícitamente antes de crear otra.");
 			}
@@ -156,51 +180,76 @@
 				throw new Error("No llegó una confirmación definitiva. La clave y el cuerpo quedaron guardados; no se reintentó.");
 			}
 			await response.json();
-			if (!stillCurrent(session)) return;
-			await clearPendingPreparation(entry);
-			pending = null;
+			if (!stillCurrent(session, sequence)) return;
+			await clearPendingPreparation(task.task_id, entry);
+			const remaining = { ...pendingByTask }; delete remaining[task.task_id]; pendingByTask = remaining;
 			notice = nextState === "in_progress" ? "La tarea quedó en preparación." : "La tarea quedó preparada.";
 			await refresh();
-		} catch (cause) { if (stillCurrent(session)) error = cause instanceof Error ? cause.message : "Resultado incierto; no se reintentó."; }
-		finally { if (stillCurrent(session)) busy = false; }
+		} catch (cause) { if (stillCurrent(session, sequence)) error = cause instanceof Error ? cause.message : "Resultado incierto; no se reintentó."; }
+		finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; } }
 	}
 
-	async function reconcile(): Promise<void> {
+	async function reconcile(taskID: string): Promise<void> {
 		const session = currentSession();
-		const entry = pending;
+		const entry = taskIntent(taskID);
 		if (!session || !entry || !owns(entry, session) || !authorizedToWork || busy) return;
+		const sequence = ++requestSequence;
+		busyOwner = sequence;
 		busy = true;
 		error = "";
 		try {
 			const response = await fetch("/api/orders/reconcile", { method: "POST", credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(8000), headers: { "Content-Type": "application/json", "X-CSRF-Token": session.csrf }, body: JSON.stringify(entry.body) });
-			if (!stillCurrent(session)) return;
+			if (!stillCurrent(session, sequence)) return;
 			if ([401, 403, 404].includes(response.status)) { clearProtected(); throw new Error("Se perdió la autorización. El tablero se ocultó y la intención original permanece guardada."); }
 			if (!response.ok) throw new Error("No se pudo comprobar el resultado. No se reintentó la operación.");
 			const body: unknown = await response.json();
+			if (!stillCurrent(session, sequence)) return;
 			if (!isRecord(body) || typeof body.confirmed !== "boolean") throw new Error("No se pudo validar la respuesta de reconciliación.");
 			if (!body.confirmed) { notice = "El servidor no confirmó esta clave. El resultado puede seguir inconcluso; no se generó otra clave ni se reintentó."; return; }
-			await clearPendingPreparation(entry);
-			if (!stillCurrent(session)) return;
-			pending = null;
+			await clearPendingPreparation(taskID, entry);
+			if (!stillCurrent(session, sequence)) return;
+			const remaining = { ...pendingByTask }; delete remaining[taskID]; pendingByTask = remaining;
 			notice = "El servidor confirmó el resultado anterior. La cola se actualizó.";
 			await refresh();
-		} catch (cause) { if (stillCurrent(session)) error = cause instanceof Error ? cause.message : "No se pudo reconciliar."; }
-		finally { if (stillCurrent(session)) busy = false; }
+		} catch (cause) { if (stillCurrent(session, sequence)) error = cause instanceof Error ? cause.message : "No se pudo reconciliar."; }
+		finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; } }
 	}
 
-	async function discardConflict(): Promise<void> {
+	async function retrySameIntent(taskID: string): Promise<void> {
 		const session = currentSession();
-		const entry = pending;
+		const entry = taskIntent(taskID);
+		if (!session || !entry || !owns(entry, session) || !authorizedToWork || entry.disposition === "version_conflict" || busy) return;
+		const sequence = ++requestSequence;
+		busyOwner = sequence; busy = true; error = "";
+		try {
+			const response = await fetch("/api/orders/mutations", { method: "POST", credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(8000), headers: { "Content-Type": "application/json", "X-CSRF-Token": session.csrf }, body: JSON.stringify(entry.body) });
+			if (!stillCurrent(session, sequence)) return;
+			if (!response.ok) throw new Error("No hubo resultado definitivo. Se conserva la misma clave y el mismo cuerpo.");
+			await response.json();
+			if (!stillCurrent(session, sequence)) return;
+			await clearPendingPreparation(taskID, entry);
+			const remaining = { ...pendingByTask }; delete remaining[taskID]; pendingByTask = remaining;
+			notice = "El servidor devolvió el resultado de la misma intención.";
+			await refresh();
+		} catch (cause) { if (stillCurrent(session, sequence)) error = cause instanceof Error ? cause.message : "No se pudo recuperar la intención."; }
+		finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; } }
+	}
+
+	async function discardConflict(taskID: string): Promise<void> {
+		const session = currentSession();
+		const entry = taskIntent(taskID);
 		if (!session || !entry || entry.disposition !== "version_conflict" || !owns(entry, session) || busy) return;
+		const sequence = ++requestSequence;
+		busyOwner = sequence;
 		busy = true;
 		try {
-			if (await clearPendingPreparation(entry) && stillCurrent(session)) {
-				pending = null;
+			if (await clearPendingPreparation(taskID, entry) && stillCurrent(session, sequence)) {
+				const remaining = { ...pendingByTask }; delete remaining[taskID]; pendingByTask = remaining;
 				await refresh();
 				notice = "Se retiró el intento rechazado. Revisa la cola antes de elegir otra acción.";
 			}
-		} catch { if (stillCurrent(session)) error = "No se pudo retirar el conflicto."; }
-		finally { if (stillCurrent(session)) busy = false; }
+		} catch { if (stillCurrent(session, sequence)) error = "No se pudo retirar el conflicto."; }
+		finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; } }
 	}
 
 	function modalityLabel(value: string): string {
@@ -230,8 +279,6 @@
 		const key = context ? `${context.actor_id}:${context.installation_id}:${csrf}` : "";
 		if (key !== identityKey) {
 			identityKey = key;
-			pending = null;
-			pendingOtherIdentity = false;
 			clearProtected();
 		}
 		if (online && networkAvailable && key) void refresh();
@@ -253,21 +300,6 @@
 	{#if error}<p class="prep-alert" role="alert">{error}</p>{/if}
 	{#if notice}<p class="prep-notice" role="status">{notice}</p>{/if}
 
-	{#if pendingOtherIdentity}
-		<div class="prep-alert" role="alert"><p>Hay una intención pendiente de otra identidad. Se ocultó su contenido; inicia sesión con esa identidad para revisarla.</p></div>
-	{:else if pending}
-		<div class="prep-pending" role="status">
-			<p>{pending.disposition === "version_conflict" ? "El servidor rechazó esta versión." : "Hay una intención cuyo resultado requiere revisión."} No se reintentará automáticamente.</p>
-			<div class="prep-actions">
-				{#if pending.disposition === "version_conflict"}
-					<button type="button" class="prep-button secondary" onclick={() => void discardConflict()} disabled={busy}>Retirar intento rechazado</button>
-				{:else}
-					<button type="button" class="prep-button primary" onclick={() => void reconcile()} disabled={busy || !online || !networkAvailable || !authorizedToWork}>{busy ? "Consultando…" : "Consultar resultado"}</button>
-				{/if}
-			</div>
-		</div>
-	{/if}
-
 	{#if !authorizedToRead}
 		<p class="prep-empty">No hay permiso vigente para consultar estaciones.</p>
 	{:else if stations.length > 0}
@@ -284,12 +316,26 @@
 					<li class="prep-card">
 						<div class="prep-card-heading"><h3>{task.product}</h3><span class={{ pending: task.state === "pending", progress: task.state === "in_progress", prepared: task.state === "prepared" }}>{stateLabel(task.state)}</span></div>
 						<p class="prep-detail"><strong>Cantidad:</strong> {task.quantity} · {stepLabel(task.step_code)}</p>
+						{#if task.options.length}<p class="prep-detail"><strong>Opciones:</strong> {task.options.map(option => `${option.group_name}: ${option.option_name}`).join(" · ")}</p>{/if}
 						<p class="prep-detail"><strong>Modalidad:</strong> {modalityLabel(task.modality)}{#if task.table} · <strong>Mesa:</strong> {task.table}{/if}</p>
 						<p class="prep-time">Registrada {createdLabel(task.created_at)}</p>
-						{#if task.state === "pending"}
-							<button type="button" class="prep-button primary" onclick={() => void transition(task, "in_progress")} disabled={!canAct}>Aceptar preparación</button>
+						{#if taskIntentOther(task.task_id)}
+							<p class="prep-alert" role="status">Esta tarea tiene una intención de otra identidad; sus datos se mantienen ocultos.</p>
+						{:else if taskIntent(task.task_id)}
+				<div class="prep-pending" role="status"><p>{taskIntent(task.task_id)?.disposition === "version_conflict" ? "El servidor rechazó esta versión." : "El resultado aún puede ser inconcluso."} Se conserva la intención original y no se generó otra clave.</p>
+								<div class="prep-actions">
+						{#if taskIntent(task.task_id)?.disposition === "version_conflict"}
+										<button type="button" class="prep-button secondary" onclick={() => void discardConflict(task.task_id)} disabled={busy}>Retirar conflicto rechazado</button>
+									{:else}
+										<button type="button" class="prep-button secondary" onclick={() => void reconcile(task.task_id)} disabled={busy || !online || !networkAvailable || !authorizedToWork}>Consultar resultado</button>
+										<button type="button" class="prep-button primary" onclick={() => void retrySameIntent(task.task_id)} disabled={busy || !online || !networkAvailable || !authorizedToWork}>Reintentar misma intención exacta</button>
+									{/if}
+								</div>
+							</div>
+						{:else if task.state === "pending"}
+							<button type="button" class="prep-button primary" onclick={() => void transition(task, "in_progress")} disabled={!taskCanAct(task.task_id)}>Aceptar preparación</button>
 						{:else if task.state === "in_progress"}
-							<button type="button" class="prep-button primary" onclick={() => void transition(task, "prepared")} disabled={!canAct}>Marcar preparada</button>
+							<button type="button" class="prep-button primary" onclick={() => void transition(task, "prepared")} disabled={!taskCanAct(task.task_id)}>Marcar preparada</button>
 						{:else}
 							<p class="prep-terminal">Preparada · tarea cerrada</p>
 						{/if}

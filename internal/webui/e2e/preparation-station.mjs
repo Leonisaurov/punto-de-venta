@@ -9,82 +9,30 @@ import { firefox } from "playwright";
 const binary = process.env.PVD_SYNTHETIC_FIXTURE_BINARY;
 const screenshots = process.env.PVD_E2E_SCREENSHOTS;
 assert.ok(binary && screenshots);
-const child = spawn(binary, [], { stdio: ["pipe", "pipe", "inherit"] });
-let browserContext;
-let profile;
-function ready() {
-	return new Promise((resolve, reject) => {
-		let data = "";
-		child.stdout.on("data", chunk => {
-			data += chunk.toString();
-			const newline = data.indexOf("\n");
-			if (newline >= 0) { try { resolve(JSON.parse(data.slice(0, newline))); } catch { reject(new Error("invalid fixture readiness")); } }
-		});
-		child.once("error", reject);
-		child.once("exit", code => reject(new Error(`fixture exited before readiness (${code})`)));
-	});
-}
-function request(fixture, endpoint, { method = "GET", cookie, csrf, body } = {}) {
-	return new Promise((resolve, reject) => {
-		const url = new URL(endpoint, fixture.url);
-		const headers = { Origin: url.origin, "Cache-Control": "no-store" };
-		if (cookie) headers.Cookie = cookie;
-		if (csrf) headers["X-CSRF-Token"] = csrf;
-		const payload = body === undefined ? undefined : JSON.stringify(body);
-		if (payload) { headers["Content-Type"] = "application/json"; headers["Content-Length"] = Buffer.byteLength(payload); }
-		const req = https.request(url, { method, headers, ca: readFileSync(fixture.root_certificate_path), rejectUnauthorized: true }, res => {
-			const chunks = [];
-			res.on("data", chunk => chunks.push(chunk));
-			res.on("end", () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks).toString() }));
-		});
-		req.on("error", reject); req.end(payload);
-	});
-}
+const child = spawn(binary, [], { stdio: ["pipe", "pipe", "pipe"] });
+let browserContext, profile;
+let fixtureError = "";
+child.stderr.on("data", chunk => { fixtureError += chunk.toString(); });
+function ready() { return new Promise((resolve, reject) => { let data=""; child.stdout.on("data", chunk => { data+=chunk.toString(); const n=data.indexOf("\n"); if(n>=0){try{resolve(JSON.parse(data.slice(0,n)))}catch{reject(new Error("invalid fixture readiness"))}} }); child.once("error",reject); child.once("exit",code=>reject(new Error(`fixture exited before readiness (${code})`))); }); }
+function command(name) { const before=fixtureError.length; child.stdin.write(name+"\n"); return new Promise((resolve,reject)=>{ const deadline=Date.now()+12000; const poll=()=>{ const next=fixtureError.slice(before); const match=next.match(/fixture:[^\r\n]+/); if(match){ if(match[0].endsWith("failed")) reject(new Error(match[0])); else resolve(match[0]); return } if(Date.now()>deadline) reject(new Error(`fixture command timed out: ${name}`)); else setTimeout(poll,20) }; poll(); }); }
+function request(fixture, endpoint, { method="GET",cookie,csrf,body }={}) { return new Promise((resolve,reject)=>{ const url=new URL(endpoint,fixture.url); const headers={Origin:url.origin,"Cache-Control":"no-store"}; if(cookie)headers.Cookie=cookie;if(csrf)headers["X-CSRF-Token"]=csrf;const payload=body===undefined?undefined:JSON.stringify(body);if(payload){headers["Content-Type"]="application/json";headers["Content-Length"]=Buffer.byteLength(payload)} const req=https.request(url,{method,headers,ca:readFileSync(fixture.root_certificate_path),rejectUnauthorized:true},res=>{const chunks=[];res.on("data",c=>chunks.push(c));res.on("end",()=>resolve({status:res.statusCode,headers:res.headers,body:Buffer.concat(chunks).toString()}))});req.on("error",reject);req.end(payload) }); }
+async function login(fixture, credentialID, password) { const bootstrap=await request(fixture,"/api/csrf"); const csrf=JSON.parse(bootstrap.body).csrf_token; const response=await request(fixture,"/api/login",{method:"POST",csrf,body:{credential_id:credentialID,password}}); assert.equal(response.status,200);return {cookie:response.headers["set-cookie"].find(x=>x.startsWith("__Host-pvd_session=")).split(";",1)[0],csrf:JSON.parse(response.body).csrf_token}; }
 try {
-	const fixture = await ready();
-	child.stdin.write("seed-preparation-workspace\n");
-	profile = mkdtempSync(path.join(os.tmpdir(), "pvd-prep-firefox-"));
-	execFileSync("certutil", ["-N", "-d", `sql:${profile}`, "--empty-password"], { stdio: "ignore" });
-	execFileSync("certutil", ["-A", "-d", `sql:${profile}`, "-n", "PVD synthetic CA", "-t", "C,,", "-i", fixture.root_certificate_path], { stdio: "ignore" });
-	browserContext = await firefox.launchPersistentContext(profile, { headless: true, ignoreHTTPSErrors: false, viewport: { width: 1440, height: 900 }, firefoxUserPrefs: { "signon.rememberSignons": false, "signon.autofillForms": false } });
-	const page = browserContext.pages()[0] ?? await browserContext.newPage();
-	await page.goto(fixture.url);
-	await page.getByLabel("Identificador de acceso").fill(fixture.credential_id);
-	await page.getByLabel("Contraseña").fill(fixture.password);
-	await page.getByRole("button", { name: "Iniciar sesión" }).click();
-	await page.getByRole("heading", { name: "Agua de jamaica" }).waitFor({ timeout: 12000 });
-	await page.getByRole("button", { name: "Estación de preparación" }).click();
-	await page.getByRole("heading", { name: "Estación de preparación" }).waitFor();
-	await page.getByRole("heading", { name: /Café|Agua|Té|Chocolate|producto/i }).waitFor({ timeout: 12000 });
-	const card = page.locator(".prep-card").first();
-	assert.match(await card.innerText(), /Pendiente/);
-	await page.screenshot({ path: path.join(screenshots, "preparation-station-desktop.png"), fullPage: true });
-	await page.setViewportSize({ width: 390, height: 844 });
-	assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "compact station view must not overflow");
-	await page.screenshot({ path: path.join(screenshots, "preparation-station-mobile.png"), fullPage: true });
-	await card.getByRole("button", { name: "Aceptar preparación" }).click();
-	await card.getByText("En preparación", { exact: true }).waitFor();
-	await card.getByRole("button", { name: "Marcar preparada" }).click();
-	await card.getByText("Preparada · tarea cerrada", { exact: true }).waitFor();
-	assert.equal(await card.getByRole("button", { name: /preparación|preparada/i }).count(), 0, "prepared state is terminal in the browser UI");
-
-	const foreignBootstrap = await request(fixture, "/api/csrf");
-	const foreignLogin = await request(fixture, "/api/login", { method: "POST", csrf: JSON.parse(foreignBootstrap.body).csrf_token, body: { credential_id: fixture.read_only_credential_id, password: fixture.read_only_password } });
-	assert.equal(foreignLogin.status, 200);
-	const foreignCookie = foreignLogin.headers["set-cookie"].find(value => value.startsWith("__Host-pvd_session=")).split(";", 1)[0];
-	const foreignSession = { cookie: foreignCookie, csrf: JSON.parse(foreignLogin.body).csrf_token };
-	assert.equal((await request(fixture, "/api/preparation/stations", foreignSession)).status, 403, "other identity without explicit read grant sees no station");
-	const guessed = await request(fixture, "/api/preparation/queue?station_id=00000000000000000000000000000000", foreignSession);
-	assert.equal(guessed.status, 403, "guessed station ID does not disclose queue");
-	console.log("PASS: trusted Firefox station queue, strict pending→in progress→prepared UI, desktop/mobile fit; second fixture identity denied stations and guessed queue.");
-} catch (error) {
-	console.error(error instanceof Error ? error.message : "station Firefox test failed");
-	process.exitCode = 1;
-} finally {
-	if (browserContext) await browserContext.close();
-	if (profile) rmSync(profile, { recursive: true, force: true });
-	if (child.exitCode === null && child.signalCode === null) {
-		child.kill("SIGINT");
-		await new Promise(resolve => child.once("exit", resolve));
-	}
-}
+ const fixture=await ready(); await command("seed-preparation-workspace");
+ profile=mkdtempSync(path.join(os.tmpdir(),"pvd-prep-firefox-"));execFileSync("certutil",["-N","-d",`sql:${profile}`,"--empty-password"],{stdio:"ignore"});execFileSync("certutil",["-A","-d",`sql:${profile}`,"-n","PVD synthetic CA","-t","C,,","-i",fixture.root_certificate_path],{stdio:"ignore"});
+ browserContext=await firefox.launchPersistentContext(profile,{headless:true,ignoreHTTPSErrors:false,viewport:{width:1440,height:900},firefoxUserPrefs:{"signon.rememberSignons":false,"signon.autofillForms":false}});const page=browserContext.pages()[0]??await browserContext.newPage();
+ await page.goto(fixture.url);await page.getByLabel("Identificador de acceso").fill(fixture.read_only_credential_id);await page.getByLabel("Contraseña").fill(fixture.read_only_password);await page.getByRole("button",{name:"Iniciar sesión"}).click();
+ await page.getByRole("button",{name:"Estación de preparación"}).waitFor({timeout:12000});assert.equal(await page.getByRole("heading",{name:/Agua|Café|Té|producto/i}).count(),0,"station-only session must not see catalog products");await page.getByRole("button",{name:"Estación de preparación"}).click();await page.getByRole("heading",{name:"Estación de preparación"}).waitFor();await page.getByText("No hay tareas en esta estación.").waitFor({timeout:10000});
+ const stationOnly=await login(fixture,fixture.read_only_credential_id,fixture.read_only_password);const sessionStatus=await request(fixture,"/api/session",stationOnly);assert.equal(sessionStatus.status,200);const stationPermissions=JSON.parse(sessionStatus.body).permissions;assert.ok(stationPermissions.includes("orders.preparation.read")&&stationPermissions.includes("orders.preparation.work"));assert.equal(stationPermissions.includes("catalog.read"),false);const owner=await login(fixture,fixture.credential_id,fixture.password);const stations=await request(fixture,"/api/preparation/stations",owner);assert.equal(stations.status,200);const stationRows=JSON.parse(stations.body).stations;const cocina=stationRows.find(x=>x.code==="cocina"),bar=stationRows.find(x=>x.code==="bar"),meseros=stationRows.find(x=>x.code==="meseros");assert.ok(cocina&&bar&&meseros);assert.equal((await request(fixture,`/api/preparation/queue?station_id=${encodeURIComponent(meseros.id)}`,stationOnly)).status,404,"station-only identity cannot discover another station by ID");
+ let listFail=true;await page.route("**/api/preparation/stations",async route=>{if(listFail){listFail=false;await route.fulfill({status:503,contentType:"application/json",body:"{}"})}else await route.continue()});await page.getByRole("button",{name:"Actualizar tablero"}).click();await page.getByRole("button",{name:"Actualizar tablero"}).waitFor({state:"visible"});await page.waitForFunction(()=>!document.querySelector('button[disabled]')?.textContent?.includes('Actualizar tablero'));assert.equal(await page.getByRole("button",{name:"Actualizar tablero"}).isDisabled(),false,"station list failure must release busy state");await page.getByRole("button",{name:"Actualizar tablero"}).click();await page.getByText("No hay tareas en esta estación.").waitFor();
+ await page.locator("#prep-station").selectOption(bar.id);await page.getByText("No hay tareas en esta estación.").waitFor();let queueFail=true;await page.route("**/api/preparation/queue?station_id=*",async route=>{if(queueFail){queueFail=false;await route.fulfill({status:503,contentType:"application/json",body:"{}"})}else await route.continue()});await page.locator("#prep-station").selectOption(cocina.id);await page.getByRole("button",{name:"Actualizar tablero"}).waitFor();assert.equal(await page.locator("#prep-station").inputValue(),cocina.id);await page.getByRole("button",{name:"Actualizar tablero"}).click();await page.getByText("No hay tareas en esta estación.").waitFor();
+ const denied=await request(fixture,"/api/preparation/queue?station_id=00000000000000000000000000000000",owner);assert.ok(denied.status===404||denied.status===403);const before=await request(fixture,`/api/preparation/queue?station_id=${encodeURIComponent(cocina.id)}`,owner);assert.equal(JSON.parse(before.body).tasks.length,0,"producer starts from an empty board");
+ await command("confirm-preparation-order");await command("confirm-preparation-order-replay");await command("verify-preparation-producer");await page.getByRole("button",{name:"Actualizar tablero"}).click();await page.getByText("Sin cebolla").first().waitFor({timeout:12000});assert.equal(await page.locator(".prep-card").count(),2,"confirmation producer creates one routed card per distinct confirmed account");const card=page.locator(".prep-card").first();assert.match(await card.innerText(),/Sin cebolla/);assert.equal(await page.locator(".prep-card").evaluateAll(cards=>cards.some(c=>/\$|MXN|total|precio/i.test(c.innerText()))),false,"station projection must not disclose price");
+ await page.screenshot({path:path.join(screenshots,"preparation-station-desktop.png"),fullPage:true});await page.setViewportSize({width:390,height:844});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);await page.screenshot({path:path.join(screenshots,"preparation-station-mobile.png"),fullPage:true});
+ const taskIDs=JSON.parse((await request(fixture,`/api/preparation/queue?station_id=${encodeURIComponent(cocina.id)}`,owner)).body).tasks.map(x=>x.task_id);const taskID=taskIDs[0];
+ await page.evaluate(()=>{const original=window.fetch.bind(window);let held=false;window.__oldQueueRelease=null;window.__oldQueueHeaders=false;window.fetch=async(...args)=>{const response=await original(...args);if(!held&&String(args[0]).includes('/api/preparation/queue')){held=true;const json=response.json.bind(response);response.json=async()=>{window.__oldQueueHeaders=true;await new Promise(resolve=>window.__oldQueueRelease=resolve);return json()}}return response}});
+ await page.getByRole("button",{name:"Actualizar tablero"}).click();await page.waitForFunction(()=>window.__oldQueueHeaders===true);const action={operation:"preparation.task.transition",idempotency_key:"browser-station-owner-accept",task_id:taskID,expected_task_version:"1",next_state:"in_progress"};const committed=await request(fixture,"/api/orders/mutations",{...owner,method:"POST",body:action});assert.equal(committed.status,200);const replay=await request(fixture,"/api/orders/mutations",{...owner,method:"POST",body:action});assert.equal(replay.status,200);await page.evaluate(()=>window.dispatchEvent(new Event("focus")));await page.getByText("En preparación",{exact:true}).first().waitFor();await page.evaluate(()=>window.__oldQueueRelease());await page.waitForTimeout(100);await page.getByText("En preparación",{exact:true}).first().waitFor();
+ const second=page.locator(".prep-card").nth(1);let abortedBody="";await page.route("**/api/orders/mutations",async route=>{abortedBody=route.request().postData()??"";await route.abort()});await second.getByRole("button",{name:"Aceptar preparación"}).click();await page.getByText(/resultado aún puede ser inconcluso/i).waitFor();await page.unrouteAll();await page.reload();await page.getByRole("button",{name:"Estación de preparación"}).click();await page.getByRole("button",{name:"Consultar resultado"}).last().waitFor();await page.getByRole("button",{name:"Consultar resultado"}).last().click();await page.getByText(/puede seguir inconcluso/i).waitFor();let retryBody="";await page.route("**/api/orders/mutations",async route=>{retryBody=route.request().postData()??"";await route.continue()});await page.getByRole("button",{name:"Reintentar misma intención exacta"}).last().click();await page.getByText("En preparación",{exact:true}).last().waitFor();await page.unrouteAll();assert.ok(abortedBody);assert.equal(retryBody,abortedBody,"attended retry must resend identical key and body");
+ let lostBody="";await page.route("**/api/orders/mutations",async route=>{lostBody=route.request().postData()??"";await route.fetch();await route.abort()});await page.getByRole("button",{name:"Marcar preparada"}).last().click();await page.getByText(/resultado aún puede ser inconcluso/i).waitFor();await page.unrouteAll();await page.reload();await page.getByRole("button",{name:"Estación de preparación"}).click();await page.getByRole("button",{name:"Consultar resultado"}).last().click();await page.getByText("Preparada · tarea cerrada").last().waitFor({timeout:12000});assert.ok(lostBody);
+ await command("revoke-station-only-preparation-read");await page.getByRole("button",{name:"Actualizar tablero"}).click();await page.getByRole("alert").waitFor({timeout:10000});assert.equal(await page.locator(".prep-card").count(),0);assert.equal(await page.locator("#prep-station").count(),0);console.log("PASS: trusted Firefox (strict CA) station-only identity without catalog, empty producer board, ConfirmDraft modifier snapshot and replay, one-shot 503 recovery, cross-station denial, redacted queue, desktop/mobile screenshots and live permission revocation.");
+} catch(error){console.error(error instanceof Error?error.message:"station Firefox test failed");process.exitCode=1} finally {if(browserContext)await browserContext.close();if(profile)rmSync(profile,{recursive:true,force:true});if(child.exitCode===null&&child.signalCode===null){child.kill("SIGINT");await new Promise(resolve=>child.once("exit",resolve))}}

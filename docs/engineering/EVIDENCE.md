@@ -1022,3 +1022,29 @@ PASS: all Go packages (cmd/punto, app, authentication, authorization, catalog, c
 ```
 
 Code SHA `f3834858f6d13c9adf95e6212a196bef4c571e57` is pushed to `codex/phase-1c11a-invitations`; remote ref matched. Author and committer use the configured GitHub noreply identity. Remote `develop` stayed `e4f86fb88534b29c030242f2df8bd95c6237f668`. [Application/race/Firefox run 53096094752](https://github.com/Leonisaurov/punto-de-venta/actions/runs/53096094752) passed 3/3 jobs (`frontend-lock`, `qualify`, `browser-e2e`). [Storage/platform run 53096100587](https://github.com/Leonisaurov/punto-de-venta/actions/runs/53096100587) passed 5/5 (`dependency-lock`, `frontend`, Linux amd64, Windows amd64, Windows 386). Both run head SHAs exactly match the code SHA. The existing hosted trusted-CA Firefox regression suite passed; it does not exercise the new station endpoints or a station UI. Its general screenshot artifact is `phase-2-orders-synthetic-browser-screenshots`, artifact `18384880621`, 5,725,563 bytes, SHA-256 `d0a8278dc1a845ccd18b3bf942eb318136b57cd2655cd2cf6980249fb6a12537`; it contains no station-specific captures. `git diff --check` passed (exit 0). **NOT TESTED in this slice:** station UI, browser IndexedDB task intent recovery, client clearing after station/session revocation, trusted Firefox station flow, desktop/compact screenshots, physical device, production station membership, and real kitchen operations.
+
+## Phase 2C.3 — station-only UI and protected recovery repair (hosted qualification pending)
+
+Starting SHA `0fbb14b16ece7d88481a13f788721d9c19931b06` had application/race/Firefox run [53097725455](https://github.com/Leonisaurov/punto-de-venta/actions/runs/53097725455) fail 1/3: its Firefox job timed out waiting for the station button; the artifact contained zero station screenshots. Storage/platform run [53097729963](https://github.com/Leonisaurov/punto-de-venta/actions/runs/53097729963) passed 5/5. Neither qualifies the present changes.
+
+Candidate repair: station capabilities are projected in `/api/session` without `catalog.read`; the UI enters station-only mode without exposing catalog or prices. Kitchen modifier labels come from immutable applied-option snapshots; price deltas, option identifiers, account IDs, actor IDs and totals remain excluded. Pending preparation commands are isolated by task ID in IndexedDB. A false reconciliation does not prove non-commit; it preserves the same key/body, and an attended retry resends exactly that command. Busy ownership no longer depends on request validity, and sequence/session checks run after JSON body parsing. The fixture-only path seeds explicit stations, actor-specific membership, a product route and modifier configuration, then calls actual orderservice `OpenAccount` / `SetAccountModality` / `AddDraftLine` / `ConfirmDraft`; exact replay is tested. The fixture verifier checks two distinct confirmations create exactly two tasks, assignments, task audit records, task-assigned outbox events and round-created outbox events.
+
+Local commands and output:
+
+```text
+$ node --check e2e/preparation-station.mjs
+exit 0
+$ npm run check
+svelte-check found 0 errors and 0 warnings
+$ npm run build
+vite v8.4.2 ... ✓ built in 638ms
+$ GOCACHE=/tmp/pdv-gocache GOPATH=/tmp/pdv-gopath GOMAXPROCS=1 /tmp/go/bin/go test -p 1 ./internal/catalogservice ./internal/orderservice
+ok github.com/Leonisaurov/punto-de-venta/internal/catalogservice (cached)
+ok github.com/Leonisaurov/punto-de-venta/internal/orderservice (cached)
+$ GOCACHE=/tmp/pdv-gocache GOPATH=/tmp/pdv-gopath GOMAXPROCS=1 /tmp/go/bin/go build -p 1 -tags browserfixture -trimpath -o /tmp/pdv-synthetic-browser-fixture ./tools/ci-synthetic-browser
+exit 0
+$ git diff --check
+exit 0
+```
+
+Ephemeral encrypted-Vault fixture producer smoke returned `fixture:preparation-configured`, `fixture:preparation-order-confirmed` twice (two distinct accounts, with the second command also replaying its exact confirmation), and `fixture:preparation-producer-verified`. Hosted real Firefox execution is pending. The workflow includes a trusted CA and `ignoreHTTPSErrors=false`; no local trusted Firefox, station screenshots, full Go/race suite, exact-SHA CI, production workload, or physical station is claimed as passed yet. The queue remains limited to 200 items with pending-first sorting; starvation under larger queues is an unmeasured capacity concern.

@@ -32,19 +32,27 @@ type PreparationStation struct {
 	Name string     `json:"name"`
 }
 
+// PreparationOptionSnapshot exposes only historical labels from the
+// confirmation snapshot. Price deltas and option identifiers stay private.
+type PreparationOptionSnapshot struct {
+	GroupName  string `json:"group_name"`
+	OptionName string `json:"option_name"`
+}
+
 // PreparationQueueItem intentionally excludes account IDs, actor IDs, totals,
 // prices, currency and customer data. It is a kitchen-facing projection only.
 type PreparationQueueItem struct {
-	TaskID      catalog.ID `json:"task_id"`
-	StationCode string     `json:"station_code"`
-	StepCode    string     `json:"step_code"`
-	Table       string     `json:"table,omitempty"`
-	Modality    string     `json:"modality"`
-	Product     string     `json:"product"`
-	Quantity    int64      `json:"quantity,string"`
-	State       string     `json:"state"`
-	Version     int64      `json:"version,string"`
-	CreatedAt   string     `json:"created_at"`
+	TaskID      catalog.ID                  `json:"task_id"`
+	StationCode string                      `json:"station_code"`
+	StepCode    string                      `json:"step_code"`
+	Table       string                      `json:"table,omitempty"`
+	Modality    string                      `json:"modality"`
+	Product     string                      `json:"product"`
+	Options     []PreparationOptionSnapshot `json:"options"`
+	Quantity    int64                       `json:"quantity,string"`
+	State       string                      `json:"state"`
+	Version     int64                       `json:"version,string"`
+	CreatedAt   string                      `json:"created_at"`
 }
 
 func authorizePreparationStation(ctx context.Context, tx *sql.Tx, actor, stationID catalog.ID, permission authorization.Permission) error {
@@ -135,15 +143,24 @@ func (service *Service) ReadPreparationQueue(ctx context.Context, token authenti
 		if err := authorizePreparationStation(ctx, tx, actor, stationID, authorization.PermissionOrdersPreparationRead); err != nil {
 			return err
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT task.id,task.station_code,task.step_code,coalesce(table_row.display_name,''),round.modality_code,snapshot.product_name_snapshot,snapshot.quantity,task.state,task.version,task.created_at FROM order_preparation_tasks task JOIN order_preparation_line_snapshots snapshot ON snapshot.line_id=task.line_id JOIN order_preparation_rounds round ON round.id=snapshot.round_id LEFT JOIN dining_tables table_row ON table_row.id=round.table_id WHERE task.station_id=? ORDER BY CASE task.state WHEN 'pending' THEN 0 WHEN 'in_progress' THEN 1 ELSE 2 END,task.created_at,task.id LIMIT 200`, stationID)
+		rows, err := tx.QueryContext(ctx, `SELECT task.id,task.station_code,task.step_code,coalesce(table_row.display_name,''),round.modality_code,snapshot.product_name_snapshot,snapshot.applied_options_json,snapshot.quantity,task.state,task.version,task.created_at FROM order_preparation_tasks task JOIN order_preparation_line_snapshots snapshot ON snapshot.line_id=task.line_id JOIN order_preparation_rounds round ON round.id=snapshot.round_id LEFT JOIN dining_tables table_row ON table_row.id=round.table_id WHERE task.station_id=? ORDER BY CASE task.state WHEN 'pending' THEN 0 WHEN 'in_progress' THEN 1 ELSE 2 END,task.created_at,task.id LIMIT 200`, stationID)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
 		for rows.Next() {
 			var item PreparationQueueItem
-			if err := rows.Scan(&item.TaskID, &item.StationCode, &item.StepCode, &item.Table, &item.Modality, &item.Product, &item.Quantity, &item.State, &item.Version, &item.CreatedAt); err != nil {
+			var appliedJSON string
+			if err := rows.Scan(&item.TaskID, &item.StationCode, &item.StepCode, &item.Table, &item.Modality, &item.Product, &appliedJSON, &item.Quantity, &item.State, &item.Version, &item.CreatedAt); err != nil {
 				return persistenceError(ctx)
+			}
+			var snapshots []AppliedOptionSnapshot
+			if err := json.Unmarshal([]byte(appliedJSON), &snapshots); err != nil {
+				return ErrPersistence
+			}
+			item.Options = make([]PreparationOptionSnapshot, 0, len(snapshots))
+			for _, option := range snapshots {
+				item.Options = append(item.Options, PreparationOptionSnapshot{GroupName: option.GroupName, OptionName: option.OptionName})
 			}
 			items = append(items, item)
 		}

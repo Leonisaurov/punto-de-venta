@@ -31,12 +31,11 @@ export function loadPendingOrder(): Promise<PendingOrder | undefined> {
 	return transaction("readonly", store => store.get("order")) as Promise<PendingOrder | undefined>;
 }
 
-// One durable outstanding intent per origin. The read and conditional
-// write/delete share a readwrite transaction, so concurrent tabs cannot
-// overwrite another intent or clear a newer one with an old response.
+// Conditional write/delete share a readwrite transaction, so concurrent tabs
+// cannot overwrite another intent or clear a newer one with an old response.
 async function changePendingOrder(
 	update: (current: PendingOrder | undefined, store: IDBObjectStore) => boolean,
- slot = "order",
+	slot = "order",
 ): Promise<boolean> {
 	const database = await openDatabase();
 	return new Promise((resolve, reject) => {
@@ -80,31 +79,32 @@ export function markPendingOrderConflict(expected: PendingOrder): Promise<boolea
 	});
 }
 
-export function loadPendingPreparation(): Promise<PendingOrder | undefined> {
-	return transaction("readonly", store => store.get("preparation")) as Promise<PendingOrder | undefined>;
+function preparationSlot(taskID: string): string { return `preparation:${taskID}`; }
+export function loadPendingPreparation(taskID: string): Promise<PendingOrder | undefined> {
+	return transaction("readonly", store => store.get(preparationSlot(taskID))) as Promise<PendingOrder | undefined>;
 }
-export function savePendingPreparation(value: PendingOrder): Promise<boolean> {
+export function savePendingPreparation(taskID: string, value: PendingOrder): Promise<boolean> {
 	return changePendingOrder((current, store) => {
 		if (current !== undefined) return false;
-		store.add(value, "preparation");
+		store.add(value, preparationSlot(taskID));
 		return true;
-	}, "preparation");
+	}, preparationSlot(taskID));
 }
-export function clearPendingPreparation(expected: PendingOrder): Promise<boolean> {
+export function clearPendingPreparation(taskID: string, expected: PendingOrder): Promise<boolean> {
 	return changePendingOrder((current, store) => {
 		if (!current || current.actor_id !== expected.actor_id || current.installation_id !== expected.installation_id ||
 			current.body.idempotency_key !== expected.body.idempotency_key) return false;
-		store.delete("preparation");
+		store.delete(preparationSlot(taskID));
 		return true;
-	}, "preparation");
+	}, preparationSlot(taskID));
 }
-export function markPendingPreparationConflict(expected: PendingOrder): Promise<boolean> {
+export function markPendingPreparationConflict(taskID: string, expected: PendingOrder): Promise<boolean> {
 	return changePendingOrder((current, store) => {
 		if (!current || current.actor_id !== expected.actor_id || current.installation_id !== expected.installation_id ||
 			current.body.idempotency_key !== expected.body.idempotency_key) return false;
-		store.put({ ...current, disposition: "version_conflict" }, "preparation");
+		store.put({ ...current, disposition: "version_conflict" }, preparationSlot(taskID));
 		return true;
-	}, "preparation");
+	}, preparationSlot(taskID));
 }
 
 // Distinct slot: a catalog intent cannot replace an account intent, or vice versa.

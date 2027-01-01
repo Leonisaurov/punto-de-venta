@@ -23,7 +23,9 @@ type browserFixture struct {
 	ReadOnlyPassword     string `json:"read_only_password"`
 }
 
-var serveFixture = (*app.Application).RunWithReady
+var serveFixture = func(application *app.Application, ctx context.Context, ready func(app.SyntheticInfo) error, _ string) error {
+	return application.RunWithReady(ctx, ready)
+}
 
 func main() {
 	if err := run(); err != nil {
@@ -85,7 +87,7 @@ func run() (runErr error) {
 			ActorID: info.ActorID, CredentialID: info.CredentialID, Password: actorPassword,
 			ReadOnlyCredentialID: info.ReadOnlyCredentialID, ReadOnlyPassword: readOnlyPassword,
 		})
-	})
+	}, actorPassword)
 }
 
 func newSecret() (string, error) {
