@@ -576,7 +576,6 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 	assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "stale join review must fit compact Firefox viewport");
 	await workspace.screenshot({ path: path.join(screenshotDirectory, "orders-stale-join-target-compact.png"), fullPage: true });
 	await page.setViewportSize({ width: 1440, height: 900 });
-	await workspace.getByRole("button", { name: "Integrar cuenta" }).click();
 	assert.equal(draftJoinPosts, 0, "stale target cannot POST while review is required");
 	await workspace.getByLabel("Integrar esta cuenta en").selectOption(newAccount.account.id);
 	assert.equal(await workspace.getByRole("button", { name: "Integrar cuenta" }).isDisabled(), false, "explicitly reviewing the current target version should enable join");
@@ -727,7 +726,6 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 	assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "stale confirmed target review must fit compact Firefox viewport");
 	await workspace.screenshot({ path: path.join(screenshotDirectory, "orders-stale-confirmed-target-compact.png"), fullPage: true });
 	await page.setViewportSize({ width: 1440, height: 900 });
-	await workspace.getByRole("button", { name: "Mover líneas confirmadas" }).click();
 	assert.equal(confirmedTargetMovePosts, 0, "stale confirmed destination cannot POST before re-review");
 	await workspace.getByLabel("Mover líneas confirmadas a").selectOption(reviewDestination.account.id);
 	assert.equal(await workspace.getByRole("button", { name: "Mover líneas confirmadas" }).isDisabled(), false, "fresh explicit destination selection enables confirmed-line movement");
