@@ -1,8 +1,10 @@
 package orderservice
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -271,7 +273,172 @@ func TestPreparationTaskStrictAcceptanceReplayPermissionAndConcurrentCompletion(
 	})
 }
 
-func TestPreparationTaskAssignmentRollbackAndUnconfiguredProduct(t *testing.T) {
+func TestPreparedTaskIsTerminalAndExactReplaySurvivesVaultReopenAndMigration(t *testing.T) {
+	fixture := newOrderFixture(t, 125, 0)
+	var taskID catalog.ID
+	var savedFinishJSON []byte
+	fixture.withServices(t, func(ctx context.Context, lease *keycustody.StoreLease, service *Service, _ *catalogservice.SessionReader, tokenA, _ authentication.SessionToken) error {
+		if err := service.ConfigureProductInventory(ctx, tokenA, "terminal-inventory", fixture.productID.String(), 0, true, 5); err != nil {
+			return err
+		}
+		if err := grantPreparationWork(ctx, lease, orderTestRoleA); err != nil {
+			return err
+		}
+		if _, err := seedPreparationRoute(ctx, lease, fixture.productID, "kitchen", "shared", "shared"); err != nil {
+			return err
+		}
+		account, err := service.OpenAccount(ctx, tokenA, "terminal-open")
+		if err != nil {
+			return err
+		}
+		modality, err := service.SetAccountModality(ctx, tokenA, SetAccountModalityCommand{Key: "terminal-modality", AccountID: account.ID.String(), ExpectedAccountVersion: 1, Modality: ModalityDineIn})
+		if err != nil {
+			return err
+		}
+		line, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "terminal-line", AccountID: account.ID.String(), ExpectedAccountVersion: modality.AccountVersion, ProductID: fixture.productID.String(), ExpectedProductVersion: 1, Quantity: 1})
+		if err != nil {
+			return err
+		}
+		if err := service.ConfirmDraft(ctx, tokenA, account.ID.String(), line.AccountVersion, "terminal-confirm"); err != nil {
+			return err
+		}
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			return tx.QueryRowContext(ctx, `SELECT id FROM order_preparation_tasks`).Scan(&taskID)
+		}); err != nil {
+			return err
+		}
+		started, err := service.AdvancePreparationTask(ctx, tokenA, "terminal-start", taskID.String(), 1, "in_progress")
+		if err != nil || started.PreparationTask == nil || started.PreparationTask.State != "in_progress" || started.PreparationTask.Version != 2 {
+			return fmt.Errorf("start transition=%+v err=%v", started, err)
+		}
+		finished, err := service.AdvancePreparationTask(ctx, tokenA, "terminal-finish", taskID.String(), 2, "prepared")
+		if err != nil || finished.PreparationTask == nil || finished.PreparationTask.State != "prepared" || finished.PreparationTask.Version != 3 {
+			return fmt.Errorf("finish transition=%+v err=%v", finished, err)
+		}
+		savedFinishJSON, err = json.Marshal(finished)
+		if err != nil {
+			return err
+		}
+		replay, err := service.AdvancePreparationTask(ctx, tokenA, "terminal-finish", taskID.String(), 2, "prepared")
+		replayJSON, marshalErr := json.Marshal(replay)
+		if err != nil || marshalErr != nil || !bytes.Equal(replayJSON, savedFinishJSON) {
+			return fmt.Errorf("exact completed replay=%+v err=%v", replay, err)
+		}
+		reconciledFinish, err := service.ReconcilePreparationTask(ctx, tokenA, "terminal-finish", taskID.String(), 2, "prepared")
+		if err != nil || !reconciledFinish.Confirmed || !bytes.Equal(reconciledFinish.Result, savedFinishJSON) {
+			return fmt.Errorf("exact completion reconcile=%+v err=%v", reconciledFinish, err)
+		}
+		for _, attempt := range []struct {
+			key  string
+			next string
+		}{{"terminal-repeat-prepared", "prepared"}, {"terminal-reopen-progress", "in_progress"}} {
+			if _, err := service.AdvancePreparationTask(ctx, tokenA, attempt.key, taskID.String(), 3, attempt.next); !errors.Is(err, ErrInvalidCommand) {
+				return fmt.Errorf("fresh terminal transition %s -> %s = %v, want invalid command", "prepared", attempt.next, err)
+			}
+			reconciled, err := service.ReconcilePreparationTask(ctx, tokenA, attempt.key, taskID.String(), 3, attempt.next)
+			if err != nil || reconciled.Confirmed {
+				return fmt.Errorf("rejected transition reconciliation %s: %+v err=%v", attempt.key, reconciled, err)
+			}
+		}
+		if err := assertTerminalPreparationHistory(ctx, lease, taskID, fixture.productID, []string{"terminal-repeat-prepared", "terminal-reopen-progress"}); err != nil {
+			return err
+		}
+		// Model an existing v14 encrypted vault with completed history but
+		// without the new storage guard. The v14->v15 migration must be additive.
+		return lease.Transaction(ctx, func(tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `DROP TRIGGER order_preparation_tasks_transition_guard`); err != nil {
+				return err
+			}
+			_, err := tx.ExecContext(ctx, `PRAGMA user_version=14`)
+			return err
+		})
+	})
+
+	if err := fixture.vault.Close(); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := keycustody.Open(fixture.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.vault = reopened
+	if err := reopened.UnlockOwner(context.Background(), orderTestPhrase); err != nil {
+		t.Fatal(err)
+	}
+	fixture.withServices(t, func(ctx context.Context, lease *keycustody.StoreLease, service *Service, _ *catalogservice.SessionReader, tokenA, _ authentication.SessionToken) error {
+		replay, err := service.AdvancePreparationTask(ctx, tokenA, "terminal-finish", taskID.String(), 2, "prepared")
+		replayJSON, marshalErr := json.Marshal(replay)
+		if err != nil || marshalErr != nil || !bytes.Equal(replayJSON, savedFinishJSON) {
+			return fmt.Errorf("exact replay after Vault reopen=%+v err=%v", replay, err)
+		}
+		reconciledFinish, err := service.ReconcilePreparationTask(ctx, tokenA, "terminal-finish", taskID.String(), 2, "prepared")
+		if err != nil || !reconciledFinish.Confirmed || !bytes.Equal(reconciledFinish.Result, savedFinishJSON) {
+			return fmt.Errorf("exact completion reconcile after reopen=%+v err=%v", reconciledFinish, err)
+		}
+		for _, attempt := range []struct {
+			key  string
+			next string
+		}{{"terminal-repeat-prepared", "prepared"}, {"terminal-reopen-progress", "in_progress"}} {
+			if _, err := service.AdvancePreparationTask(ctx, tokenA, attempt.key, taskID.String(), 3, attempt.next); !errors.Is(err, ErrInvalidCommand) {
+				return fmt.Errorf("fresh terminal transition after migration %s -> %s = %v", "prepared", attempt.next, err)
+			}
+		}
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			for _, next := range []string{"prepared", "in_progress"} {
+				if _, err := tx.ExecContext(ctx, `UPDATE order_preparation_tasks SET state=?,version=version+1 WHERE id=? AND state='prepared'`, next, taskID); err == nil {
+					return fmt.Errorf("storage guard accepted prepared -> %s", next)
+				}
+			}
+			var schema int
+			if err := tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&schema); err != nil || schema != 15 {
+				return fmt.Errorf("guard migration schema=%d err=%v", schema, err)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		return assertTerminalPreparationHistory(ctx, lease, taskID, fixture.productID, []string{"terminal-repeat-prepared", "terminal-reopen-progress"})
+	})
+}
+
+func assertTerminalPreparationHistory(ctx context.Context, lease *keycustody.StoreLease, taskID, productID catalog.ID, absentKeys []string) error {
+	return lease.Transaction(ctx, func(tx *sql.Tx) error {
+		var state string
+		var version int64
+		var events, outbox, audit int
+		var reserved int64
+		if err := tx.QueryRowContext(ctx, `SELECT state,version FROM order_preparation_tasks WHERE id=?`, taskID).Scan(&state, &version); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM order_preparation_task_events WHERE task_id=?`, taskID).Scan(&events); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM outbox_events WHERE aggregate_type='preparation_task' AND aggregate_id=?`, taskID).Scan(&outbox); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM audit_records WHERE entity_type='preparation_task' AND entity_id=?`, taskID).Scan(&audit); err != nil {
+			return err
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT reserved_units FROM product_inventory_state WHERE product_id=?`, productID).Scan(&reserved); err != nil {
+			return err
+		}
+		if state != "prepared" || version != 3 || events != 3 || outbox != 3 || audit != 3 || reserved != 1 {
+			return fmt.Errorf("terminal task invariant state=%s v%d task-events=%d outbox=%d audit=%d reserved=%d", state, version, events, outbox, audit, reserved)
+		}
+		for _, key := range absentKeys {
+			var records int
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM idempotency_records WHERE idempotency_key=?`, key).Scan(&records); err != nil {
+				return err
+			}
+			if records != 0 {
+				return fmt.Errorf("rejected terminal key %q persisted %d idempotency records", key, records)
+			}
+		}
+		return nil
+	})
+}
+
+func TestPreparationTaskAssignmentRollbackAndLegacyFixtureMissingRoute(t *testing.T) {
 	fixture := newOrderFixture(t, 125, 0)
 	fixture.withServices(t, func(ctx context.Context, lease *keycustody.StoreLease, service *Service, _ *catalogservice.SessionReader, tokenA, _ authentication.SessionToken) error {
 		account, err := service.OpenAccount(ctx, tokenA, "prep-unconfigured-open")
@@ -289,6 +456,8 @@ func TestPreparationTaskAssignmentRollbackAndUnconfiguredProduct(t *testing.T) {
 		if err := service.ConfirmDraft(ctx, tokenA, account.ID.String(), line.AccountVersion, "prep-unconfigured-confirm"); err != nil {
 			return err
 		}
+		// This is a legacy-fixture omission only, not an assertion that any
+		// operational product is exempt from preparation routing.
 		var tasks int
 		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
 			return tx.QueryRowContext(ctx, `SELECT count(*) FROM order_preparation_tasks`).Scan(&tasks)
@@ -479,7 +648,7 @@ func TestSchemaV12MigrationDoesNotBackfillPreparationRoundsOrTasks(t *testing.T)
 			if err := tx.QueryRowContext(context.Background(), `SELECT count(*) FROM order_preparation_task_events`).Scan(&events); err != nil {
 				return err
 			}
-			if schema != 14 || confirmations != 1 || rounds != 0 || tasks != 0 || events != 0 {
+			if schema != 15 || confirmations != 1 || rounds != 0 || tasks != 0 || events != 0 {
 				return fmt.Errorf("v12 history migration schema=%d confirmations=%d rounds=%d tasks=%d task-events=%d", schema, confirmations, rounds, tasks, events)
 			}
 			return nil

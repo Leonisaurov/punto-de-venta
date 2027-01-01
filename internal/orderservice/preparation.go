@@ -98,7 +98,7 @@ func (service *Service) AdvancePreparationTask(ctx context.Context, token authen
 			if task.Version == math.MaxInt64 {
 				return MutationResult{}, ErrVersionExhausted
 			}
-			if (task.State == "pending" && nextState != "in_progress") || (task.State == "in_progress" && nextState != "prepared") {
+			if !allowedPreparationTransition(task.State, nextState) {
 				return MutationResult{}, ErrInvalidCommand
 			}
 			previous := task
@@ -213,6 +213,17 @@ func readPreparationTask(ctx context.Context, tx *sql.Tx, taskID catalog.ID) (Pr
 
 func validPreparationTransition(state string) bool {
 	return state == "in_progress" || state == "prepared"
+}
+
+func allowedPreparationTransition(current, next string) bool {
+	switch {
+	case current == "pending" && next == "in_progress":
+		return true
+	case current == "in_progress" && next == "prepared":
+		return true
+	default:
+		return false
+	}
 }
 
 func writePreparationTaskEvent(ctx context.Context, tx *sql.Tx, actor catalog.ID, at string, task PreparationTask, eventType string) error {

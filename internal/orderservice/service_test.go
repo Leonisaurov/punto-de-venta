@@ -773,7 +773,7 @@ func TestV7IdempotencyResultsSurviveV8MigrationAndReconcileReadOnly(t *testing.T
 	fixture.withServices(t, func(ctx context.Context, lease *keycustody.StoreLease, service *Service, _ *catalogservice.SessionReader, tokenA, _ authentication.SessionToken) error {
 		var version int
 		err := lease.Transaction(ctx, func(tx *sql.Tx) error { return tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version) })
-		if err != nil || version != 14 {
+		if err != nil || version != 15 {
 			return fmt.Errorf("schema after v7 migration=%d err=%v", version, err)
 		}
 		account, err := service.OpenAccount(ctx, tokenA, "audit-v7-open")

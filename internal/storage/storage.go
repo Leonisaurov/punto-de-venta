@@ -15,7 +15,7 @@ import (
 
 const (
 	databaseKeySize      = 32
-	currentSchemaVersion = 14
+	currentSchemaVersion = 15
 )
 
 var (
@@ -365,6 +365,9 @@ func migrate(ctx context.Context, db *sql.DB, allowUninitialized bool) error {
 		case 13:
 			statements = schemaV14Migration
 			nextVersion = 14
+		case 14:
+			statements = schemaV15Migration
+			nextVersion = 15
 		default:
 			return ErrUnsupportedSchema
 		}
@@ -919,4 +922,16 @@ var schemaV14Migration = []string{
 	`CREATE TRIGGER order_preparation_tasks_no_delete BEFORE DELETE ON order_preparation_tasks BEGIN SELECT RAISE(ABORT,'preparation task history is retained'); END`,
 	`CREATE TRIGGER order_preparation_task_events_no_update BEFORE UPDATE ON order_preparation_task_events BEGIN SELECT RAISE(ABORT,'preparation task history is immutable'); END`,
 	`CREATE TRIGGER order_preparation_task_events_no_delete BEFORE DELETE ON order_preparation_task_events BEGIN SELECT RAISE(ABORT,'preparation task history is retained'); END`,
+}
+
+// schemaV15Migration protects strict preparation task transitions at the
+// storage boundary. It is additive and does not rewrite existing task rows or
+// event history.
+var schemaV15Migration = []string{
+	`CREATE TRIGGER order_preparation_tasks_transition_guard BEFORE UPDATE OF state ON order_preparation_tasks
+	WHEN NOT (
+		(OLD.state='pending' AND NEW.state='in_progress' AND NEW.version=OLD.version+1) OR
+		(OLD.state='in_progress' AND NEW.state='prepared' AND NEW.version=OLD.version+1)
+	)
+	BEGIN SELECT RAISE(ABORT,'invalid preparation task transition'); END`,
 }

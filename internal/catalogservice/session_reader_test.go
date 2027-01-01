@@ -661,7 +661,7 @@ func TestSessionReaderReplaysFirstV8FingerprintAfterV8ToV9Migration(t *testing.T
 			return err
 		}
 		var version int
-		if err := lease.Transaction(ctx, func(tx *sql.Tx) error { return tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version) }); err != nil || version != 14 {
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error { return tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version) }); err != nil || version != 15 {
 			return fmt.Errorf("migrated schema version=%d err=%v", version, err)
 		}
 		reconciled, err := reader.Reconcile(ctx, token, command)
