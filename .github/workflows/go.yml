@@ -184,7 +184,8 @@ jobs:
             independent-catalog-price-presence.mjs \
             independent-catalog-currency.mjs \
             independent-order-rejection.mjs \
-            independent-order-permissions.mjs; do
+            independent-order-permissions.mjs \
+            preparation-station.mjs; do
             export PVD_E2E_SCREENSHOTS="$RUNNER_TEMP/pvd-synthetic-browser-screenshots/${script%.mjs}"
             echo "Running $script"
             node "e2e/$script"

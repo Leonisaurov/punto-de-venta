@@ -7,10 +7,12 @@ import (
 	"context"
 	"database/sql"
 	"io"
+	"os"
 	"sync/atomic"
 	"time"
 
 	"github.com/Leonisaurov/punto-de-venta/internal/authentication"
+	"github.com/Leonisaurov/punto-de-venta/internal/authorization"
 	"github.com/Leonisaurov/punto-de-venta/internal/catalog"
 	"github.com/Leonisaurov/punto-de-venta/internal/credential"
 	"github.com/Leonisaurov/punto-de-venta/internal/keycustody"
@@ -49,6 +51,9 @@ func (application *Application) RunBrowserFixture(ctx context.Context, ready fun
 							continue
 						}
 						err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+							if command == "seed-preparation-workspace" {
+								return seedBrowserFixturePreparation(ctx, tx, info.ActorID)
+							}
 							if command == "seed-paid-default" {
 								return seedBrowserFixtureChoices(ctx, tx)
 							}
@@ -80,6 +85,7 @@ func (application *Application) RunBrowserFixture(ctx context.Context, ready fun
 							return nil
 						})
 						if err != nil {
+							_, _ = io.WriteString(os.Stderr, "synthetic browser fixture command failed\n")
 							return
 						}
 					}
@@ -87,6 +93,84 @@ func (application *Application) RunBrowserFixture(ctx context.Context, ready fun
 			},
 		}
 	})
+}
+
+// seedBrowserFixturePreparation creates one explicitly routed synthetic task
+// and grants one fixture actor separate read/work permission plus station
+// membership. It is available only in the browserfixture build.
+func seedBrowserFixturePreparation(ctx context.Context, tx *sql.Tx, actorID string) error {
+	stationID, err := catalog.NewID()
+	if err != nil {
+		return err
+	}
+	accountID, err := catalog.NewID()
+	if err != nil {
+		return err
+	}
+	lineID, err := catalog.NewID()
+	if err != nil {
+		return err
+	}
+	roundID, err := catalog.NewID()
+	if err != nil {
+		return err
+	}
+	taskID, err := catalog.NewID()
+	if err != nil {
+		return err
+	}
+	eventID, err := catalog.NewID()
+	if err != nil {
+		return err
+	}
+	var roleID string
+	if err := tx.QueryRowContext(ctx, `SELECT role_id FROM actors WHERE actor_id=? AND is_enabled=1`, actorID).Scan(&roleID); err != nil {
+		return err
+	}
+	var productID, productName, currency string
+	var productVersion, price int64
+	var scale int
+	if err := tx.QueryRowContext(ctx, `SELECT id,name,version,base_price_minor,currency_code,currency_scale FROM products WHERE is_active=1 ORDER BY name,id LIMIT 1`).Scan(&productID, &productName, &productVersion, &price, &currency, &scale); err != nil {
+		return err
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, permission := range []authorization.Permission{authorization.PermissionOrdersPreparationRead, authorization.PermissionOrdersPreparationWork} {
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO role_permission_grants(role_id,permission_id) VALUES(?,?)`, roleID, permission); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO preparation_stations(id,station_code,name,status,version,created_at) VALUES(?,'cocina','Cocina','active',1,?)`, stationID, now); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO preparation_station_memberships(station_id,actor_id,active,version,created_at,updated_at) VALUES(?,?,1,1,?,?)`, stationID, actorID, now, now); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO order_accounts(id,status,version,currency_code,currency_scale,opened_by,opened_at,modality_code,table_id) VALUES(?,'open',2,?,?,?,?, 'takeaway',NULL)`, accountID, currency, scale, actorID, now); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO order_draft_lines(id,account_id,product_id,product_version,product_name_snapshot,quantity,unit_price_minor,currency_code,currency_scale,line_total_minor,version,created_by,updated_by,created_at,updated_at,applied_options_json) VALUES(?,?,?,?,?,1,?,?,?,?,1,?,?,?,?, '[]')`, lineID, accountID, productID, productVersion, productName, price, currency, scale, price, actorID, actorID, now, now); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO order_confirmations(account_id,confirmed_by,confirmed_at,account_version,total_minor,currency_code,currency_scale,modality_code) VALUES(?,?,?,2,?,?,?,'takeaway')`, accountID, actorID, now, price, currency, scale); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO order_confirmation_lines(confirmation_account_id,line_id,product_id,product_name_snapshot,quantity,unit_price_minor,line_total_minor,currency_code,currency_scale,applied_options_json) VALUES(?,?,?,?,1,?,?,?,?, '[]')`, accountID, lineID, productID, productName, price, price, currency, scale); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO order_preparation_rounds(id,account_id,confirmation_account_id,round_number,confirmation_version,modality_code,table_id,created_by,created_at) VALUES(?,?,?,1,2,'takeaway',NULL,?,?)`, roundID, accountID, accountID, actorID, now); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO order_preparation_line_snapshots(line_id,round_id,product_id,product_version,product_name_snapshot,quantity,unit_price_minor,line_total_minor,currency_code,currency_scale,applied_options_json,created_at) VALUES(?,?,?,?,?,1,?,?,?,?,'[]',?)`, lineID, roundID, productID, productVersion, productName, price, price, currency, scale, now); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO order_preparation_route_snapshots(line_id,round_id,station_id,station_code,step_code,work_mode,route_version,created_at) VALUES(?,?,?,'cocina','kitchen','shared',1,?)`, lineID, roundID, stationID, now); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO order_preparation_tasks(id,line_id,station_id,station_code,step_code,work_mode,state,version,created_by,updated_by,created_at,updated_at) VALUES(?,?,?,'cocina','kitchen','shared','pending',1,?,?,?,?)`, taskID, lineID, stationID, actorID, actorID, now, now); err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO order_preparation_task_events(id,task_id,task_version,event_type,station_id,actor_id,occurred_at,payload_json) VALUES(?,?,1,'orders.preparation.task_assigned',?,?,?,'{}')`, eventID, taskID, stationID, actorID, now)
+	return err
 }
 
 // seedBrowserFixtureConfirmedLineMove creates two confirmed synthetic accounts

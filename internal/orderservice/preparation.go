@@ -41,9 +41,9 @@ type PreparationQueueItem struct {
 	Table       string     `json:"table,omitempty"`
 	Modality    string     `json:"modality"`
 	Product     string     `json:"product"`
-	Quantity    int64      `json:"quantity"`
+	Quantity    int64      `json:"quantity,string"`
 	State       string     `json:"state"`
-	Version     int64      `json:"version"`
+	Version     int64      `json:"version,string"`
 	CreatedAt   string     `json:"created_at"`
 }
 
@@ -135,7 +135,7 @@ func (service *Service) ReadPreparationQueue(ctx context.Context, token authenti
 		if err := authorizePreparationStation(ctx, tx, actor, stationID, authorization.PermissionOrdersPreparationRead); err != nil {
 			return err
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT task.id,task.station_code,task.step_code,coalesce(table_row.display_name,''),round.modality_code,snapshot.product_name_snapshot,snapshot.quantity,task.state,task.version,task.created_at FROM order_preparation_tasks task JOIN order_preparation_line_snapshots snapshot ON snapshot.line_id=task.line_id JOIN order_preparation_rounds round ON round.id=snapshot.round_id LEFT JOIN dining_tables table_row ON table_row.id=round.table_id WHERE task.station_id=? AND task.state IN ('pending','in_progress') ORDER BY task.created_at,task.id`, stationID)
+		rows, err := tx.QueryContext(ctx, `SELECT task.id,task.station_code,task.step_code,coalesce(table_row.display_name,''),round.modality_code,snapshot.product_name_snapshot,snapshot.quantity,task.state,task.version,task.created_at FROM order_preparation_tasks task JOIN order_preparation_line_snapshots snapshot ON snapshot.line_id=task.line_id JOIN order_preparation_rounds round ON round.id=snapshot.round_id LEFT JOIN dining_tables table_row ON table_row.id=round.table_id WHERE task.station_id=? ORDER BY CASE task.state WHEN 'pending' THEN 0 WHEN 'in_progress' THEN 1 ELSE 2 END,task.created_at,task.id LIMIT 200`, stationID)
 		if err != nil {
 			return err
 		}

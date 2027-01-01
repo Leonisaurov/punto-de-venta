@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount, tick } from "svelte";
 	import OrdersWorkspace from "./OrdersWorkspace.svelte";
+	import PreparationWorkspace from "./PreparationWorkspace.svelte";
 	import { isOrderQuoteData, type OrderProduct } from "./order-quote";
 	import { loadPendingCatalog, savePendingCatalog, clearPendingCatalog, type PendingOrder, type OrdersClientContext } from "./pending-orders";
 
@@ -25,6 +26,7 @@
 	let csrfToken = $state("");
 	let ordersContext = $state<OrdersClientContext | null>(null);
 	let ordersOpen = $state(false);
+	let preparationOpen = $state(false);
 	let search = $state("");
 	let selectedCategoryID = $state("");
 	let loginError = $state("");
@@ -291,6 +293,7 @@
 		catalog = null;
 		ordersContext = null;
 		ordersOpen = false;
+		preparationOpen = false;
 		resetOwnSessions();
 		archiveTarget = "";
 		csrfToken = credentialID = password = search = selectedCategoryID = "";
@@ -828,6 +831,9 @@
 					{#if can("orders.read")}
 						<button class="secondary-button" type="button" onclick={() => ordersOpen = !ordersOpen} aria-pressed={ordersOpen}>{ordersOpen ? "Volver al catálogo" : "Cuentas y mesas"}</button>
 					{/if}
+					{#if catalog?.permissions.includes("orders.preparation.read")}
+						<button class="secondary-button" type="button" onclick={() => preparationOpen = !preparationOpen} aria-pressed={preparationOpen}>{preparationOpen ? "Ocultar preparación" : "Estación de preparación"}</button>
+					{/if}
 					<button class="secondary-button" type="button" onclick={() => loadCatalog()} disabled={catalogLoading || busy}>
 						{catalogLoading ? "Actualizando…" : "Actualizar catálogo"}
 					</button>
@@ -841,6 +847,9 @@
 			</div>
 			{#if ordersOpen && can("orders.read")}
 				<OrdersWorkspace csrf={csrfToken} context={ordersContext} permissions={catalog?.permissions ?? []} products={catalog?.products ?? []} online={view === "catalog" && !suspended} />
+			{/if}
+			{#if preparationOpen}
+				<PreparationWorkspace csrf={csrfToken} context={ordersContext} permissions={catalog?.permissions ?? []} online={view === "catalog" && !suspended} />
 			{/if}
 			<section id="own-sessions-panel" class="session-panel" aria-labelledby="own-sessions-title" hidden={!sessionsOpen}>
 				{#if sessionsOpen}

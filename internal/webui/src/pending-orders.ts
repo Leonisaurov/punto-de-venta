@@ -80,6 +80,33 @@ export function markPendingOrderConflict(expected: PendingOrder): Promise<boolea
 	});
 }
 
+export function loadPendingPreparation(): Promise<PendingOrder | undefined> {
+	return transaction("readonly", store => store.get("preparation")) as Promise<PendingOrder | undefined>;
+}
+export function savePendingPreparation(value: PendingOrder): Promise<boolean> {
+	return changePendingOrder((current, store) => {
+		if (current !== undefined) return false;
+		store.add(value, "preparation");
+		return true;
+	}, "preparation");
+}
+export function clearPendingPreparation(expected: PendingOrder): Promise<boolean> {
+	return changePendingOrder((current, store) => {
+		if (!current || current.actor_id !== expected.actor_id || current.installation_id !== expected.installation_id ||
+			current.body.idempotency_key !== expected.body.idempotency_key) return false;
+		store.delete("preparation");
+		return true;
+	}, "preparation");
+}
+export function markPendingPreparationConflict(expected: PendingOrder): Promise<boolean> {
+	return changePendingOrder((current, store) => {
+		if (!current || current.actor_id !== expected.actor_id || current.installation_id !== expected.installation_id ||
+			current.body.idempotency_key !== expected.body.idempotency_key) return false;
+		store.put({ ...current, disposition: "version_conflict" }, "preparation");
+		return true;
+	}, "preparation");
+}
+
 // Distinct slot: a catalog intent cannot replace an account intent, or vice versa.
 export function loadPendingCatalog(): Promise<PendingOrder | undefined> {
  return transaction("readonly", store => store.get("catalog")) as Promise<PendingOrder | undefined>;
