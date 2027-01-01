@@ -618,7 +618,7 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 		confirmedMoveBody = body;
 		const headers = await route.request().allHeaders();
 		confirmedMoveCommit = await fixtureRequest(fixture, "/api/orders/mutations", { method: "POST", cookie: headers.cookie, csrf: headers["x-csrf-token"], body });
-		assert.equal(confirmedMoveCommit.status, 200, "confirmed-line move should commit before its response is dropped");
+		assert.equal(confirmedMoveCommit.status, 200, `confirmed-line move should commit before its response is dropped: ${JSON.stringify(confirmedMoveCommit.json)}`);
 		confirmedMoveDropped = true;
 		await route.abort("failed");
 	});
