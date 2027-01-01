@@ -437,7 +437,7 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 	assert.equal(afterRecovery.accounts.length, 1, "reconciliation must recover one committed account, not repeat the mutation");
 	const accountRow = afterRecovery.accounts[0];
 	await workspace.getByLabel("Modalidad").selectOption("takeaway");
-	await workspace.getByText(/Modalidad:\s*takeaway/).waitFor();
+	await workspace.getByText(/Modalidad:\s*Para llevar/).waitFor();
 	await workspace.getByLabel("Mesa", {exact:true}).selectOption(afterRecovery.tables.find(item=>item.name==="Mesa Firefox").id);
  await workspace.getByText(/Mesa Firefox · active · 1 cuentas/).waitFor();
 	const waterOption=workspace.getByLabel("Producto",{exact:true}).locator("option").filter({hasText:"Agua de jamaica"}); await workspace.getByLabel("Producto",{exact:true}).selectOption(await waterOption.getAttribute("value"));
