@@ -705,7 +705,7 @@ async function qualifyOrderQuote(fixture, page) {
  assert.ok(sessionCookie, "the existing authorized session must be available for the quote fixture");
  const sessionCookieHeader = `${sessionCookie.name}=${sessionCookie.value}`;
  const currentSession = await fixtureRequest(fixture, "/api/session", { cookie: sessionCookieHeader });
- assert.equal(currentSession.status, 200, `existing session must remain usable for the quote fixture: ${JSON.stringify(currentSession.json)}`);
+ if (currentSession.status !== 200) throw new Error(`quote fixture session response: ${JSON.stringify(currentSession)}`);
  await page.getByRole("button",{name:"Cuentas y mesas"}).click();
  const workspace = page.getByRole("region", { name: "Cuentas y mesas" });
  const openAccount = workspace.getByRole("button", { name: "Abrir cuenta" });
@@ -750,7 +750,7 @@ async function qualifyOrderQuote(fixture, page) {
   assert.equal(exactCafeLinesTotal.toString(),"8900");
   await w.screenshot({path:path.join(screenshotDirectory,"orders-paid-default-committed.png")});
   const price=await fixtureRequest(fixture,"/api/catalog/mutations",{...a,method:"POST",body:{operation:"product.price.modify",idempotency_key:crypto.randomUUID(),id:product.id,expected_version:"2",price_minor:"4300",currency_code:"MXN",currency_scale:2}});
-  assert.equal(price.status,200);
+  if (price.status !== 200) throw new Error(`quote fixture price response: ${JSON.stringify(price)}`);
   await page.getByRole("button",{name:"Actualizar catálogo"}).click();
   await w.getByText(/El catálogo cambió/).waitFor();
   let sent=0;
@@ -766,7 +766,7 @@ async function qualifyOrderQuote(fixture, page) {
   await w.screenshot({path:path.join(screenshotDirectory,"orders-paid-default-mobile.png")});
   await page.setViewportSize({width:1440,height:900});
   const restore=await fixtureRequest(fixture,"/api/catalog/mutations",{...a,method:"POST",body:{operation:"product.price.modify",idempotency_key:crypto.randomUUID(),id:product.id,expected_version:"3",price_minor:"4200",currency_code:"MXN",currency_scale:2}});
-  assert.equal(restore.status,200);
+  if (restore.status !== 200) throw new Error(`quote fixture restore response: ${JSON.stringify(restore)}`);
   console.log("PASS: paid default visible (4700); explicit empty (4200); exact persisted lines; stale quote sends zero; updated quote (4800); responsive Firefox");
 }
 
