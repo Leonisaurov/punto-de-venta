@@ -654,13 +654,17 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 async function qualifyOrderQuote(fixture) {
  const { context: quoteContext, profile: quoteProfile } = await launchTrustedFirefoxContext(fixture);
  const page = quoteContext.pages()[0] ?? await quoteContext.newPage();
+ const currentCookies = await browserContext.cookies(fixture.url);
+ const sessionCookie = currentCookies.find(cookie => cookie.name === "__Host-pvd_session");
+ assert.ok(sessionCookie, "the existing authorized session must be available for isolated quote storage");
+ const sessionCookieHeader = `${sessionCookie.name}=${sessionCookie.value}`;
+ const currentSession = await fixtureRequest(fixture, "/api/session", { cookie: sessionCookieHeader });
+ assert.equal(currentSession.status, 200, `existing session must remain usable for quote isolation: ${JSON.stringify(currentSession.json)}`);
+ await quoteContext.addCookies([sessionCookie]);
  await page.goto(fixture.url,{waitUntil:"networkidle"});
- await page.getByLabel("Identificador de acceso").fill(fixture.credential_id);
- await page.getByLabel("Contraseña").fill(fixture.password);
- await page.getByRole("button",{name:"Iniciar sesión"}).click();
  await page.getByRole("heading",{name:"Catálogo"}).waitFor();
  await page.getByRole("button",{name:"Cuentas y mesas"}).click();
- const a=await fixtureLogin(fixture,fixture.credential_id,fixture.password);
+ const a = { cookie: sessionCookieHeader, csrf: currentSession.json.csrf_token };
  try {
   fixtureProcess.stdin.write("seed-paid-default\n");
   let product;
@@ -717,7 +721,6 @@ async function qualifyOrderQuote(fixture) {
   assert.equal(restore.status,200);
   console.log("PASS: paid default visible (4700); explicit empty (4200); exact persisted lines; stale quote sends zero; updated quote (4800); responsive Firefox");
  } finally {
-  await fixtureRequest(fixture,"/api/logout",{...a,method:"POST"});
   await quoteContext.close();
   rmSync(quoteProfile,{recursive:true,force:true});
  }
@@ -1183,7 +1186,14 @@ try {
 	if (fixtureProcess.pid && fixtureProcess.exitCode === null && fixtureProcess.signalCode === null) {
 		fixtureProcess.kill("SIGINT");
 		if (fixtureProcess.exitCode === null && fixtureProcess.signalCode === null) {
-			const code = await new Promise((resolve) => fixtureProcess.once("exit", resolve));
+			const code = await Promise.race([
+				new Promise((resolve) => fixtureProcess.once("exit", resolve)),
+				new Promise((resolve) => setTimeout(() => resolve("shutdown-timeout"), 2000)),
+			]);
+			if (code === "shutdown-timeout" && fixtureProcess.exitCode === null && fixtureProcess.signalCode === null) {
+				fixtureProcess.kill("SIGTERM");
+				await new Promise((resolve) => fixtureProcess.once("exit", resolve));
+			}
 			if (code !== 0) throw new Error(`synthetic fixture did not shut down cleanly (${code})`);
 		}
 	}
