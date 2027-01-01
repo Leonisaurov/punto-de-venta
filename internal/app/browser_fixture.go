@@ -99,10 +99,10 @@ func seedBrowserFixtureConfirmedLineTargetReview(ctx context.Context, tx *sql.Tx
 
 func seedBrowserFixtureConfirmedLineAccounts(ctx context.Context, tx *sql.Tx, actorID, productName string, count int) error {
 	var productID catalog.ID
-	var productName, currency string
+	var catalogProductName, currency string
 	var productVersion int64
 	var scale int
-	if err := tx.QueryRowContext(ctx, `SELECT id,name,version,currency_code,currency_scale FROM products WHERE is_active=1 ORDER BY name,id LIMIT 1`).Scan(&productID, &productName, &productVersion, &currency, &scale); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT id,name,version,currency_code,currency_scale FROM products WHERE is_active=1 ORDER BY name,id LIMIT 1`).Scan(&productID, &catalogProductName, &productVersion, &currency, &scale); err != nil {
 		return err
 	}
 	var roleID string
