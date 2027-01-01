@@ -263,18 +263,19 @@
 	function stateLabel(value: Task["state"]): string { return value === "pending" ? "Pendiente" : value === "in_progress" ? "En preparación" : "Preparado"; }
 	function stepLabel(value: string): string { return ({ cook: "Preparación", plate: "Emplatado", pour: "Bebidas", shared: "Trabajo compartido" } as Record<string, string>)[value] ?? "Tarea de estación"; }
 	function createdLabel(value: string): string { return new Intl.DateTimeFormat("es-MX", { dateStyle: "short", timeStyle: "short" }).format(new Date(value)); }
-	function clearOnHidden(): void { if (document.visibilityState === "visible") void refresh(); else clearProtected(); }
+	function revalidateOnFocus(): void { void refresh(); }
+	function clearOnVisibilityChange(): void { if (document.visibilityState === "visible") void refresh(); else clearProtected(); }
 	function updateConnection(): void { networkAvailable = navigator.onLine; if (!networkAvailable) clearProtected(); else void refresh(); }
 
 	onMount(() => {
-		window.addEventListener("focus", clearOnHidden);
-		document.addEventListener("visibilitychange", clearOnHidden);
+		window.addEventListener("focus", revalidateOnFocus);
+		document.addEventListener("visibilitychange", clearOnVisibilityChange);
 		window.addEventListener("online", updateConnection);
 		window.addEventListener("offline", updateConnection);
 		return () => {
 			mounted = false;
-			window.removeEventListener("focus", clearOnHidden);
-			document.removeEventListener("visibilitychange", clearOnHidden);
+			window.removeEventListener("focus", revalidateOnFocus);
+			document.removeEventListener("visibilitychange", clearOnVisibilityChange);
 			window.removeEventListener("online", updateConnection);
 			window.removeEventListener("offline", updateConnection);
 		};
