@@ -550,7 +550,8 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 	joinSource = joinSetup.accounts.find(item => item.account.id === otherAccount.account.id).account;
 	joinDestination = joinSetup.accounts.find(item => item.account.id === newAccount.account.id).account;
 	await workspace.getByRole("button", { name: "Actualizar", exact: true }).click();
-	await workspace.getByText(new RegExp(`Modalidad:\\s*${joinDestination.modality}`)).waitFor();
+	const reviewedModalityLabel = joinDestination.modality === "counter" ? "Mostrador" : joinDestination.modality === "takeaway" ? "Para llevar" : joinDestination.modality;
+	await workspace.getByText(new RegExp(`Modalidad:\\s*${reviewedModalityLabel}`)).waitFor();
 	await workspace.getByLabel("Integrar esta cuenta en").selectOption(newAccount.account.id);
 	let joinTarget = joinDestination;
 	const actorLogin = await fixtureLogin(fixture, fixture.credential_id, fixture.password);
