@@ -1176,6 +1176,10 @@ async function main() {
 		return result.status;
 	}, {credential_id:fixture.read_only_credential_id, password:fixture.read_only_password});
 	assert.equal(switched, 200);
+	const switchedCookies = await browserContext.cookies(fixture.url);
+	const switchedSessionCookie = switchedCookies.find(cookie => cookie.name === "__Host-pvd_session");
+	assert.ok(switchedSessionCookie, "the read-only identity switch must issue a scoped session cookie");
+	const switchedCookie = `${switchedSessionCookie.name}=${switchedSessionCookie.value}`;
 	await page.getByRole("heading", {name:"Iniciar sesión"}).waitFor({timeout:8000});
 	assert.equal(await page.locator(".product-row, #new-product").count(), 0);
 	await page.reload();
@@ -1192,6 +1196,10 @@ async function main() {
 	await page.getByLabel("Contraseña").fill(fixture.password);
 	await loginButton.click();
 	await agua.waitFor();
+	const switchedSession = await fixtureRequest(fixture, "/api/session", { cookie: switchedCookie });
+	assert.equal(switchedSession.status, 200, `the prior read-only session should remain independently revocable: ${JSON.stringify(switchedSession.json)}`);
+	const switchedLogout = await fixtureRequest(fixture, "/api/logout", { method: "POST", cookie: switchedCookie, csrf: switchedSession.json.csrf_token });
+	assert.equal(switchedLogout.status, 204, "close the earlier read-only session before issuing another one");
 
 	await agua.getByRole("button", { name: "Cambiar precio" }).click();
 	await agua.getByLabel("Nuevo precio (MXN)").fill("999.99");
