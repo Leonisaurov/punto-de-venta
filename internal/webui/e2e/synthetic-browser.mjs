@@ -564,7 +564,13 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 	assert.equal(await workspace.getByRole("button", { name: "Integrar cuenta" }).isDisabled(), true);
 	await workspace.screenshot({ path: path.join(screenshotDirectory, "orders-transfer-selection-scoped.png"), fullPage: true });
 	console.log("PASS: Firefox transfer selection cleared across accounts; table-assigned source exposes no join destination.");
-	const joinedWrite = await fixtureRequest(fixture, "/api/orders/mutations", { ...await fixtureLogin(fixture, fixture.credential_id, fixture.password), method: "POST", body: { operation: "order.draft_line.update", idempotency_key: "firefox-joined-source-denied", account_id: splitDestinationID, expected_account_version: "1", line_id: splitCommitted.json.moved_lines[0].id, expected_line_version: "1", quantity: "2" } });
+	const joinedCookies = await browserContext.cookies(fixture.url);
+	const joinedSessionCookie = joinedCookies.find(cookie => cookie.name === "__Host-pvd_session");
+	assert.ok(joinedSessionCookie, "the current Firefox session must be available for the joined-source rejection");
+	const joinedCookie = `${joinedSessionCookie.name}=${joinedSessionCookie.value}`;
+	const joinedSession = await fixtureRequest(fixture, "/api/session", { cookie: joinedCookie });
+	assert.equal(joinedSession.status, 200, `current Firefox session must remain active: ${JSON.stringify(joinedSession.json)}`);
+	const joinedWrite = await fixtureRequest(fixture, "/api/orders/mutations", { cookie: joinedCookie, csrf: joinedSession.json.csrf_token, method: "POST", body: { operation: "order.draft_line.update", idempotency_key: "firefox-joined-source-denied", account_id: splitDestinationID, expected_account_version: "1", line_id: splitCommitted.json.moved_lines[0].id, expected_line_version: "1", quantity: "2" } });
 	assert.equal(joinedWrite.status, 409);
 	assert.equal(joinedWrite.json.code, "account_joined");
 	await workspace.screenshot({ path: path.join(screenshotDirectory, "orders-transfer-joined.png"), fullPage: true });
