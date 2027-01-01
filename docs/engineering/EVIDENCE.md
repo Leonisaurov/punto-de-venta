@@ -979,3 +979,29 @@ exit 0
 ```
 
 The trusted hosted Firefox output on the exact SHA includes `PASS: stale destination returned 409; exact pending intent survived reload with no auto-retry, then a distinct reviewed key committed once after explicit resolution.` The prior workflow attempt on `6f657508508f7ee6c384308879876459d6e8cfd2` exposed a test-only strict type assertion (`"3"` versus `3`) after the peer HTTP mutation succeeded; the assertion now normalizes with `Number(...)`. The corrected exact-SHA Firefox run passed the full suite and uploaded artifact [18383610003](https://github.com/Leonisaurov/punto-de-venta/actions/runs/53092542568/artifacts/18383610003), 5,726,548 bytes, SHA-256 `b7edf2cdd7f084a77b544c94cec8aebc7044913b7cf6f60b21a487434186e2c7`. It contains 60 real hosted Firefox screenshots, including `orders-destination-409-intent-retained.png` and `orders-destination-conflict-resolved-after-review.png`. The verified ZIP is preserved in private Library as `libfile_079b6c7775b08191affde81643aa218c` (`phase-2-orders-synthetic-browser-screenshots-6278bda.zip`). It used a temporary trusted CA in the hosted fixture; no physical browser/device was tested.
+
+## Phase 2C.1 follow-up — terminal task state and migration guard (2027-01-01)
+
+Exact tested code SHA `d073da2ebcb7f2a66c2ed7fb82484dac878e0e0c` is pushed to `codex/phase-1c11a-invitations`; remote `develop` remains `e4f86fb88534b29c030242f2df8bd95c6237f668`. [Application/race/trusted Firefox run 53094151655](https://github.com/Leonisaurov/punto-de-venta/actions/runs/53094151655) passed 3/3 (`frontend-lock`, `qualify`, `browser-e2e`); [storage/platform run 53094154783](https://github.com/Leonisaurov/punto-de-venta/actions/runs/53094154783) passed 5/5 (`dependency-lock`, `frontend`, hosted Linux amd64, Windows amd64, Windows 386). Neither cross-build nor hosted tests establish physical-device qualification.
+
+`AdvancePreparationTask` now uses an explicit two-transition whitelist: only `pending → in_progress` and `in_progress → prepared`. Any new-key transition from terminal `prepared`, whether to `prepared` again or back to `in_progress`, returns `ErrInvalidCommand` before writes. Exact replay of the saved completion remains available after current authorization; reconciliation returns the same saved JSON and stays read-only. Schema v15 adds a database trigger enforcing those same two transitions with exactly one version increment. It is an additive v14→v15 migration and does not rewrite task rows or event history.
+
+The encrypted-Vault regression advances a shared task to prepared v3, checks both forbidden fresh commands and their absent idempotency rows, reconciles both as inconclusive, then confirms task state/version, three task events, three outbox records, three audit records, and the single inventory reservation remain unchanged. It drops the new trigger to model a completed v14 vault, closes/reopens the encrypted Vault, migrates to v15, and verifies byte-identical exact replay and read-only reconciliation of the committed completion. Direct storage updates from `prepared` to either `prepared` or `in_progress` are rejected by the migrated trigger. Existing v12 no-backfill coverage now expects schema v15.
+
+Route semantics are deliberately limited: an absent route currently means only a legacy synthetic fixture omitted route data, so that fixture produces no task. It does not authorize skipping kitchen preparation for a real product. Future operational routing must model explicit “preparation not required” separately from missing configuration and fail closed when required routing is unresolved. No production routing policy or station UI is claimed.
+
+Commands and observed results:
+
+```text
+$ GOCACHE=/tmp/pdv-go-cache GOMODCACHE=/tmp/pdv-go-mod GOMAXPROCS=1 CGO_ENABLED=0 /tmp/go/bin/go test -p=1 -parallel=1 -timeout=120s ./internal/orderservice ./internal/storage ./internal/catalogservice -run 'TestPreparedTaskIsTerminal|TestPreparationTaskStrictAcceptance|TestSchemaV12Migration|TestSessionReaderReplaysFirstV8' -count=1 -v
+--- PASS: TestPreparationTaskStrictAcceptanceReplayPermissionAndConcurrentCompletion
+--- PASS: TestPreparedTaskIsTerminalAndExactReplaySurvivesVaultReopenAndMigration
+--- PASS: TestSchemaV12MigrationDoesNotBackfillPreparationRoundsOrTasks
+--- PASS: TestSessionReaderReplaysFirstV8FingerprintAfterV8ToV9Migration
+$ GOCACHE=/tmp/pdv-go-cache GOMODCACHE=/tmp/pdv-go-mod GOMAXPROCS=1 CGO_ENABLED=0 /tmp/go/bin/go test -p=1 -parallel=1 -timeout=180s ./...
+PASS: all Go packages; internal/backup, internal/webui, and tools/ci-synthetic-browser have no test files.
+$ git diff --check
+PASS (exit 0)
+```
+
+The browser code and screenshots are unchanged in this service/storage follow-up; the exact-SHA trusted Firefox workflow still passed its complete HTTPS suite. No UI station controls were started. No real data, physical station/device, production, merge or release was used.
