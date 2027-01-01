@@ -569,6 +569,10 @@
 			csrfToken = payload.csrf_token;
 			ordersContext = payload.client_context ?? null;
 			if (!payload.permissions.includes("catalog.read")) {
+				if (!payload.permissions.includes("orders.preparation.read")) {
+					denyCatalog();
+					return;
+				}
 				if (initial || JSON.stringify(payload.permissions) !== JSON.stringify(sessionPermissions)) clearProtected();
 				csrfToken = payload.csrf_token;
 				ordersContext = payload.client_context ?? null;

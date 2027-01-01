@@ -224,6 +224,11 @@
 		try {
 			const response = await fetch("/api/orders/mutations", { method: "POST", credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(8000), headers: { "Content-Type": "application/json", "X-CSRF-Token": session.csrf }, body: JSON.stringify(entry.body) });
 			if (!stillCurrent(session, sequence)) return;
+			if (response.status === 409) {
+				await markPendingPreparationConflict(taskID, entry);
+				await refresh();
+				throw new Error("El servidor rechazó la versión original. Revisa el conflicto antes de retirar esta intención.");
+			}
 			if (!response.ok) throw new Error("No hubo resultado definitivo. Se conserva la misma clave y el mismo cuerpo.");
 			await response.json();
 			if (!stillCurrent(session, sequence)) return;

@@ -143,6 +143,37 @@ func (application *Application) RunBrowserFixture(ctx context.Context, ready fun
 							fixtureAck("fixture:preparation-producer-verified")
 							continue
 						}
+						if command == "verify-preparation-transitions" {
+							var startedEvents, preparedEvents, startedAudit, preparedAudit, startedOutbox, preparedOutbox int
+							verifyErr := lease.Transaction(ctx, func(tx *sql.Tx) error {
+								checks := []struct {
+									query  string
+									target *int
+								}{
+									{`SELECT count(*) FROM order_preparation_task_events WHERE event_type='orders.preparation.task_started'`, &startedEvents},
+									{`SELECT count(*) FROM order_preparation_task_events WHERE event_type='orders.preparation.task_prepared'`, &preparedEvents},
+									{`SELECT count(*) FROM audit_records WHERE action='orders.preparation.task_started'`, &startedAudit},
+									{`SELECT count(*) FROM audit_records WHERE action='orders.preparation.task_prepared'`, &preparedAudit},
+									{`SELECT count(*) FROM outbox_events WHERE event_type='orders.preparation.task_started'`, &startedOutbox},
+									{`SELECT count(*) FROM outbox_events WHERE event_type='orders.preparation.task_prepared'`, &preparedOutbox},
+								}
+								for _, check := range checks {
+									if err := tx.QueryRowContext(ctx, check.query).Scan(check.target); err != nil {
+										return err
+									}
+								}
+								if startedEvents != 2 || preparedEvents != 1 || startedAudit != 2 || preparedAudit != 1 || startedOutbox != 2 || preparedOutbox != 1 {
+									return ErrInvalidConfig
+								}
+								return nil
+							})
+							if verifyErr != nil {
+								fixtureAck("fixture:preparation-transition-verification-failed")
+								return
+							}
+							fixtureAck("fixture:preparation-transitions-verified")
+							continue
+						}
 						err := lease.Transaction(ctx, func(tx *sql.Tx) error {
 							if command == "seed-paid-default" {
 								return seedBrowserFixtureChoices(ctx, tx)
