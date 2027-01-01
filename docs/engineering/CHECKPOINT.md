@@ -2,7 +2,7 @@
 
 ## Current checkpoint — strict synthetic preparation tasks
 
-Work in progress after the previously qualified destination-review checkpoint: schema v14 creates a preparation round and tasks only on new confirmations with an explicit product route; it does not backfill schema-v12 confirmations. Routing is fixture-configured, and an unrouted line receives no task. Task work requires the explicit `orders.preparation.work` permission, which has no implicit role grants. The synthetic lifecycle is strict `pending → in_progress → prepared`; replay, audit/outbox, task history and idempotency are transactional. Moving a confirmed line that already has preparation tasks is denied until a separately versioned task-transfer policy exists.
+Qualified synthetic state after the destination-review checkpoint: schema v14 creates a preparation round and tasks only on new confirmations with an explicit product route; it does not backfill schema-v12 confirmations. Routing is fixture-configured, and an unrouted line receives no task. Task work requires the explicit `orders.preparation.work` permission, which has no implicit role grants. The synthetic lifecycle is strict `pending → in_progress → prepared`; replay, audit/outbox, task history and idempotency are transactional. Moving a confirmed line that already has preparation tasks is denied until a separately versioned task-transfer policy exists.
 
 Qualified code: `6278bdab92469b0996441aa4c0cdc253f57a511a` on this branch. Exact-SHA [application/race/trusted Firefox run 53092542568](https://github.com/Leonisaurov/punto-de-venta/actions/runs/53092542568) passed 3/3; exact-SHA [storage/platform run 53092546341](https://github.com/Leonisaurov/punto-de-venta/actions/runs/53092546341) passed 5/5. Actual Firefox screenshots and their digest/Library copy are recorded in `EVIDENCE.md`.
 
@@ -10,7 +10,7 @@ The master’s original KIT-02 explicitly says “Aceptación estricta default�
 
 The protected HTTPS fixture flow also now exercises the stale-destination 409 case end to end. A peer session advances the selected destination from v2 to v3; the stale request receives 409, its exact original body/key remains in IndexedDB, and reload/reconciliation do not resend it. Only after explicit removal/review and a fresh selection is one new request sent. Final exact code SHA and hosted workflow results are recorded in `EVIDENCE.md` after qualification.
 
-Boundaries: no station configuration UI/API, category defaults/product exceptions management, station-scoped queue/filter, preparation editing/cancellation/rework policy, delivery, payment, fiscal behavior, physical stock, production, real data or physical device are qualified. No backfill, merge or release occurred.
+Boundaries: no station configuration UI/API, category defaults/product exceptions management, station-scoped queue/filter, preparation editing/cancellation/rework policy, delivery, payment, fiscal behavior, physical stock, production, real data or physical device are qualified. Next ordered synthetic slice: expose station-scoped task visibility and strict task actions through the protected HTTPS UI with permission-aware filtering and durable lost-response reconciliation, then define editable category/product routing explicitly. No backfill, merge or release occurred.
 
 ## Previous checkpoint — explicit transfer destination review
 
