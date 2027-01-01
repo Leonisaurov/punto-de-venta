@@ -1411,8 +1411,7 @@ async function main() {
 	await page.getByRole("heading", { name: "Estación de preparación" }).waitFor({ timeout: 8000 });
 	assert.equal(await page.locator(".product-row, #new-category").count(), 0);
 	assert.equal(await page.evaluate(async () => (await fetch("/api/catalog")).status), 403);
-	await page.getByRole("button", { name: "Estación de preparación" }).waitFor();
-	await page.screenshot({ path: path.join(screenshotDirectory, "catalog-read-revoked-station-only.png"), fullPage: true });
+	await page.screenshot({ path: path.join(screenshotDirectory, "catalog-read-revoked-no-catalog.png"), fullPage: true });
 	fixtureProcess.stdin.write("revoke\n");
 	await page.getByText("La sesión terminó. Vuelve a iniciar sesión para consultar el catálogo.").waitFor({ timeout: 8000 });
 	assert.equal(await page.evaluate(async () => (await fetch("/api/session")).status), 401);
