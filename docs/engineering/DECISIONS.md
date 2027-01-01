@@ -433,3 +433,11 @@ A synthetic confirmed-line move must retain its original immutable `order_confir
 - Kitchen modifier labels come from immutable `applied_options_json` on the preparation line snapshot. The projection returns group and option names only; price deltas, option identifiers, account IDs, actor IDs and totals remain excluded.
 - Preparation pending commands are isolated by task ID in IndexedDB. A false/inconclusive reconciliation does not prove non-commit; it preserves the same body and key. The attended retry sends that exact command only when the operator requests it, and server authorization is reevaluated. A definitive version conflict remains separately marked.
 - This fixture-only policy grants synthetic station identities explicit read/work permissions and actor-specific station memberships solely for test coverage; it is not seeded by migration or a role-by-name inference. The 200-item pending-first queue bound can starve in-progress work and has no production workload qualification.
+
+
+## DEC-2C.4 — station-only denial and stale-body repair (in progress; 2027-01-01)
+
+- Status: implementation and local checks complete; hosted trusted Firefox and exact-SHA qualification pending. Scope is station UI denial/transient distinction and deterministic browser validation, not a new kitchen policy.
+- Contract: current 401/403/404 clears protected station labels and task data while retaining the exact per-task pending operation; 503 keeps data hidden as appropriate but is treated as uncertain/transient, never as proof of lost authorization or non-commit. Fresh authorization remains enforced by the server before read, mutation, replay and reconciliation.
+- Browser regression holds an older queue response body after headers, allows a second authorized identity to commit and publish the newer version, then releases the old body and checks rendered task identity/version/state. No timer-only or focus-only approximation is accepted.
+- Evidence and final SHA/run IDs are pending in `CHECKPOINT.md` and `EVIDENCE.md`. No production, physical station, payment, delivery or real-data inference.

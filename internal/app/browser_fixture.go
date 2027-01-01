@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"io"
 	"os"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -64,7 +65,7 @@ func (application *Application) RunBrowserFixture(ctx context.Context, ready fun
 							fixtureAck("fixture:preparation-configured")
 							continue
 						}
-						if command == "confirm-preparation-order" || command == "confirm-preparation-order-replay" {
+						if command == "confirm-preparation-order" || command == "confirm-preparation-order-replay" || strings.HasPrefix(command, "confirm-preparation-order-extra-") {
 							token, loginErr := sessions.Login(ctx, credential.CredentialID(info.CredentialID), ownerPassword, authentication.SessionOptions{AbsoluteLifetime: 8 * time.Hour, InactivityLifetime: 30 * time.Minute})
 							if loginErr != nil {
 								fixtureAck("fixture:preparation-producer-login-failed")
@@ -114,6 +115,38 @@ func (application *Application) RunBrowserFixture(ctx context.Context, ready fun
 							fixtureAck("fixture:preparation-access-revoked")
 							continue
 						}
+						if command == "revoke-station-only-preparation-work" || command == "restore-station-only-preparation-work" {
+							err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+								if command == "revoke-station-only-preparation-work" {
+									_, e := tx.ExecContext(ctx, `DELETE FROM role_permission_grants WHERE role_id=(SELECT a.role_id FROM actors a JOIN actor_password_credentials c ON c.actor_id=a.actor_id WHERE c.credential_id=?) AND permission_id=?`, info.ReadOnlyCredentialID, authorization.PermissionOrdersPreparationWork)
+									return e
+								}
+								_, e := tx.ExecContext(ctx, `INSERT OR IGNORE INTO role_permission_grants(role_id,permission_id) SELECT a.role_id,? FROM actors a JOIN actor_password_credentials c ON c.actor_id=a.actor_id WHERE c.credential_id=?`, authorization.PermissionOrdersPreparationWork, info.ReadOnlyCredentialID)
+								return e
+							})
+							if err != nil {
+								fixtureAck("fixture:preparation-work-permission-change-failed")
+								return
+							}
+							fixtureAck("fixture:preparation-work-permission-changed")
+							continue
+						}
+						if command == "revoke-station-only-cocina-membership" || command == "restore-station-only-cocina-membership" {
+							err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+								active := 0
+								if command == "restore-station-only-cocina-membership" {
+									active = 1
+								}
+								_, e := tx.ExecContext(ctx, `UPDATE preparation_station_memberships SET active=?,version=version+1,updated_at=? WHERE actor_id=(SELECT a.actor_id FROM actors a JOIN actor_password_credentials c ON c.actor_id=a.actor_id WHERE c.credential_id=?) AND station_id=(SELECT id FROM preparation_stations WHERE station_code='cocina')`, active, time.Now().UTC().Format(time.RFC3339Nano), info.ReadOnlyCredentialID)
+								return e
+							})
+							if err != nil {
+								fixtureAck("fixture:preparation-membership-change-failed")
+								return
+							}
+							fixtureAck("fixture:preparation-membership-changed")
+							continue
+						}
 						if command == "verify-preparation-producer" {
 							var tasks, assigned, audit, outbox, rounds int
 							verifyErr := lease.Transaction(ctx, func(tx *sql.Tx) error {
@@ -141,6 +174,36 @@ func (application *Application) RunBrowserFixture(ctx context.Context, ready fun
 								return
 							}
 							fixtureAck("fixture:preparation-producer-verified")
+							continue
+						}
+						if command == "verify-preparation-expanded-producer" {
+							var tasks, assigned, audit, outbox, rounds int
+							verifyErr := lease.Transaction(ctx, func(tx *sql.Tx) error {
+								checks := []struct {
+									query  string
+									target *int
+								}{
+									{`SELECT count(*) FROM order_preparation_tasks`, &tasks},
+									{`SELECT count(*) FROM order_preparation_task_events WHERE event_type='orders.preparation.task_assigned'`, &assigned},
+									{`SELECT count(*) FROM audit_records WHERE action='orders.preparation.task_assigned'`, &audit},
+									{`SELECT count(*) FROM outbox_events WHERE event_type='orders.preparation.task_assigned'`, &outbox},
+									{`SELECT count(*) FROM outbox_events WHERE event_type='orders.preparation.round_created'`, &rounds},
+								}
+								for _, check := range checks {
+									if err := tx.QueryRowContext(ctx, check.query).Scan(check.target); err != nil {
+										return err
+									}
+								}
+								if tasks != 4 || assigned != 4 || audit != 4 || outbox != 4 || rounds != 4 {
+									return ErrInvalidConfig
+								}
+								return nil
+							})
+							if verifyErr != nil {
+								fixtureAck("fixture:preparation-expanded-producer-verification-failed")
+								return
+							}
+							fixtureAck("fixture:preparation-expanded-producer-verified")
 							continue
 						}
 						if command == "verify-preparation-transitions" {
@@ -172,6 +235,37 @@ func (application *Application) RunBrowserFixture(ctx context.Context, ready fun
 								return
 							}
 							fixtureAck("fixture:preparation-transitions-verified")
+							continue
+						}
+						if command == "verify-preparation-final-counts" {
+							var startedEvents, preparedEvents, startedAudit, preparedAudit, startedOutbox, preparedOutbox int
+							verifyErr := lease.Transaction(ctx, func(tx *sql.Tx) error {
+								checks := []struct {
+									query  string
+									target *int
+								}{
+									{`SELECT count(*) FROM order_preparation_task_events WHERE event_type='orders.preparation.task_started'`, &startedEvents},
+									{`SELECT count(*) FROM order_preparation_task_events WHERE event_type='orders.preparation.task_prepared'`, &preparedEvents},
+									{`SELECT count(*) FROM audit_records WHERE action='orders.preparation.task_started'`, &startedAudit},
+									{`SELECT count(*) FROM audit_records WHERE action='orders.preparation.task_prepared'`, &preparedAudit},
+									{`SELECT count(*) FROM outbox_events WHERE event_type='orders.preparation.task_started'`, &startedOutbox},
+									{`SELECT count(*) FROM outbox_events WHERE event_type='orders.preparation.task_prepared'`, &preparedOutbox},
+								}
+								for _, check := range checks {
+									if err := tx.QueryRowContext(ctx, check.query).Scan(check.target); err != nil {
+										return err
+									}
+								}
+								if startedEvents != 4 || startedAudit != 4 || startedOutbox != 4 || preparedEvents != 3 || preparedAudit != 3 || preparedOutbox != 3 {
+									return ErrInvalidConfig
+								}
+								return nil
+							})
+							if verifyErr != nil {
+								fixtureAck("fixture:preparation-final-counts-verification-failed")
+								return
+							}
+							fixtureAck("fixture:preparation-final-counts-verified")
 							continue
 						}
 						err := lease.Transaction(ctx, func(tx *sql.Tx) error {

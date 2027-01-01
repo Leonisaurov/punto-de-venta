@@ -55,6 +55,15 @@
 		stations = [];
 		selectedStation = "";
 	}
+	function denyCurrentAccess(status: number): void {
+		clearProtected();
+		notice = "";
+		error = status === 401
+			? "La sesión caducó. Se ocultaron las tareas. Inicia sesión de nuevo."
+			: "Ya no puedes acceder a esta estación. Se ocultaron sus datos; comprueba tu acceso antes de continuar.";
+	}
+	function isAccessDenied(status: number): boolean { return status === 401 || status === 403 || status === 404; }
+	const conflictMessage = "La tarea se actualizó en otro dispositivo. Revisa los datos y vuelve a intentarlo.";
 
 	function validStations(value: unknown): value is { stations: Station[] } {
 		return isRecord(value) && Array.isArray(value.stations) && value.stations.every(item => isRecord(item) && typeof item.id === "string" && typeof item.code === "string" && typeof item.name === "string");
@@ -101,7 +110,8 @@
 		try {
 			const response = await fetch("/api/preparation/stations", { credentials: "same-origin", cache: "no-store", headers: { "X-CSRF-Token": session.csrf }, signal: AbortSignal.timeout(8000) });
 			if (!stillCurrent(session, sequence)) return;
-			if (!response.ok) throw new Error("No tienes acceso actual a una estación. El tablero protegido se ocultó.");
+			if (isAccessDenied(response.status)) { denyCurrentAccess(response.status); return; }
+			if (!response.ok) throw new Error("No se pudo actualizar el tablero. Comprueba la conexión e inténtalo de nuevo.");
 			const payload: unknown = await response.json();
 			if (!stillCurrent(session, sequence)) return;
 			if (!validStations(payload)) throw new Error("La lista de estaciones no es válida.");
@@ -123,7 +133,8 @@
 	async function loadQueue(session: Session, sequence: number, stationID: string): Promise<void> {
 		const response = await fetch(`/api/preparation/queue?station_id=${encodeURIComponent(stationID)}`, { credentials: "same-origin", cache: "no-store", headers: { "X-CSRF-Token": session.csrf }, signal: AbortSignal.timeout(8000) });
 		if (!stillCurrent(session, sequence)) return;
-		if (!response.ok) throw new Error("La membresía de estación ya no está activa. Se ocultó el tablero protegido.");
+		if (isAccessDenied(response.status)) { denyCurrentAccess(response.status); return; }
+		if (!response.ok) throw new Error("No se pudo cargar la cola. Comprueba la conexión e inténtalo de nuevo.");
 		const payload: unknown = await response.json();
 		if (!stillCurrent(session, sequence)) return;
 		if (!validTasks(payload)) throw new Error("La cola de tareas no es válida.");
@@ -173,18 +184,19 @@
 			if (response.status === 409) {
 				await markPendingPreparationConflict(task.task_id, entry);
 				await refresh();
-				throw new Error("La tarea cambió en otra sesión. Se conserva la intención exacta como conflicto; actualiza y retírala explícitamente antes de crear otra.");
+				if (stations.length > 0) notice = conflictMessage;
+				return;
 			}
+			if (isAccessDenied(response.status)) { denyCurrentAccess(response.status); return; }
 			if (!response.ok) {
-				if ([401, 403, 404].includes(response.status)) clearProtected();
-				throw new Error("No llegó una confirmación definitiva. La clave y el cuerpo quedaron guardados; no se reintentó.");
+				throw new Error("No pudimos confirmar si el cambio se guardó. Consulta el resultado antes de volver a intentarlo.");
 			}
 			await response.json();
 			if (!stillCurrent(session, sequence)) return;
 			await clearPendingPreparation(task.task_id, entry);
 			const remaining = { ...pendingByTask }; delete remaining[task.task_id]; pendingByTask = remaining;
-			notice = nextState === "in_progress" ? "La tarea quedó en preparación." : "La tarea quedó preparada.";
 			await refresh();
+			if (stations.length > 0) notice = nextState === "in_progress" ? "La tarea quedó en preparación." : "La tarea quedó preparada.";
 		} catch (cause) { if (stillCurrent(session, sequence)) error = cause instanceof Error ? cause.message : "Resultado incierto; no se reintentó."; }
 		finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; } }
 	}
@@ -200,17 +212,17 @@
 		try {
 			const response = await fetch("/api/orders/reconcile", { method: "POST", credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(8000), headers: { "Content-Type": "application/json", "X-CSRF-Token": session.csrf }, body: JSON.stringify(entry.body) });
 			if (!stillCurrent(session, sequence)) return;
-			if ([401, 403, 404].includes(response.status)) { clearProtected(); throw new Error("Se perdió la autorización. El tablero se ocultó y la intención original permanece guardada."); }
-			if (!response.ok) throw new Error("No se pudo comprobar el resultado. No se reintentó la operación.");
+			if (isAccessDenied(response.status)) { denyCurrentAccess(response.status); return; }
+			if (!response.ok) throw new Error("No se pudo consultar el resultado. El cambio podría seguir en curso.");
 			const body: unknown = await response.json();
 			if (!stillCurrent(session, sequence)) return;
 			if (!isRecord(body) || typeof body.confirmed !== "boolean") throw new Error("No se pudo validar la respuesta de reconciliación.");
-			if (!body.confirmed) { notice = "El servidor no confirmó esta clave. El resultado puede seguir inconcluso; no se generó otra clave ni se reintentó."; return; }
+			if (!body.confirmed) { notice = "Todavía no encontramos una confirmación. El cambio podría seguir en curso; consulta de nuevo antes de volver a enviarlo."; return; }
 			await clearPendingPreparation(taskID, entry);
 			if (!stillCurrent(session, sequence)) return;
 			const remaining = { ...pendingByTask }; delete remaining[taskID]; pendingByTask = remaining;
-			notice = "El servidor confirmó el resultado anterior. La cola se actualizó.";
 			await refresh();
+			if (stations.length > 0) notice = "El cambio se guardó y la cola se actualizó.";
 		} catch (cause) { if (stillCurrent(session, sequence)) error = cause instanceof Error ? cause.message : "No se pudo reconciliar."; }
 		finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; } }
 	}
@@ -227,15 +239,17 @@
 			if (response.status === 409) {
 				await markPendingPreparationConflict(taskID, entry);
 				await refresh();
-				throw new Error("El servidor rechazó la versión original. Revisa el conflicto antes de retirar esta intención.");
+				if (stations.length > 0) notice = conflictMessage;
+				return;
 			}
-			if (!response.ok) throw new Error("No hubo resultado definitivo. Se conserva la misma clave y el mismo cuerpo.");
+			if (isAccessDenied(response.status)) { denyCurrentAccess(response.status); return; }
+			if (!response.ok) throw new Error("No pudimos confirmar si el cambio se guardó. Consulta el resultado antes de volver a intentarlo.");
 			await response.json();
 			if (!stillCurrent(session, sequence)) return;
 			await clearPendingPreparation(taskID, entry);
 			const remaining = { ...pendingByTask }; delete remaining[taskID]; pendingByTask = remaining;
-			notice = "El servidor devolvió el resultado de la misma intención.";
 			await refresh();
+			if (stations.length > 0) notice = "El cambio se guardó y la cola se actualizó.";
 		} catch (cause) { if (stillCurrent(session, sequence)) error = cause instanceof Error ? cause.message : "No se pudo recuperar la intención."; }
 		finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; } }
 	}
@@ -251,7 +265,7 @@
 			if (await clearPendingPreparation(taskID, entry) && stillCurrent(session, sequence)) {
 				const remaining = { ...pendingByTask }; delete remaining[taskID]; pendingByTask = remaining;
 				await refresh();
-				notice = "Se retiró el intento rechazado. Revisa la cola antes de elegir otra acción.";
+				if (stations.length > 0) notice = "La cola está actualizada. Revisa la tarea antes de continuar.";
 			}
 		} catch { if (stillCurrent(session, sequence)) error = "No se pudo retirar el conflicto."; }
 		finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; } }
@@ -296,7 +310,7 @@
 
 <section class="prep-workspace" aria-labelledby="prep-title">
 	<header class="prep-header">
-		<div><h2 id="prep-title">Estación de preparación</h2><p>Tablero sintético · aceptación estricta</p></div>
+		<div><h2 id="prep-title">Estación de preparación</h2><p>Tareas de preparación de esta estación</p></div>
 		<button type="button" class="prep-button secondary" onclick={() => void refresh()} disabled={busy || !online || !networkAvailable || !authorizedToRead}>Actualizar tablero</button>
 	</header>
 
@@ -319,7 +333,7 @@
 		{:else}
 			<ul class="prep-list" aria-label="Tareas de la estación">
 				{#each tasks as task (task.task_id)}
-					<li class="prep-card">
+					<li class="prep-card" data-task-id={task.task_id} data-task-version={task.version}>
 						<div class="prep-card-heading"><h3>{task.product}</h3><span class={{ pending: task.state === "pending", progress: task.state === "in_progress", prepared: task.state === "prepared" }}>{stateLabel(task.state)}</span></div>
 						<p class="prep-detail"><strong>Cantidad:</strong> {task.quantity} · {stepLabel(task.step_code)}</p>
 						{#if task.options.length}<p class="prep-detail"><strong>Opciones:</strong> {task.options.map(option => `${option.group_name}: ${option.option_name}`).join(" · ")}</p>{/if}
@@ -328,13 +342,13 @@
 						{#if taskIntentOther(task.task_id)}
 							<p class="prep-alert" role="status">Esta tarea tiene una intención de otra identidad; sus datos se mantienen ocultos.</p>
 						{:else if taskIntent(task.task_id)}
-				<div class="prep-pending" role="status"><p>{taskIntent(task.task_id)?.disposition === "version_conflict" ? "El servidor rechazó esta versión." : "El resultado aún puede ser inconcluso."} Se conserva la intención original y no se generó otra clave.</p>
+				<div class="prep-pending" role="status"><p>{taskIntent(task.task_id)?.disposition === "version_conflict" ? "La tarea se actualizó en otro dispositivo. Este cambio no se aplicó. Actualiza la cola antes de intentarlo otra vez." : "No pudimos confirmar si el cambio se guardó. Consulta el resultado antes de volver a intentarlo."}</p>
 								<div class="prep-actions">
 						{#if taskIntent(task.task_id)?.disposition === "version_conflict"}
-										<button type="button" class="prep-button secondary" onclick={() => void discardConflict(task.task_id)} disabled={busy}>Retirar conflicto rechazado</button>
+										<button type="button" class="prep-button secondary" onclick={() => void discardConflict(task.task_id)} disabled={busy}>Revisar tarea actualizada</button>
 									{:else}
 										<button type="button" class="prep-button secondary" onclick={() => void reconcile(task.task_id)} disabled={busy || !online || !networkAvailable || !authorizedToWork}>Consultar resultado</button>
-										<button type="button" class="prep-button primary" onclick={() => void retrySameIntent(task.task_id)} disabled={busy || !online || !networkAvailable || !authorizedToWork}>Reintentar misma intención exacta</button>
+						<button type="button" class="prep-button primary" onclick={() => void retrySameIntent(task.task_id)} disabled={busy || !online || !networkAvailable || !authorizedToWork}>Volver a enviar el mismo cambio</button>
 									{/if}
 								</div>
 							</div>
