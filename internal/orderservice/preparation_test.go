@@ -98,6 +98,39 @@ func TestPreparationTaskStrictAcceptanceReplayPermissionAndConcurrentCompletion(
 		if task.StationID != stationID || task.StationCode != "kitchen" || task.WorkMode != "shared" || task.State != "pending" || task.Version != 1 {
 			return fmt.Errorf("initial routed task=%+v", task)
 		}
+		// There is no transfer policy for an already routed preparation task.
+		// Moving the confirmed line must fail without changing either aggregate.
+		destination, err := service.OpenAccount(ctx, tokenA, "prep-move-destination")
+		if err != nil {
+			return err
+		}
+		destinationModality, err := service.SetAccountModality(ctx, tokenA, SetAccountModalityCommand{Key: "prep-move-destination-modality", AccountID: destination.ID.String(), ExpectedAccountVersion: 1, Modality: ModalityDineIn})
+		if err != nil {
+			return err
+		}
+		sourceState, err := service.ReadAccount(ctx, tokenA, account.ID.String())
+		if err != nil {
+			return err
+		}
+		_, moveErr := service.MoveConfirmedLines(ctx, tokenA, MoveConfirmedLinesCommand{
+			Key: "prep-line-move-denied", SourceAccountID: account.ID.String(), DestinationAccountID: destination.ID.String(),
+			ExpectedSourceVersion: sourceState.Account.Version, ExpectedDestinationVersion: destinationModality.AccountVersion,
+			Lines: []ConfirmedLineMove{{LineID: line.Line.ID.String(), ExpectedLineVersion: line.Line.Version}},
+		})
+		if !errors.Is(moveErr, ErrInvalidCommand) {
+			return fmt.Errorf("moving line with preparation task should be denied, got %v", moveErr)
+		}
+		afterSource, err := service.ReadAccount(ctx, tokenA, account.ID.String())
+		if err != nil {
+			return err
+		}
+		afterDestination, err := service.ReadAccount(ctx, tokenA, destination.ID.String())
+		if err != nil {
+			return err
+		}
+		if afterSource.Account.Version != sourceState.Account.Version || afterDestination.Account.Version != destinationModality.AccountVersion || len(afterSource.Lines) != 1 || afterSource.Lines[0].ID != line.Line.ID || len(afterDestination.Lines) != 0 {
+			return fmt.Errorf("denied task-line move changed accounts: source=%+v destination=%+v", afterSource, afterDestination)
+		}
 		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
 			if _, err := tx.ExecContext(ctx, `UPDATE order_preparation_tasks SET station_code='changed' WHERE id=?`, task.ID); err == nil {
 				return fmt.Errorf("task routing identity was mutable")

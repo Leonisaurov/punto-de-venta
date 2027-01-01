@@ -747,6 +747,16 @@ func (service *Service) MoveConfirmedLines(ctx context.Context, token authentica
 				if snapshotCount != 1 {
 					return MutationResult{}, ErrInvalidCommand
 				}
+				// Preparation work has its own immutable route/task history. Until
+				// an explicit, versioned task-transfer policy exists, do not move a
+				// confirmed line once any preparation task has been created for it.
+				var preparationTasks int
+				if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM order_preparation_tasks WHERE line_id=?`, line.ID).Scan(&preparationTasks); err != nil {
+					return MutationResult{}, persistenceError(ctx)
+				}
+				if preparationTasks != 0 {
+					return MutationResult{}, ErrInvalidCommand
+				}
 				movedBefore = append(movedBefore, line)
 			}
 			transferID, err := catalog.NewID()

@@ -1,6 +1,16 @@
 # Phase 2 — synthetic orders and preparation
 
-## Current checkpoint — explicit transfer destination review
+## Current checkpoint — strict synthetic preparation tasks
+
+Work in progress after the previously qualified destination-review checkpoint: schema v14 creates a preparation round and tasks only on new confirmations with an explicit product route; it does not backfill schema-v12 confirmations. Routing is fixture-configured, and an unrouted line receives no task. Task work requires the explicit `orders.preparation.work` permission, which has no implicit role grants. The synthetic lifecycle is strict `pending → in_progress → prepared`; replay, audit/outbox, task history and idempotency are transactional. Moving a confirmed line that already has preparation tasks is denied until a separately versioned task-transfer policy exists.
+
+The master’s original KIT-02 explicitly says “Aceptación estricta default”. The earlier DEC-2C.1 text claiming the master did not select an acceptance default was inaccurate and is superseded below. Automatic and simplified acceptance remain unimplemented; this synthetic service does not decide production policy.
+
+The protected HTTPS fixture flow also now exercises the stale-destination 409 case end to end. A peer session advances the selected destination from v2 to v3; the stale request receives 409, its exact original body/key remains in IndexedDB, and reload/reconciliation do not resend it. Only after explicit removal/review and a fresh selection is one new request sent. Final exact code SHA and hosted workflow results are recorded in `EVIDENCE.md` after qualification.
+
+Boundaries: no station configuration UI/API, category defaults/product exceptions management, station-scoped queue/filter, preparation editing/cancellation/rework policy, delivery, payment, fiscal behavior, physical stock, production, real data or physical device are qualified. No backfill, merge or release occurred.
+
+## Previous checkpoint — explicit transfer destination review
 
 Current code SHA `817936264d1f563bde3aeeb81c1e2ea9977da2bc` is pushed to `codex/phase-1c11a-invitations`. Exact-SHA [application, race and trusted Firefox run 53088306231](https://github.com/Leonisaurov/punto-de-venta/actions/runs/53088306231) passed 3/3 jobs. Exact-SHA [storage/platform run 53088309683](https://github.com/Leonisaurov/punto-de-venta/actions/runs/53088309683) passed 5/5 jobs. `develop` remains `e4f86fb88534b29c030242f2df8bd95c6237f668`.
 
