@@ -86,6 +86,7 @@ function fixtureRequest(fixture, pathname, { method = "GET", cookie, csrf, body 
 				try {
 					assert.match(response.headers["cache-control"] ?? "", /no-store/);
 					const content = Buffer.concat(chunks).toString("utf8");
+					if (response.statusCode >= 500) process.stderr.write(`synthetic HTTPS fixture ${method} ${url.pathname} ${response.statusCode}: ${content}\n`);
 					resolve({ status: response.statusCode, headers: response.headers,
 						json: response.headers["content-type"]?.includes("application/json") ? JSON.parse(content) : null });
 				} catch (error) { reject(error); }
@@ -803,6 +804,7 @@ async function main() {
 		if (url.origin === expectedOrigin && url.pathname.startsWith("/api/")) {
 			if (!response.headers()["cache-control"]?.includes("no-store")) cacheFailures.push(url.pathname);
 			apiStatuses.push(`${response.request().method()} ${url.pathname} ${response.status()}`);
+			if (response.status() >= 500) void response.text().then(body => process.stderr.write(`Firefox HTTPS response ${response.request().method()} ${url.pathname} ${response.status()}: ${body}\n`));
 		}
 	});
 	page.on("requestfailed", (request) => {
