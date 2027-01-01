@@ -377,6 +377,10 @@
 				clearProtected();
 				csrfToken = token;
 				ordersContext = context;
+				// This response came from the current authenticated session and
+				// carries the current permission projection. Restore it after the
+				// protected UI reset while the catalog is fetched again.
+				sessionPermissions = payload.permissions;
 				return loadCatalog(true);
 			}
 			archiveTarget = "";
