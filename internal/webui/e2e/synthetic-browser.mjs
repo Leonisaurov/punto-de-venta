@@ -567,6 +567,10 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 	const confirmedLineCheckbox = workspace.getByRole("checkbox", { name: /Mover línea confirmada Movimiento confirmado sintético/ });
 	for (let attempt = 0; attempt < 50 && !(await confirmedLineCheckbox.isEnabled()); attempt++) await page.waitForTimeout(100);
 	assert.equal(await confirmedLineCheckbox.isEnabled(), true, "confirmed-line control should unlock after exact account refresh, with no pending intent");
+	assert.equal(await workspace.getByLabel("Modalidad").isDisabled(), true, "confirmed account modality must be read-only");
+	assert.equal(await workspace.getByLabel("Mesa").isDisabled(), true, "confirmed account table assignment must be read-only");
+	assert.equal(await workspace.getByRole("button", { name: "Editar cantidad" }).first().isDisabled(), true, "confirmed line quantity must be read-only");
+	await workspace.screenshot({ path: path.join(screenshotDirectory, "orders-confirmed-account-immutable-controls.png"), fullPage: true });
 	await confirmedLineCheckbox.check();
 	await workspace.getByLabel("Mover líneas confirmadas a").selectOption(confirmedDestination.account.id);
 	let confirmedMoveBody;
