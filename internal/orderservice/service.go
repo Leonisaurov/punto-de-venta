@@ -127,18 +127,41 @@ type MutationResult struct {
 	MovedLineIDs     []catalog.ID              `json:"moved_line_ids,omitempty"`
 	MovedLines       []DraftLine               `json:"moved_lines,omitempty"`
 	PreparationRound *PreparationRoundSnapshot `json:"preparation_round,omitempty"`
+	PreparationTask  *PreparationTask          `json:"preparation_task,omitempty"`
 }
 
-// PreparationRoundSnapshot is the immutable preparation intent created by
-// confirmation. It contains no station assignment or mutable task state.
+// PreparationRoundSnapshot is the immutable confirmation and explicit routing
+// snapshot. Task state itself is mutable and retained in versioned task rows.
 type PreparationRoundSnapshot struct {
-	RoundID             catalog.ID  `json:"round_id"`
-	AccountID           catalog.ID  `json:"account_id"`
-	ConfirmationVersion int64       `json:"confirmation_version"`
-	RoundNumber         int64       `json:"round_number"`
-	Modality            string      `json:"modality"`
-	TableID             *catalog.ID `json:"table_id,omitempty"`
-	Lines               []DraftLine `json:"lines"`
+	RoundID             catalog.ID        `json:"round_id"`
+	AccountID           catalog.ID        `json:"account_id"`
+	ConfirmationVersion int64             `json:"confirmation_version"`
+	RoundNumber         int64             `json:"round_number"`
+	Modality            string            `json:"modality"`
+	TableID             *catalog.ID       `json:"table_id,omitempty"`
+	Lines               []DraftLine       `json:"lines"`
+	Tasks               []PreparationTask `json:"tasks,omitempty"`
+}
+
+// PreparationTask is an explicitly routed, versioned task over immutable
+// confirmed-line snapshots. Delivery and inventory state are separate.
+type PreparationTask struct {
+	ID            catalog.ID `json:"id"`
+	AccountID     catalog.ID `json:"account_id"`
+	RoundID       catalog.ID `json:"round_id"`
+	LineID        catalog.ID `json:"line_id"`
+	StationID     catalog.ID `json:"station_id"`
+	StationCode   string     `json:"station_code"`
+	StepCode      string     `json:"step_code"`
+	WorkMode      string     `json:"work_mode"`
+	State         string     `json:"state"`
+	Version       int64      `json:"version"`
+	CurrencyCode  string     `json:"currency_code"`
+	CurrencyScale uint8      `json:"currency_scale"`
+	CreatedBy     catalog.ID `json:"created_by"`
+	UpdatedBy     catalog.ID `json:"updated_by"`
+	CreatedAt     string     `json:"created_at"`
+	UpdatedAt     string     `json:"updated_at"`
 }
 
 type transferAccountState struct {
@@ -1339,7 +1362,15 @@ func (service *Service) ConfirmDraft(ctx context.Context, token authentication.S
 					return MutationResult{}, persistenceError(ctx)
 				}
 			}
-			preparationSnapshot := &PreparationRoundSnapshot{RoundID: roundID, AccountID: accountID, ConfirmationVersion: nextVersion, RoundNumber: 1, Modality: account.Modality, TableID: account.TableID, Lines: lines}
+			preparationTasks := make([]PreparationTask, 0)
+			for _, line := range lines {
+				tasks, err := snapshotPreparationRoutesAndCreateTasks(ctx, tx, actor, at, accountID, roundID, nextVersion, total, account.CurrencyCode, account.CurrencyScale, line)
+				if err != nil {
+					return MutationResult{}, err
+				}
+				preparationTasks = append(preparationTasks, tasks...)
+			}
+			preparationSnapshot := &PreparationRoundSnapshot{RoundID: roundID, AccountID: accountID, ConfirmationVersion: nextVersion, RoundNumber: 1, Modality: account.Modality, TableID: account.TableID, Lines: lines, Tasks: preparationTasks}
 			result := MutationResult{AccountID: accountID, AccountVersion: nextVersion, TotalMinor: total, CurrencyCode: account.CurrencyCode, CurrencyScale: account.CurrencyScale, PreparationRound: preparationSnapshot}
 			if err := writeRecords(ctx, tx, actor, roundID, "preparation_round", roundID, "orders.preparation.round_created", 1, at, nil, result); err != nil {
 				return MutationResult{}, err
@@ -1658,18 +1689,21 @@ func decodeLegacyDraftLine(raw json.RawMessage) (*DraftLine, error) {
 
 func decodeMutationResult(raw string, result *MutationResult) error {
 	var wire struct {
-		TransferID      catalog.ID      `json:"transfer_id"`
-		AccountID       catalog.ID      `json:"account_id"`
-		AccountVersion  int64           `json:"account_version"`
-		TotalMinor      json.RawMessage `json:"total_minor"`
-		CurrencyCode    string          `json:"currency_code"`
-		CurrencyScale   uint8           `json:"currency_scale"`
-		Line            json.RawMessage `json:"line"`
-		Account         *Account        `json:"account"`
-		Table           *DiningTable    `json:"table"`
-		RelatedAccounts []Account       `json:"related_accounts"`
-		MovedLineIDs    []catalog.ID    `json:"moved_line_ids"`
-		MovedLines      []DraftLine     `json:"moved_lines"`
+		TransferID       catalog.ID                `json:"transfer_id"`
+		AccountID        catalog.ID                `json:"account_id"`
+		AccountVersion   int64                     `json:"account_version"`
+		TotalMinor       json.RawMessage           `json:"total_minor"`
+		CurrencyCode     string                    `json:"currency_code"`
+		CurrencyScale    uint8                     `json:"currency_scale"`
+		Line             json.RawMessage           `json:"line"`
+		Account          *Account                  `json:"account"`
+		Table            *DiningTable              `json:"table"`
+		RelatedAccounts  []Account                 `json:"related_accounts"`
+		MovedLineIDs     []catalog.ID              `json:"moved_line_ids"`
+		MovedLines       []DraftLine               `json:"moved_lines"`
+		Inventory        *InventorySnapshot        `json:"inventory"`
+		PreparationRound *PreparationRoundSnapshot `json:"preparation_round"`
+		PreparationTask  *PreparationTask          `json:"preparation_task"`
 	}
 	if err := json.Unmarshal([]byte(raw), &wire); err != nil {
 		return err
@@ -1686,7 +1720,7 @@ func decodeMutationResult(raw string, result *MutationResult) error {
 		// v7/v8/v9 OpenAccount idempotency results predate the modality field.
 		wire.Account.Modality = ModalityUnassigned
 	}
-	*result = MutationResult{TransferID: wire.TransferID, AccountID: wire.AccountID, AccountVersion: wire.AccountVersion, TotalMinor: total, CurrencyCode: wire.CurrencyCode, CurrencyScale: wire.CurrencyScale, Line: line, Account: wire.Account, Table: wire.Table, RelatedAccounts: wire.RelatedAccounts, MovedLineIDs: wire.MovedLineIDs, MovedLines: wire.MovedLines}
+	*result = MutationResult{TransferID: wire.TransferID, AccountID: wire.AccountID, AccountVersion: wire.AccountVersion, TotalMinor: total, CurrencyCode: wire.CurrencyCode, CurrencyScale: wire.CurrencyScale, Line: line, Account: wire.Account, Inventory: wire.Inventory, Table: wire.Table, RelatedAccounts: wire.RelatedAccounts, MovedLineIDs: wire.MovedLineIDs, MovedLines: wire.MovedLines, PreparationRound: wire.PreparationRound, PreparationTask: wire.PreparationTask}
 	return nil
 }
 

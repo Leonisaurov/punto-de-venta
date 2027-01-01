@@ -748,7 +748,7 @@ func TestV7IdempotencyResultsSurviveV8MigrationAndReconcileReadOnly(t *testing.T
 			if err != nil {
 				return err
 			}
-			for _, statement := range []string{`DROP TABLE IF EXISTS order_preparation_line_snapshots`, `DROP TABLE IF EXISTS order_preparation_rounds`, `DROP TABLE IF EXISTS order_account_closures`, `DROP INDEX IF EXISTS order_accounts_table_status`, `DROP TABLE IF EXISTS dining_tables`, `ALTER TABLE order_accounts DROP COLUMN table_id`, `DROP TABLE inventory_reservations`, `DROP TABLE order_confirmation_lines`, `DROP TABLE order_confirmations`, `DROP TABLE product_inventory_state`, `DROP TABLE product_choice_options`, `DROP TABLE product_choice_groups`, `ALTER TABLE order_draft_lines DROP COLUMN applied_options_json`, `ALTER TABLE order_accounts DROP COLUMN modality_code`, `PRAGMA user_version=7`} {
+			for _, statement := range []string{`DROP TABLE IF EXISTS order_preparation_task_events`, `DROP TABLE IF EXISTS order_preparation_tasks`, `DROP TABLE IF EXISTS order_preparation_route_snapshots`, `DROP TABLE IF EXISTS product_preparation_routes`, `DROP TABLE IF EXISTS preparation_stations`, `DROP TABLE IF EXISTS order_preparation_line_snapshots`, `DROP TABLE IF EXISTS order_preparation_rounds`, `DROP TABLE IF EXISTS order_account_closures`, `DROP INDEX IF EXISTS order_accounts_table_status`, `DROP TABLE IF EXISTS dining_tables`, `ALTER TABLE order_accounts DROP COLUMN table_id`, `DROP TABLE inventory_reservations`, `DROP TABLE order_confirmation_lines`, `DROP TABLE order_confirmations`, `DROP TABLE product_inventory_state`, `DROP TABLE product_choice_options`, `DROP TABLE product_choice_groups`, `ALTER TABLE order_draft_lines DROP COLUMN applied_options_json`, `ALTER TABLE order_accounts DROP COLUMN modality_code`, `PRAGMA user_version=7`} {
 				if _, err := tx.ExecContext(ctx, statement); err != nil {
 					return err
 				}
@@ -773,7 +773,7 @@ func TestV7IdempotencyResultsSurviveV8MigrationAndReconcileReadOnly(t *testing.T
 	fixture.withServices(t, func(ctx context.Context, lease *keycustody.StoreLease, service *Service, _ *catalogservice.SessionReader, tokenA, _ authentication.SessionToken) error {
 		var version int
 		err := lease.Transaction(ctx, func(tx *sql.Tx) error { return tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version) })
-		if err != nil || version != 13 {
+		if err != nil || version != 14 {
 			return fmt.Errorf("schema after v7 migration=%d err=%v", version, err)
 		}
 		account, err := service.OpenAccount(ctx, tokenA, "audit-v7-open")

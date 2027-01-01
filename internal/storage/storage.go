@@ -15,7 +15,7 @@ import (
 
 const (
 	databaseKeySize      = 32
-	currentSchemaVersion = 13
+	currentSchemaVersion = 14
 )
 
 var (
@@ -362,6 +362,9 @@ func migrate(ctx context.Context, db *sql.DB, allowUninitialized bool) error {
 		case 12:
 			statements = schemaV13Migration
 			nextVersion = 13
+		case 13:
+			statements = schemaV14Migration
+			nextVersion = 14
 		default:
 			return ErrUnsupportedSchema
 		}
@@ -850,4 +853,70 @@ func allZero(value []byte) bool {
 		combined |= item
 	}
 	return combined == 0
+}
+
+// schemaV14Migration adds explicit, versioned preparation routing fixtures and
+// mutable task state. No station or route is seeded by migration; therefore
+// orders without configured routing create no preparation task.
+var schemaV14Migration = []string{
+	`CREATE TABLE preparation_stations (
+		id TEXT NOT NULL PRIMARY KEY CHECK(typeof(id)='text' AND length(id)=32 AND id NOT GLOB '*[^0-9a-f]*'),
+		station_code TEXT NOT NULL UNIQUE CHECK(typeof(station_code)='text' AND length(trim(station_code)) BETWEEN 1 AND 40),
+		name TEXT NOT NULL CHECK(typeof(name)='text' AND length(trim(name)) BETWEEN 1 AND 80),
+		status TEXT NOT NULL CHECK(status IN ('active','inactive')),
+		version INTEGER NOT NULL CHECK(typeof(version)='integer' AND version > 0),
+		created_at TEXT NOT NULL CHECK(typeof(created_at)='text' AND length(created_at)>0)
+	)`,
+	`CREATE TABLE product_preparation_routes (
+		product_id TEXT NOT NULL REFERENCES products(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		station_id TEXT NOT NULL REFERENCES preparation_stations(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		step_code TEXT NOT NULL CHECK(typeof(step_code)='text' AND length(trim(step_code)) BETWEEN 1 AND 40),
+		work_mode TEXT NOT NULL CHECK(work_mode IN ('shared','independent')),
+		version INTEGER NOT NULL CHECK(typeof(version)='integer' AND version > 0),
+		PRIMARY KEY(product_id,station_id,step_code)
+	)`,
+	`CREATE TABLE order_preparation_route_snapshots (
+		line_id TEXT NOT NULL REFERENCES order_preparation_line_snapshots(line_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		round_id TEXT NOT NULL REFERENCES order_preparation_rounds(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		station_id TEXT NOT NULL REFERENCES preparation_stations(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		station_code TEXT NOT NULL CHECK(typeof(station_code)='text' AND length(trim(station_code)) BETWEEN 1 AND 40),
+		step_code TEXT NOT NULL CHECK(typeof(step_code)='text' AND length(trim(step_code)) BETWEEN 1 AND 40),
+		work_mode TEXT NOT NULL CHECK(work_mode IN ('shared','independent')),
+		route_version INTEGER NOT NULL CHECK(typeof(route_version)='integer' AND route_version > 0),
+		created_at TEXT NOT NULL CHECK(typeof(created_at)='text' AND length(created_at)>0),
+		PRIMARY KEY(line_id,station_id,step_code)
+	)`,
+	`CREATE TABLE order_preparation_tasks (
+		id TEXT NOT NULL PRIMARY KEY CHECK(typeof(id)='text' AND length(id)=32 AND id NOT GLOB '*[^0-9a-f]*'),
+		line_id TEXT NOT NULL,
+		station_id TEXT NOT NULL REFERENCES preparation_stations(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		station_code TEXT NOT NULL CHECK(typeof(station_code)='text' AND length(trim(station_code)) BETWEEN 1 AND 40),
+		step_code TEXT NOT NULL CHECK(typeof(step_code)='text' AND length(trim(step_code)) BETWEEN 1 AND 40),
+		work_mode TEXT NOT NULL CHECK(work_mode IN ('shared','independent')),
+		state TEXT NOT NULL CHECK(state IN ('pending','in_progress','prepared')) DEFAULT 'pending',
+		version INTEGER NOT NULL CHECK(typeof(version)='integer' AND version > 0),
+		created_by TEXT NOT NULL REFERENCES actors(actor_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		updated_by TEXT NOT NULL REFERENCES actors(actor_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		created_at TEXT NOT NULL CHECK(typeof(created_at)='text' AND length(created_at)>0),
+		updated_at TEXT NOT NULL CHECK(typeof(updated_at)='text' AND length(updated_at)>0),
+		FOREIGN KEY(line_id,station_id,step_code) REFERENCES order_preparation_route_snapshots(line_id,station_id,step_code) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		UNIQUE(line_id,station_id,step_code)
+	)`,
+	`CREATE TABLE order_preparation_task_events (
+		id TEXT NOT NULL PRIMARY KEY CHECK(typeof(id)='text' AND length(id)=32 AND id NOT GLOB '*[^0-9a-f]*'),
+		task_id TEXT NOT NULL REFERENCES order_preparation_tasks(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		task_version INTEGER NOT NULL CHECK(typeof(task_version)='integer' AND task_version > 0),
+		event_type TEXT NOT NULL CHECK(event_type IN ('orders.preparation.task_assigned','orders.preparation.task_started','orders.preparation.task_prepared')),
+		station_id TEXT NOT NULL REFERENCES preparation_stations(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		actor_id TEXT NOT NULL REFERENCES actors(actor_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		occurred_at TEXT NOT NULL CHECK(typeof(occurred_at)='text' AND length(occurred_at)>0),
+		payload_json TEXT NOT NULL CHECK(typeof(payload_json)='text'),
+		UNIQUE(task_id,task_version)
+	)`,
+	`CREATE TRIGGER order_preparation_route_snapshots_no_update BEFORE UPDATE ON order_preparation_route_snapshots BEGIN SELECT RAISE(ABORT,'preparation routing snapshots are immutable'); END`,
+	`CREATE TRIGGER order_preparation_route_snapshots_no_delete BEFORE DELETE ON order_preparation_route_snapshots BEGIN SELECT RAISE(ABORT,'preparation routing snapshots are retained'); END`,
+	`CREATE TRIGGER order_preparation_tasks_identity_immutable BEFORE UPDATE OF id,line_id,station_id,station_code,step_code,work_mode,created_by,created_at ON order_preparation_tasks BEGIN SELECT RAISE(ABORT,'preparation task identity is immutable'); END`,
+	`CREATE TRIGGER order_preparation_tasks_no_delete BEFORE DELETE ON order_preparation_tasks BEGIN SELECT RAISE(ABORT,'preparation task history is retained'); END`,
+	`CREATE TRIGGER order_preparation_task_events_no_update BEFORE UPDATE ON order_preparation_task_events BEGIN SELECT RAISE(ABORT,'preparation task history is immutable'); END`,
+	`CREATE TRIGGER order_preparation_task_events_no_delete BEFORE DELETE ON order_preparation_task_events BEGIN SELECT RAISE(ABORT,'preparation task history is retained'); END`,
 }

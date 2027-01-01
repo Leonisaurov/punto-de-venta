@@ -58,6 +58,9 @@ func (application *Application) RunBrowserFixture(ctx context.Context, ready fun
 							if command == "seed-confirmed-line-target-review" {
 								return seedBrowserFixtureConfirmedLineTargetReview(ctx, tx, info.ActorID)
 							}
+							if command == "seed-confirmed-line-target-conflict" {
+								return seedBrowserFixtureConfirmedLineTargetConflict(ctx, tx, info.ActorID)
+							}
 							var result sql.Result
 							var err error
 							switch command {
@@ -95,6 +98,10 @@ func seedBrowserFixtureConfirmedLineMove(ctx context.Context, tx *sql.Tx, actorI
 
 func seedBrowserFixtureConfirmedLineTargetReview(ctx context.Context, tx *sql.Tx, actorID string) error {
 	return seedBrowserFixtureConfirmedLineAccounts(ctx, tx, actorID, "Revisión destino sintética", 3)
+}
+
+func seedBrowserFixtureConfirmedLineTargetConflict(ctx context.Context, tx *sql.Tx, actorID string) error {
+	return seedBrowserFixtureConfirmedLineAccounts(ctx, tx, actorID, "Conflicto destino sintético", 3)
 }
 
 func seedBrowserFixtureConfirmedLineAccounts(ctx context.Context, tx *sql.Tx, actorID, productName string, count int) error {

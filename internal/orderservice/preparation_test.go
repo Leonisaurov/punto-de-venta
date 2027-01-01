@@ -1,0 +1,457 @@
+package orderservice
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"sync"
+	"testing"
+
+	"github.com/Leonisaurov/punto-de-venta/internal/authentication"
+	"github.com/Leonisaurov/punto-de-venta/internal/authorization"
+	"github.com/Leonisaurov/punto-de-venta/internal/catalog"
+	"github.com/Leonisaurov/punto-de-venta/internal/catalogservice"
+	"github.com/Leonisaurov/punto-de-venta/internal/keycustody"
+)
+
+func seedPreparationStation(ctx context.Context, lease *keycustody.StoreLease, stationCode string) (catalog.ID, error) {
+	stationID, err := catalog.NewID()
+	if err != nil {
+		return "", err
+	}
+	err = lease.Transaction(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO preparation_stations(id,station_code,name,status,version,created_at) VALUES(?,?,?,'active',1,'synthetic-fixture')`, stationID, stationCode, stationCode); err != nil {
+			return err
+		}
+		return nil
+	})
+	return stationID, err
+}
+
+func seedPreparationRoute(ctx context.Context, lease *keycustody.StoreLease, productID catalog.ID, stationCode, stepCode, workMode string) (catalog.ID, error) {
+	stationID, err := seedPreparationStation(ctx, lease, stationCode)
+	if err != nil {
+		return "", err
+	}
+	err = lease.Transaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO product_preparation_routes(product_id,station_id,step_code,work_mode,version) VALUES(?,?,?,?,1)`, productID, stationID, stepCode, workMode)
+		return err
+	})
+	return stationID, err
+}
+
+func grantPreparationWork(ctx context.Context, lease *keycustody.StoreLease, role string) error {
+	return lease.Transaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO role_permission_grants(role_id,permission_id) VALUES(?,?)`, role, authorization.PermissionOrdersPreparationWork)
+		return err
+	})
+}
+
+func TestPreparationTaskStrictAcceptanceReplayPermissionAndConcurrentCompletion(t *testing.T) {
+	fixture := newOrderFixture(t, 125, 0)
+	fixture.withServices(t, func(ctx context.Context, lease *keycustody.StoreLease, service *Service, _ *catalogservice.SessionReader, tokenA, tokenB authentication.SessionToken) error {
+		if err := grantPreparationWork(ctx, lease, orderTestRoleA); err != nil {
+			return err
+		}
+		if _, err := seedPreparationStation(ctx, lease, "bar"); err != nil {
+			return err
+		}
+		if _, err := seedPreparationStation(ctx, lease, "meseros"); err != nil {
+			return err
+		}
+		if err := service.ConfigureProductInventory(ctx, tokenA, "prep-inventory", fixture.productID.String(), 0, true, 3); err != nil {
+			return err
+		}
+		stationID, err := seedPreparationRoute(ctx, lease, fixture.productID, "kitchen", "shared", "shared")
+		if err != nil {
+			return err
+		}
+		account, err := service.OpenAccount(ctx, tokenA, "prep-open")
+		if err != nil {
+			return err
+		}
+		modality, err := service.SetAccountModality(ctx, tokenA, SetAccountModalityCommand{Key: "prep-modality", AccountID: account.ID.String(), ExpectedAccountVersion: 1, Modality: ModalityDineIn})
+		if err != nil {
+			return err
+		}
+		line, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "prep-line", AccountID: account.ID.String(), ExpectedAccountVersion: modality.AccountVersion, ProductID: fixture.productID.String(), ExpectedProductVersion: 1, Quantity: 1})
+		if err != nil {
+			return err
+		}
+		if err := service.ConfirmDraft(ctx, tokenA, account.ID.String(), line.AccountVersion, "prep-confirm"); err != nil {
+			return err
+		}
+		var task PreparationTask
+		var totalBefore, reservedBefore int64
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			if err := tx.QueryRowContext(ctx, `SELECT id,line_id,station_id,station_code,step_code,work_mode,state,version FROM order_preparation_tasks WHERE line_id=?`, line.Line.ID).Scan(&task.ID, &task.LineID, &task.StationID, &task.StationCode, &task.StepCode, &task.WorkMode, &task.State, &task.Version); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(ctx, `SELECT total_minor FROM order_confirmations WHERE account_id=?`, account.ID).Scan(&totalBefore); err != nil {
+				return err
+			}
+			return tx.QueryRowContext(ctx, `SELECT reserved_units FROM product_inventory_state WHERE product_id=?`, fixture.productID).Scan(&reservedBefore)
+		}); err != nil {
+			return err
+		}
+		if task.StationID != stationID || task.StationCode != "kitchen" || task.WorkMode != "shared" || task.State != "pending" || task.Version != 1 {
+			return fmt.Errorf("initial routed task=%+v", task)
+		}
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `UPDATE order_preparation_tasks SET station_code='changed' WHERE id=?`, task.ID); err == nil {
+				return fmt.Errorf("task routing identity was mutable")
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM order_preparation_tasks WHERE id=?`, task.ID); err == nil {
+				return fmt.Errorf("task history was deletable")
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		if err := service.ConfirmDraft(ctx, tokenA, account.ID.String(), line.AccountVersion, "prep-confirm"); err != nil {
+			return fmt.Errorf("exact confirmation replay: %w", err)
+		}
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			var tasks, routes, assigned int
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM order_preparation_tasks`).Scan(&tasks); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM order_preparation_route_snapshots WHERE line_id=?`, line.Line.ID).Scan(&routes); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM order_preparation_task_events WHERE event_type='orders.preparation.task_assigned'`).Scan(&assigned); err != nil {
+				return err
+			}
+			if tasks != 1 || routes != 1 || assigned != 1 {
+				return fmt.Errorf("confirmation replay duplicated routing/task effects: %d/%d/%d", tasks, routes, assigned)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		if _, err := service.AdvancePreparationTask(ctx, tokenB, "prep-denied", task.ID.String(), 1, "in_progress"); !errors.Is(err, ErrForbidden) {
+			return fmt.Errorf("ungranted station work=%v", err)
+		}
+		if err := grantPreparationWork(ctx, lease, orderTestRoleB); err != nil {
+			return err
+		}
+		if _, err := service.AdvancePreparationTask(ctx, tokenA, "prep-illegal-skip", task.ID.String(), 1, "prepared"); !errors.Is(err, ErrInvalidCommand) {
+			return fmt.Errorf("pending skipped acceptance: %v", err)
+		}
+		start, err := service.AdvancePreparationTask(ctx, tokenA, "prep-start", task.ID.String(), 1, "in_progress")
+		if err != nil || start.PreparationTask == nil || start.PreparationTask.Version != 2 || start.PreparationTask.State != "in_progress" {
+			return fmt.Errorf("start=%+v err=%v", start, err)
+		}
+		replay, err := service.AdvancePreparationTask(ctx, tokenA, "prep-start", task.ID.String(), 1, "in_progress")
+		if err != nil || replay.PreparationTask == nil || replay.PreparationTask.Version != 2 || replay.PreparationTask.ID != task.ID {
+			return fmt.Errorf("start replay=%+v err=%v", replay, err)
+		}
+		if _, err := service.AdvancePreparationTask(ctx, tokenA, "prep-start", task.ID.String(), 1, "prepared"); !errors.Is(err, ErrIdempotencyConflict) {
+			return fmt.Errorf("same key with changed transition=%v", err)
+		}
+		reconciled, err := service.ReconcilePreparationTask(ctx, tokenA, "prep-start", task.ID.String(), 1, "in_progress")
+		if err != nil || !reconciled.Confirmed {
+			return fmt.Errorf("start reconcile=%+v err=%v", reconciled, err)
+		}
+		absent, err := service.ReconcilePreparationTask(ctx, tokenA, "prep-absent", task.ID.String(), 1, "in_progress")
+		if err != nil || absent.Confirmed {
+			return fmt.Errorf("absent reconcile=%+v err=%v", absent, err)
+		}
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `DELETE FROM role_permission_grants WHERE role_id=? AND permission_id=?`, orderTestRoleA, authorization.PermissionOrdersPreparationWork)
+			return err
+		}); err != nil {
+			return err
+		}
+		if _, err := service.AdvancePreparationTask(ctx, tokenA, "prep-start", task.ID.String(), 1, "in_progress"); !errors.Is(err, ErrForbidden) {
+			return fmt.Errorf("revoked exact replay=%v", err)
+		}
+		if _, err := service.ReconcilePreparationTask(ctx, tokenA, "prep-start", task.ID.String(), 1, "in_progress"); !errors.Is(err, ErrForbidden) {
+			return fmt.Errorf("revoked reconciliation=%v", err)
+		}
+		if err := grantPreparationWork(ctx, lease, orderTestRoleA); err != nil {
+			return err
+		}
+		var wg sync.WaitGroup
+		startGate := make(chan struct{})
+		errs := make(chan error, 2)
+		for i, token := range []authentication.SessionToken{tokenA, tokenB} {
+			wg.Add(1)
+			go func(i int, token authentication.SessionToken) {
+				defer wg.Done()
+				<-startGate
+				_, err := service.AdvancePreparationTask(ctx, token, fmt.Sprintf("prep-complete-%d", i), task.ID.String(), 2, "prepared")
+				errs <- err
+			}(i, token)
+		}
+		close(startGate)
+		wg.Wait()
+		close(errs)
+		var success, conflicts int
+		for err := range errs {
+			if err == nil {
+				success++
+			} else if errors.Is(err, ErrVersionConflict) {
+				conflicts++
+			} else {
+				return fmt.Errorf("concurrent task result: %v", err)
+			}
+		}
+		if success != 1 || conflicts != 1 {
+			return fmt.Errorf("successful completions=%d conflicts=%d", success, conflicts)
+		}
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			var state string
+			var version int64
+			var eventCount, outboxCount, auditCount int
+			if err := tx.QueryRowContext(ctx, `SELECT state,version FROM order_preparation_tasks WHERE id=?`, task.ID).Scan(&state, &version); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM order_preparation_task_events WHERE task_id=?`, task.ID).Scan(&eventCount); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM outbox_events WHERE aggregate_type='preparation_task' AND aggregate_id=?`, task.ID).Scan(&outboxCount); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM audit_records WHERE entity_type='preparation_task' AND entity_id=?`, task.ID).Scan(&auditCount); err != nil {
+				return err
+			}
+			if state != "prepared" || version != 3 || eventCount != 3 || outboxCount != 3 || auditCount != 3 {
+				return fmt.Errorf("task final state %s v%d events=%d outbox=%d audit=%d", state, version, eventCount, outboxCount, auditCount)
+			}
+			var totalAfter, reservedAfter int64
+			if err := tx.QueryRowContext(ctx, `SELECT total_minor FROM order_confirmations WHERE account_id=?`, account.ID).Scan(&totalAfter); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(ctx, `SELECT reserved_units FROM product_inventory_state WHERE product_id=?`, fixture.productID).Scan(&reservedAfter); err != nil {
+				return err
+			}
+			if totalAfter != totalBefore || reservedAfter != reservedBefore {
+				return fmt.Errorf("task changed order/inventory total=%d/%d reserved=%d/%d", totalBefore, totalAfter, reservedBefore, reservedAfter)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		return nil
+	})
+}
+
+func TestPreparationTaskAssignmentRollbackAndUnconfiguredProduct(t *testing.T) {
+	fixture := newOrderFixture(t, 125, 0)
+	fixture.withServices(t, func(ctx context.Context, lease *keycustody.StoreLease, service *Service, _ *catalogservice.SessionReader, tokenA, _ authentication.SessionToken) error {
+		account, err := service.OpenAccount(ctx, tokenA, "prep-unconfigured-open")
+		if err != nil {
+			return err
+		}
+		modality, err := service.SetAccountModality(ctx, tokenA, SetAccountModalityCommand{Key: "prep-unconfigured-modality", AccountID: account.ID.String(), ExpectedAccountVersion: 1, Modality: ModalityDineIn})
+		if err != nil {
+			return err
+		}
+		line, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "prep-unconfigured-line", AccountID: account.ID.String(), ExpectedAccountVersion: modality.AccountVersion, ProductID: fixture.productID.String(), ExpectedProductVersion: 1, Quantity: 1})
+		if err != nil {
+			return err
+		}
+		if err := service.ConfirmDraft(ctx, tokenA, account.ID.String(), line.AccountVersion, "prep-unconfigured-confirm"); err != nil {
+			return err
+		}
+		var tasks int
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			return tx.QueryRowContext(ctx, `SELECT count(*) FROM order_preparation_tasks`).Scan(&tasks)
+		}); err != nil {
+			return err
+		}
+		if tasks != 0 {
+			return fmt.Errorf("unconfigured product generated %d task(s)", tasks)
+		}
+		if _, err := seedPreparationRoute(ctx, lease, fixture.productID, "bar", "pour", "independent"); err != nil {
+			return err
+		}
+		rollbackAccount, err := service.OpenAccount(ctx, tokenA, "prep-rollback-open")
+		if err != nil {
+			return err
+		}
+		rollbackModality, err := service.SetAccountModality(ctx, tokenA, SetAccountModalityCommand{Key: "prep-rollback-modality", AccountID: rollbackAccount.ID.String(), ExpectedAccountVersion: 1, Modality: ModalityTakeaway})
+		if err != nil {
+			return err
+		}
+		rollbackLine, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "prep-rollback-line", AccountID: rollbackAccount.ID.String(), ExpectedAccountVersion: rollbackModality.AccountVersion, ProductID: fixture.productID.String(), ExpectedProductVersion: 1, Quantity: 1})
+		if err != nil {
+			return err
+		}
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `CREATE TRIGGER fail_preparation_assignment BEFORE INSERT ON outbox_events WHEN NEW.event_type='orders.preparation.task_assigned' BEGIN SELECT RAISE(ABORT,'synthetic task outbox failure'); END`)
+			return err
+		}); err != nil {
+			return err
+		}
+		if err := service.ConfirmDraft(ctx, tokenA, rollbackAccount.ID.String(), rollbackLine.AccountVersion, "prep-rollback-confirm"); !errors.Is(err, ErrPersistence) {
+			return fmt.Errorf("assignment outbox failure=%v", err)
+		}
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `DROP TRIGGER fail_preparation_assignment`)
+			return err
+		}); err != nil {
+			return err
+		}
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			var confirmations, rounds, snapshots, tasks, history, idem, audit, outbox int
+			checks := []struct {
+				query string
+				arg   any
+				count *int
+			}{
+				{`SELECT count(*) FROM order_confirmations WHERE account_id=?`, rollbackAccount.ID, &confirmations},
+				{`SELECT count(*) FROM order_preparation_rounds WHERE account_id=?`, rollbackAccount.ID, &rounds},
+				{`SELECT count(*) FROM order_preparation_line_snapshots WHERE line_id=?`, rollbackLine.Line.ID, &snapshots},
+				{`SELECT count(*) FROM order_preparation_tasks`, nil, &tasks},
+				{`SELECT count(*) FROM order_preparation_task_events`, nil, &history},
+				{`SELECT count(*) FROM idempotency_records WHERE idempotency_key='prep-rollback-confirm'`, nil, &idem},
+				{`SELECT count(*) FROM audit_records WHERE action='orders.preparation.task_assigned'`, nil, &audit},
+				{`SELECT count(*) FROM outbox_events WHERE event_type='orders.preparation.task_assigned'`, nil, &outbox},
+			}
+			for _, check := range checks {
+				var err error
+				if check.arg == nil {
+					err = tx.QueryRowContext(ctx, check.query).Scan(check.count)
+				} else {
+					err = tx.QueryRowContext(ctx, check.query, check.arg).Scan(check.count)
+				}
+				if err != nil {
+					return err
+				}
+			}
+			if confirmations != 0 || rounds != 0 || snapshots != 0 || tasks != 0 || history != 0 || idem != 0 || audit != 0 || outbox != 0 {
+				return fmt.Errorf("assignment rollback leaked confirmation=%d rounds=%d snapshots=%d tasks=%d events=%d idem=%d audit=%d outbox=%d", confirmations, rounds, snapshots, tasks, history, idem, audit, outbox)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		return nil
+	})
+}
+
+func TestPreparationIndependentStepsRemainDistinctAndUnique(t *testing.T) {
+	fixture := newOrderFixture(t, 250, 0)
+	fixture.withServices(t, func(ctx context.Context, lease *keycustody.StoreLease, service *Service, _ *catalogservice.SessionReader, tokenA, _ authentication.SessionToken) error {
+		stationID, err := seedPreparationRoute(ctx, lease, fixture.productID, "kitchen", "cook", "independent")
+		if err != nil {
+			return err
+		}
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `INSERT INTO product_preparation_routes(product_id,station_id,step_code,work_mode,version) VALUES(?,?,?,'independent',1)`, fixture.productID, stationID, "plate")
+			return err
+		}); err != nil {
+			return err
+		}
+		account, err := service.OpenAccount(ctx, tokenA, "prep-independent-open")
+		if err != nil {
+			return err
+		}
+		modality, err := service.SetAccountModality(ctx, tokenA, SetAccountModalityCommand{Key: "prep-independent-modality", AccountID: account.ID.String(), ExpectedAccountVersion: 1, Modality: ModalityDineIn})
+		if err != nil {
+			return err
+		}
+		line, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "prep-independent-line", AccountID: account.ID.String(), ExpectedAccountVersion: modality.AccountVersion, ProductID: fixture.productID.String(), ExpectedProductVersion: 1, Quantity: 1})
+		if err != nil {
+			return err
+		}
+		if err := service.ConfirmDraft(ctx, tokenA, account.ID.String(), line.AccountVersion, "prep-independent-confirm"); err != nil {
+			return err
+		}
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			var taskCount, snapshotCount, distinctSteps int
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM order_preparation_tasks task JOIN order_preparation_line_snapshots line ON line.line_id=task.line_id WHERE line.round_id=(SELECT id FROM order_preparation_rounds WHERE account_id=?)`, account.ID).Scan(&taskCount); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM order_preparation_route_snapshots route JOIN order_preparation_line_snapshots line ON line.line_id=route.line_id WHERE line.round_id=(SELECT id FROM order_preparation_rounds WHERE account_id=?)`, account.ID).Scan(&snapshotCount); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(ctx, `SELECT count(DISTINCT task.step_code) FROM order_preparation_tasks task JOIN order_preparation_line_snapshots line ON line.line_id=task.line_id WHERE line.round_id=(SELECT id FROM order_preparation_rounds WHERE account_id=?)`, account.ID).Scan(&distinctSteps); err != nil {
+				return err
+			}
+			if taskCount != 2 || snapshotCount != 2 || distinctSteps != 2 {
+				return fmt.Errorf("independent routes tasks=%d snapshots=%d steps=%d", taskCount, snapshotCount, distinctSteps)
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		return nil
+	})
+}
+
+func TestSchemaV12MigrationDoesNotBackfillPreparationRoundsOrTasks(t *testing.T) {
+	fixture := newOrderFixture(t, 125, 0)
+	fixture.withServices(t, func(ctx context.Context, lease *keycustody.StoreLease, service *Service, _ *catalogservice.SessionReader, tokenA, _ authentication.SessionToken) error {
+		account, err := service.OpenAccount(ctx, tokenA, "prep-v12-open")
+		if err != nil {
+			return err
+		}
+		modality, err := service.SetAccountModality(ctx, tokenA, SetAccountModalityCommand{Key: "prep-v12-modality", AccountID: account.ID.String(), ExpectedAccountVersion: 1, Modality: ModalityDineIn})
+		if err != nil {
+			return err
+		}
+		line, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "prep-v12-line", AccountID: account.ID.String(), ExpectedAccountVersion: modality.AccountVersion, ProductID: fixture.productID.String(), ExpectedProductVersion: 1, Quantity: 1})
+		if err != nil {
+			return err
+		}
+		if err := service.ConfirmDraft(ctx, tokenA, account.ID.String(), line.AccountVersion, "prep-v12-confirm"); err != nil {
+			return err
+		}
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			for _, statement := range []string{
+				`DROP TABLE order_preparation_task_events`, `DROP TABLE order_preparation_tasks`, `DROP TABLE order_preparation_route_snapshots`,
+				`DROP TABLE product_preparation_routes`, `DROP TABLE preparation_stations`, `DROP TABLE order_preparation_line_snapshots`, `DROP TABLE order_preparation_rounds`,
+				`PRAGMA user_version=12`,
+			} {
+				if _, err := tx.ExecContext(ctx, statement); err != nil {
+					return err
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		return nil
+	})
+	if err := fixture.vault.Close(); err != nil {
+		t.Fatal(err)
+	}
+	vault, err := keycustody.Open(fixture.path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fixture.vault = vault
+	if err := vault.UnlockOwner(context.Background(), orderTestPhrase); err != nil {
+		t.Fatal(err)
+	}
+	if err := vault.WithStoreLease(context.Background(), func(lease *keycustody.StoreLease) error {
+		return lease.Transaction(context.Background(), func(tx *sql.Tx) error {
+			var schema, confirmations, rounds, tasks, events int
+			if err := tx.QueryRowContext(context.Background(), `PRAGMA user_version`).Scan(&schema); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(context.Background(), `SELECT count(*) FROM order_confirmations`).Scan(&confirmations); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(context.Background(), `SELECT count(*) FROM order_preparation_rounds`).Scan(&rounds); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(context.Background(), `SELECT count(*) FROM order_preparation_tasks`).Scan(&tasks); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(context.Background(), `SELECT count(*) FROM order_preparation_task_events`).Scan(&events); err != nil {
+				return err
+			}
+			if schema != 14 || confirmations != 1 || rounds != 0 || tasks != 0 || events != 0 {
+				return fmt.Errorf("v12 history migration schema=%d confirmations=%d rounds=%d tasks=%d task-events=%d", schema, confirmations, rounds, tasks, events)
+			}
+			return nil
+		})
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

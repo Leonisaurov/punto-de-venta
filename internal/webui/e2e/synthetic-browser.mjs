@@ -741,6 +741,112 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 	await workspace.screenshot({ path: path.join(screenshotDirectory, "orders-confirmed-target-reviewed-once.png"), fullPage: true });
 	console.log("PASS: two same-actor sessions advanced only the destination; Firefox blocked both stale transfer POSTs until explicit review and sent one request per transfer.");
 
+	// A destination can advance after selection but before submit. The stale
+	// command must be rejected and kept byte-for-byte in IndexedDB; reload and
+	// reconcile do not retry it. Only after the operator discards that definitive
+	// conflict and explicitly reviews the current destination can a new key run.
+	fixtureProcess.stdin.write("seed-confirmed-line-target-conflict\n");
+	let conflictFixture;
+	for (let attempt = 0; attempt < 50; attempt++) {
+		conflictFixture = await page.evaluate(async () => fetch("/api/orders", { cache: "no-store" }).then(response => response.json()));
+		if (conflictFixture.accounts.filter(item => item.confirmed && item.draft_lines.some(line => line.product_name === "Conflicto destino sintético")).length === 3) break;
+		await page.waitForTimeout(100);
+	}
+	const conflictAccounts = conflictFixture.accounts.filter(item => item.confirmed && item.draft_lines.some(line => line.product_name === "Conflicto destino sintético"));
+	assert.equal(conflictAccounts.length, 3);
+	const conflictSource = conflictAccounts[0];
+	const conflictDestination = conflictAccounts[1];
+	const conflictPeerSource = conflictAccounts[2];
+	assert.equal(Number(conflictDestination.account.version), 2, "operator A must review destination v2");
+	await workspace.getByRole("button", { name: "Actualizar", exact: true }).click();
+	await workspace.getByLabel("Cuenta seleccionada").selectOption(conflictSource.account.id);
+	await workspace.getByRole("checkbox", { name: /Mover línea confirmada Conflicto destino sintético/ }).check();
+	await workspace.getByLabel("Mover líneas confirmadas a").selectOption(conflictDestination.account.id);
+	let conflictedBody;
+	let reviewedAfterConflictBody;
+	let conflictPosts = 0;
+	let injectedPeerAdvance = false;
+	await page.route("**/api/orders/mutations", async route => {
+		const body = route.request().postDataJSON();
+		if (body.operation !== "account.confirmed_lines.move") return route.continue();
+		conflictPosts++;
+		if (conflictPosts === 1) conflictedBody = body;
+		else reviewedAfterConflictBody = body;
+		if (!injectedPeerAdvance) {
+			injectedPeerAdvance = true;
+			const peerSession = await fixtureLogin(fixture, fixture.credential_id, fixture.password);
+			const peer = await fixtureRequest(fixture, "/api/orders/mutations", { ...peerSession, method: "POST", body: {
+				operation: "account.confirmed_lines.move", idempotency_key: "firefox-conflict-peer-advance",
+				account_id: conflictPeerSource.account.id, expected_account_version: conflictPeerSource.account.version,
+				destination_account_id: conflictDestination.account.id, expected_destination_version: conflictDestination.account.version,
+				lines: conflictPeerSource.draft_lines.map(line => ({ line_id: line.id, expected_line_version: line.version })),
+			} });
+			assert.equal(peer.status, 200, "peer destination revision must commit before the stale request reaches the server");
+			assert.equal(peer.json.account_version, Number(conflictDestination.account.version) + 1, "the peer advances destination v2 to v3");
+			await fixtureLogout(fixture, peerSession);
+		}
+		await route.continue();
+	});
+	const staleResponse = page.waitForResponse(response => response.url().includes("/api/orders/mutations") && response.request().method() === "POST" && response.request().postDataJSON().operation === "account.confirmed_lines.move");
+	await workspace.getByRole("button", { name: "Mover líneas confirmadas" }).click();
+	assert.equal((await staleResponse).status(), 409, "the stale destination version must be rejected");
+	await workspace.getByRole("status").filter({ hasText: "El servidor rechazó la versión." }).waitFor();
+	assert.equal(conflictPosts, 1, "the rejected command was sent once");
+	const savedConflict = await page.evaluate(() => new Promise((resolve, reject) => {
+		const request = indexedDB.open("punto-de-venta-synthetic-pending-v1", 1);
+		request.onerror = () => reject(request.error);
+		request.onsuccess = () => {
+			const db = request.result;
+			const tx = db.transaction("commands", "readonly");
+			const get = tx.objectStore("commands").get("order");
+			get.onsuccess = () => resolve(get.result);
+			get.onerror = () => reject(get.error);
+			tx.oncomplete = () => db.close();
+		};
+	}));
+	assert.equal(savedConflict.disposition, "version_conflict");
+	assert.deepEqual(savedConflict.body, conflictedBody, "the durable original intent must retain the exact stale destination version and idempotency key");
+	assert.equal(savedConflict.body.expected_destination_version, conflictDestination.account.version);
+	const rejectedDomainState = await page.evaluate(async () => fetch("/api/orders", { cache: "no-store" }).then(response => response.json()));
+	assert.equal(rejectedDomainState.accounts.find(item => item.account.id === conflictSource.account.id).draft_lines.length, 1, "409 must have no source effect");
+	assert.equal(rejectedDomainState.accounts.find(item => item.account.id === conflictDestination.account.id).draft_lines.length, 2, "409 must not duplicate the target line");
+	await workspace.screenshot({ path: path.join(screenshotDirectory, "orders-destination-409-intent-retained.png"), fullPage: true });
+	await page.reload({ waitUntil: "networkidle" });
+	await page.getByRole("button", { name: "Cuentas y mesas" }).click();
+	const conflictWorkspace = page.getByRole("region", { name: "Cuentas y mesas" });
+	await conflictWorkspace.getByText("El servidor rechazó la versión. Se conserva la intención original sin rebasarla ni reenviarla.").waitFor();
+	await conflictWorkspace.getByRole("button", { name: "Actualizar", exact: true }).click();
+	await page.waitForTimeout(150);
+	assert.equal(conflictPosts, 1, "reload and ordinary reconciliation do not retry a definitive conflict");
+	const retainedAfterReload = await page.evaluate(() => new Promise((resolve, reject) => {
+		const request = indexedDB.open("punto-de-venta-synthetic-pending-v1", 1);
+		request.onerror = () => reject(request.error);
+		request.onsuccess = () => { const db = request.result; const tx = db.transaction("commands", "readonly"); const get = tx.objectStore("commands").get("order"); get.onsuccess = () => resolve(get.result); tx.oncomplete = () => db.close(); };
+	}));
+	assert.deepEqual(retainedAfterReload.body, conflictedBody);
+	assert.equal(retainedAfterReload.disposition, "version_conflict");
+	await conflictWorkspace.getByRole("button", { name: "Retirar intento rechazado" }).click();
+	await conflictWorkspace.getByText("La intención rechazada se retiró. Actualiza la cuenta y prepara una operación nueva.").waitFor();
+	assert.equal(conflictPosts, 1, "retiring a definitive rejected intent has no mutation effect");
+	await conflictWorkspace.getByRole("button", { name: "Actualizar", exact: true }).click();
+	await conflictWorkspace.getByLabel("Cuenta seleccionada").selectOption(conflictSource.account.id);
+	await conflictWorkspace.getByRole("checkbox", { name: /Mover línea confirmada Conflicto destino sintético/ }).check();
+	await conflictWorkspace.getByLabel("Mover líneas confirmadas a").selectOption(conflictDestination.account.id);
+	const revisedMove = conflictWorkspace.getByRole("button", { name: "Mover líneas confirmadas" });
+	assert.equal(await revisedMove.isEnabled(), true, "a new action becomes available only after rejected-intent resolution and explicit target review");
+	await revisedMove.click();
+	await conflictWorkspace.getByText("Cambio guardado.", { exact: true }).waitFor();
+	assert.equal(conflictPosts, 2, "the reviewed new intent sends exactly once");
+	assert.notEqual(reviewedAfterConflictBody.idempotency_key, conflictedBody.idempotency_key, "the reviewed new intent uses a distinct idempotency key");
+	const finalConflictState = await page.evaluate(async () => fetch("/api/orders", { cache: "no-store" }).then(response => response.json()));
+	assert.equal(finalConflictState.accounts.find(item => item.account.id === conflictSource.account.id).draft_lines.length, 0, "the rejected request had no source effect; only the explicitly reviewed new intent moved the line");
+	const finalConflictDestination = finalConflictState.accounts.find(item => item.account.id === conflictDestination.account.id);
+	assert.equal(finalConflictDestination.draft_lines.length, 3);
+	assert.equal(finalConflictDestination.total_minor, "750");
+	await conflictWorkspace.screenshot({ path: path.join(screenshotDirectory, "orders-destination-conflict-resolved-after-review.png"), fullPage: true });
+	await page.unroute("**/api/orders/mutations");
+	console.log("PASS: stale destination returned 409; exact pending intent survived reload with no auto-retry, then a distinct reviewed key committed once after explicit resolution.");
+
 	await workspace.getByRole("button", { name: "Actualizar", exact: true }).click();
 	const reverseSource = confirmedDestination.account.id;
 	const reverseDestination = confirmedSource.account.id;
