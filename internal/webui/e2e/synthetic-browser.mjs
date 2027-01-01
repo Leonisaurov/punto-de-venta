@@ -782,7 +782,7 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 				lines: conflictPeerSource.draft_lines.map(line => ({ line_id: line.id, expected_line_version: line.version })),
 			} });
 			assert.equal(peer.status, 200, "peer destination revision must commit before the stale request reaches the server");
-			assert.equal(peer.json.account_version, Number(conflictDestination.account.version) + 1, "the peer advances destination v2 to v3");
+			assert.equal(Number(peer.json.account_version), Number(conflictDestination.account.version) + 1, "the peer advances destination v2 to v3");
 			await fixtureLogout(fixture, peerSession);
 		}
 		await route.continue();
