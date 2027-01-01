@@ -734,7 +734,7 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 	assert.equal(confirmedTargetMovePosts, 1, "freshly reviewed confirmed destination emits exactly one POST");
 	await page.unroute("**/api/orders/mutations");
 	const reviewedConfirmedState = await page.evaluate(async () => fetch("/api/orders", { cache: "no-store" }).then(response => response.json()));
-	assert.equal(reviewedConfirmedState.accounts.find(item => item.account.id === reviewSource.account.id).account.version, reviewSourceVersion + 1, "only the accepted transfer advances the source after the concurrent target-only update");
+	assert.equal(Number(reviewedConfirmedState.accounts.find(item => item.account.id === reviewSource.account.id).account.version), Number(reviewSourceVersion) + 1, "only the accepted transfer advances the source after the concurrent target-only update");
 	const reviewedConfirmedDestination = reviewedConfirmedState.accounts.find(item => item.account.id === reviewDestination.account.id);
 	assert.equal(reviewedConfirmedDestination.draft_lines.length, 3, "both independently moved lines appear once at the destination");
 	assert.equal(reviewedConfirmedDestination.total_minor, "750", "confirmed destination total remains exact after two moves");
