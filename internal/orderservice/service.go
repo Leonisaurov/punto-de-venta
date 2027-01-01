@@ -113,19 +113,32 @@ type AppliedOptionSnapshot struct {
 }
 
 type MutationResult struct {
-	TransferID      catalog.ID         `json:"transfer_id,omitempty"`
-	AccountID       catalog.ID         `json:"account_id"`
-	AccountVersion  int64              `json:"account_version"`
-	TotalMinor      int64              `json:"total_minor,string"`
-	CurrencyCode    string             `json:"currency_code"`
-	CurrencyScale   uint8              `json:"currency_scale"`
-	Line            *DraftLine         `json:"line,omitempty"`
-	Account         *Account           `json:"account,omitempty"`
-	Inventory       *InventorySnapshot `json:"inventory,omitempty"`
-	Table           *DiningTable       `json:"table,omitempty"`
-	RelatedAccounts []Account          `json:"related_accounts,omitempty"`
-	MovedLineIDs    []catalog.ID       `json:"moved_line_ids,omitempty"`
-	MovedLines      []DraftLine        `json:"moved_lines,omitempty"`
+	TransferID       catalog.ID                `json:"transfer_id,omitempty"`
+	AccountID        catalog.ID                `json:"account_id"`
+	AccountVersion   int64                     `json:"account_version"`
+	TotalMinor       int64                     `json:"total_minor,string"`
+	CurrencyCode     string                    `json:"currency_code"`
+	CurrencyScale    uint8                     `json:"currency_scale"`
+	Line             *DraftLine                `json:"line,omitempty"`
+	Account          *Account                  `json:"account,omitempty"`
+	Inventory        *InventorySnapshot        `json:"inventory,omitempty"`
+	Table            *DiningTable              `json:"table,omitempty"`
+	RelatedAccounts  []Account                 `json:"related_accounts,omitempty"`
+	MovedLineIDs     []catalog.ID              `json:"moved_line_ids,omitempty"`
+	MovedLines       []DraftLine               `json:"moved_lines,omitempty"`
+	PreparationRound *PreparationRoundSnapshot `json:"preparation_round,omitempty"`
+}
+
+// PreparationRoundSnapshot is the immutable preparation intent created by
+// confirmation. It contains no station assignment or mutable task state.
+type PreparationRoundSnapshot struct {
+	RoundID             catalog.ID  `json:"round_id"`
+	AccountID           catalog.ID  `json:"account_id"`
+	ConfirmationVersion int64       `json:"confirmation_version"`
+	RoundNumber         int64       `json:"round_number"`
+	Modality            string      `json:"modality"`
+	TableID             *catalog.ID `json:"table_id,omitempty"`
+	Lines               []DraftLine `json:"lines"`
 }
 
 type transferAccountState struct {
@@ -1306,7 +1319,31 @@ func (service *Service) ConfirmDraft(ctx context.Context, token authentication.S
 					return MutationResult{}, err
 				}
 			}
-			result := MutationResult{AccountID: accountID, AccountVersion: nextVersion, TotalMinor: total, CurrencyCode: account.CurrencyCode, CurrencyScale: account.CurrencyScale}
+			roundID, err := catalog.NewID()
+			if err != nil {
+				return MutationResult{}, ErrIdentifierGeneration
+			}
+			var tableValue any
+			if account.TableID != nil {
+				tableValue = account.TableID.String()
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO order_preparation_rounds(id,account_id,confirmation_account_id,round_number,confirmation_version,modality_code,table_id,created_by,created_at) VALUES(?,?,?,?,?,?,?,?,?)`, roundID, accountID, accountID, 1, nextVersion, account.Modality, tableValue, actor, at); err != nil {
+				return MutationResult{}, persistenceError(ctx)
+			}
+			for _, line := range lines {
+				optionsJSON, err := json.Marshal(line.AppliedOptions)
+				if err != nil {
+					return MutationResult{}, ErrPersistence
+				}
+				if _, err := tx.ExecContext(ctx, `INSERT INTO order_preparation_line_snapshots(line_id,round_id,product_id,product_version,product_name_snapshot,quantity,unit_price_minor,line_total_minor,currency_code,currency_scale,applied_options_json,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)`, line.ID, roundID, line.ProductID, line.ProductVersion, line.ProductName, line.Quantity, line.UnitPriceMinor, line.LineTotalMinor, line.CurrencyCode, line.CurrencyScale, string(optionsJSON), at); err != nil {
+					return MutationResult{}, persistenceError(ctx)
+				}
+			}
+			preparationSnapshot := &PreparationRoundSnapshot{RoundID: roundID, AccountID: accountID, ConfirmationVersion: nextVersion, RoundNumber: 1, Modality: account.Modality, TableID: account.TableID, Lines: lines}
+			result := MutationResult{AccountID: accountID, AccountVersion: nextVersion, TotalMinor: total, CurrencyCode: account.CurrencyCode, CurrencyScale: account.CurrencyScale, PreparationRound: preparationSnapshot}
+			if err := writeRecords(ctx, tx, actor, roundID, "preparation_round", roundID, "orders.preparation.round_created", 1, at, nil, result); err != nil {
+				return MutationResult{}, err
+			}
 			if err := writeRecords(ctx, tx, actor, accountID, "account", accountID, "orders.draft.confirmed", nextVersion, at, nil, result); err != nil {
 				return MutationResult{}, err
 			}

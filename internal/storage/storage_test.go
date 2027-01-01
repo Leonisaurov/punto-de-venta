@@ -1097,7 +1097,7 @@ func TestChoiceSchemaV7ToV8MigrationRollsBackAndRetries(t *testing.T) {
 }
 
 func dropSchemaV9(ctx context.Context, tx *sql.Tx) error {
-	for _, statement := range []string{`DROP TABLE IF EXISTS order_account_closures`, `DROP INDEX IF EXISTS order_accounts_table_status`, `DROP TABLE IF EXISTS dining_tables`, `DROP TABLE inventory_reservations`, `DROP TABLE order_confirmation_lines`, `DROP TABLE order_confirmations`, `DROP TABLE product_inventory_state`, `ALTER TABLE order_accounts DROP COLUMN modality_code`, `ALTER TABLE order_accounts DROP COLUMN table_id`} {
+	for _, statement := range []string{`DROP TABLE IF EXISTS order_preparation_line_snapshots`, `DROP TABLE IF EXISTS order_preparation_rounds`, `DROP TABLE IF EXISTS order_account_closures`, `DROP INDEX IF EXISTS order_accounts_table_status`, `DROP TABLE IF EXISTS dining_tables`, `DROP TABLE inventory_reservations`, `DROP TABLE order_confirmation_lines`, `DROP TABLE order_confirmations`, `DROP TABLE product_inventory_state`, `ALTER TABLE order_accounts DROP COLUMN modality_code`, `ALTER TABLE order_accounts DROP COLUMN table_id`} {
 		if _, err := tx.ExecContext(ctx, statement); err != nil {
 			return err
 		}

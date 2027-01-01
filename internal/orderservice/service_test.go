@@ -748,7 +748,7 @@ func TestV7IdempotencyResultsSurviveV8MigrationAndReconcileReadOnly(t *testing.T
 			if err != nil {
 				return err
 			}
-			for _, statement := range []string{`DROP TABLE IF EXISTS order_account_closures`, `DROP INDEX IF EXISTS order_accounts_table_status`, `DROP TABLE IF EXISTS dining_tables`, `ALTER TABLE order_accounts DROP COLUMN table_id`, `DROP TABLE inventory_reservations`, `DROP TABLE order_confirmation_lines`, `DROP TABLE order_confirmations`, `DROP TABLE product_inventory_state`, `DROP TABLE product_choice_options`, `DROP TABLE product_choice_groups`, `ALTER TABLE order_draft_lines DROP COLUMN applied_options_json`, `ALTER TABLE order_accounts DROP COLUMN modality_code`, `PRAGMA user_version=7`} {
+			for _, statement := range []string{`DROP TABLE IF EXISTS order_preparation_line_snapshots`, `DROP TABLE IF EXISTS order_preparation_rounds`, `DROP TABLE IF EXISTS order_account_closures`, `DROP INDEX IF EXISTS order_accounts_table_status`, `DROP TABLE IF EXISTS dining_tables`, `ALTER TABLE order_accounts DROP COLUMN table_id`, `DROP TABLE inventory_reservations`, `DROP TABLE order_confirmation_lines`, `DROP TABLE order_confirmations`, `DROP TABLE product_inventory_state`, `DROP TABLE product_choice_options`, `DROP TABLE product_choice_groups`, `ALTER TABLE order_draft_lines DROP COLUMN applied_options_json`, `ALTER TABLE order_accounts DROP COLUMN modality_code`, `PRAGMA user_version=7`} {
 				if _, err := tx.ExecContext(ctx, statement); err != nil {
 					return err
 				}
@@ -773,8 +773,8 @@ func TestV7IdempotencyResultsSurviveV8MigrationAndReconcileReadOnly(t *testing.T
 	fixture.withServices(t, func(ctx context.Context, lease *keycustody.StoreLease, service *Service, _ *catalogservice.SessionReader, tokenA, _ authentication.SessionToken) error {
 		var version int
 		err := lease.Transaction(ctx, func(tx *sql.Tx) error { return tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&version) })
-		if err != nil || version != 12 {
-			return fmt.Errorf("schema after v7->v8 migration=%d err=%v", version, err)
+		if err != nil || version != 13 {
+			return fmt.Errorf("schema after v7 migration=%d err=%v", version, err)
 		}
 		account, err := service.OpenAccount(ctx, tokenA, "audit-v7-open")
 		if err != nil || account.ID != accountID || account.Modality != ModalityUnassigned {
@@ -1104,7 +1104,7 @@ func TestConfirmDraftReservesTrackedInventoryAndSnapshotsUntrackedLines(t *testi
 		if err != nil {
 			return err
 		}
-		if _, err := service.AddDraftLine(ctx, token, AddDraftLineCommand{Key: "confirm-tracked", AccountID: string(account.ID), ExpectedAccountVersion: 1, ProductID: string(fixture.productID), ExpectedProductVersion: 2, Quantity: 2, Selections: []ChoiceSelection{{GroupID: group.ID.String(), OptionIDs: []string{}}}}); err != nil {
+		if _, err := service.AddDraftLine(ctx, token, AddDraftLineCommand{Key: "confirm-tracked", AccountID: string(account.ID), ExpectedAccountVersion: 1, ProductID: string(fixture.productID), ExpectedProductVersion: 2, Quantity: 2, Selections: []ChoiceSelection{{GroupID: group.ID.String(), OptionIDs: []string{group.Options[0].ID.String()}}}}); err != nil {
 			return err
 		}
 		if _, err := service.AddDraftLine(ctx, token, AddDraftLineCommand{Key: "confirm-untracked", AccountID: string(account.ID), ExpectedAccountVersion: 2, ProductID: string(fixture.freeID), ExpectedProductVersion: 1, Quantity: 1}); err != nil {
@@ -1126,10 +1126,10 @@ func TestConfirmDraftReservesTrackedInventoryAndSnapshotsUntrackedLines(t *testi
 			return fmt.Errorf("new confirmation key error=%v", err)
 		}
 		view, err := service.ReadAccount(ctx, token, string(account.ID))
-		if err != nil || view.Account.Status != "confirmed" || view.Account.Version != 5 || view.TotalMinor != 8400 || view.Account.Modality != ModalityDineIn {
+		if err != nil || view.Account.Status != "confirmed" || view.Account.Version != 5 || view.TotalMinor != 9400 || view.Account.Modality != ModalityDineIn {
 			return fmt.Errorf("confirmed view=%+v err=%v", view, err)
 		}
-		var onHand, reserved, reservations, snapshots int64
+		var onHand, reserved, reservations, snapshots, rounds, preparationLines int64
 		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
 			if err := tx.QueryRowContext(ctx, `SELECT on_hand_units,reserved_units FROM product_inventory_state WHERE product_id=?`, fixture.productID).Scan(&onHand, &reserved); err != nil {
 				return err
@@ -1137,12 +1137,44 @@ func TestConfirmDraftReservesTrackedInventoryAndSnapshotsUntrackedLines(t *testi
 			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM inventory_reservations WHERE confirmation_account_id=?`, account.ID).Scan(&reservations); err != nil {
 				return err
 			}
-			return tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM order_confirmation_lines WHERE confirmation_account_id=?`, account.ID).Scan(&snapshots)
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM order_confirmation_lines WHERE confirmation_account_id=?`, account.ID).Scan(&snapshots); err != nil {
+				return err
+			}
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM order_preparation_rounds WHERE confirmation_account_id=?`, account.ID).Scan(&rounds); err != nil {
+				return err
+			}
+			return tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM order_preparation_line_snapshots WHERE round_id IN (SELECT id FROM order_preparation_rounds WHERE confirmation_account_id=?)`, account.ID).Scan(&preparationLines)
 		}); err != nil {
 			return err
 		}
-		if onHand != 3 || reserved != 2 || reservations != 1 || snapshots != 2 {
-			return fmt.Errorf("on hand=%d reserved=%d reservations=%d snapshots=%d", onHand, reserved, reservations, snapshots)
+		if onHand != 3 || reserved != 2 || reservations != 1 || snapshots != 2 || rounds != 1 || preparationLines != 2 {
+			return fmt.Errorf("on hand=%d reserved=%d reservations=%d snapshots=%d preparation rounds/lines=%d/%d", onHand, reserved, reservations, snapshots, rounds, preparationLines)
+		}
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			var name, options string
+			var productVersion, quantity, unitPrice, lineTotal int64
+			if err := tx.QueryRowContext(ctx, `SELECT product_name_snapshot,product_version,quantity,unit_price_minor,line_total_minor,applied_options_json FROM order_preparation_line_snapshots WHERE line_id=(SELECT line_id FROM inventory_reservations WHERE confirmation_account_id=?)`, account.ID).Scan(&name, &productVersion, &quantity, &unitPrice, &lineTotal, &options); err != nil {
+				return err
+			}
+			if name != "Synthetic product" || productVersion != 2 || quantity != 2 || unitPrice != 4700 || lineTotal != 9400 || !strings.Contains(options, `"option_name":"Extra"`) {
+				return fmt.Errorf("preparation snapshot changed: name=%q product_version=%d quantity=%d unit=%d total=%d options=%s", name, productVersion, quantity, unitPrice, lineTotal, options)
+			}
+			var eventCount int64
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM outbox_events WHERE event_type='orders.preparation.round_created' AND aggregate_id=(SELECT id FROM order_preparation_rounds WHERE confirmation_account_id=?)`, account.ID).Scan(&eventCount); err != nil {
+				return err
+			}
+			if eventCount != 1 {
+				return fmt.Errorf("preparation round outbox events=%d", eventCount)
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE order_preparation_line_snapshots SET quantity=99 WHERE line_id=(SELECT line_id FROM inventory_reservations WHERE confirmation_account_id=?)`, account.ID); err == nil {
+				return errors.New("preparation line snapshot accepted an update")
+			}
+			if _, err := tx.ExecContext(ctx, `DELETE FROM order_preparation_rounds WHERE confirmation_account_id=?`, account.ID); err == nil {
+				return errors.New("preparation round accepted a delete")
+			}
+			return nil
+		}); err != nil {
+			return err
 		}
 		return exerciseDraftSplitJoin(ctx, lease, service, fixture, token, tokenB, account, group)
 	})
@@ -1150,7 +1182,7 @@ func TestConfirmDraftReservesTrackedInventoryAndSnapshotsUntrackedLines(t *testi
 
 func exerciseDraftSplitJoin(ctx context.Context, lease *keycustody.StoreLease, service *Service, fixture *orderFixture, tokenA, tokenB authentication.SessionToken, confirmed Account, group catalogservice.ChoiceGroup) error {
 	confirmedView, err := service.ReadAccount(ctx, tokenA, confirmed.ID.String())
-	if err != nil || !confirmedView.Confirmed || confirmedView.TotalMinor != 8400 || len(confirmedView.Lines) != 2 || len(confirmedView.Lines[0].AppliedOptions) != 0 {
+	if err != nil || !confirmedView.Confirmed || confirmedView.TotalMinor != 9400 || len(confirmedView.Lines) != 2 || len(confirmedView.Lines[0].AppliedOptions) != 1 {
 		return fmt.Errorf("confirmed source snapshot changed: %+v err=%v", confirmedView, err)
 	}
 	if _, err := service.SplitDraftLines(ctx, tokenA, SplitAccountCommand{Key: "lifecycle-confirmed-denial", SourceAccountID: confirmed.ID.String(), ExpectedSourceVersion: confirmedView.Account.Version, LineIDs: []string{confirmedView.Lines[0].ID.String()}}); !errors.Is(err, ErrAlreadyConfirmed) {
@@ -1338,7 +1370,7 @@ func exerciseDraftSplitJoin(ctx context.Context, lease *keycustody.StoreLease, s
 		return err
 	}
 	confirmedAgain, err := service.ReadAccount(ctx, tokenA, confirmed.ID.String())
-	if err != nil || confirmedAgain.TotalMinor != 8400 || !confirmedAgain.Confirmed {
+	if err != nil || confirmedAgain.TotalMinor != 9400 || !confirmedAgain.Confirmed {
 		return fmt.Errorf("confirmed account changed after draft lifecycle: %+v err=%v", confirmedAgain, err)
 	}
 	if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
@@ -1346,7 +1378,7 @@ func exerciseDraftSplitJoin(ctx context.Context, lease *keycustody.StoreLease, s
 	}); err != nil || reserved != 2 {
 		return fmt.Errorf("reservation after lifecycle=%d err=%v", reserved, err)
 	}
-	if confirmedAgain.TotalMinor+finalDraft.TotalMinor != 13100 {
+	if confirmedAgain.TotalMinor+finalDraft.TotalMinor != 14100 {
 		return fmt.Errorf("combined exact total=%d", confirmedAgain.TotalMinor+finalDraft.TotalMinor)
 	}
 	if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
@@ -1623,6 +1655,7 @@ func TestInventoryOutboxUsesIndependentAggregateAndExactReservationEvents(t *tes
 		for _, item := range []struct{ name, create, drop string }{
 			{"audit", `CREATE TRIGGER fail_reservation_audit BEFORE INSERT ON audit_records WHEN NEW.action='inventory.product.reserved' BEGIN SELECT RAISE(ABORT,'synthetic reservation audit failure'); END`, `DROP TRIGGER fail_reservation_audit`},
 			{"outbox", `CREATE TRIGGER fail_reservation_outbox BEFORE INSERT ON outbox_events WHEN NEW.event_type='inventory.product.reserved' BEGIN SELECT RAISE(ABORT,'synthetic reservation outbox failure'); END`, `DROP TRIGGER fail_reservation_outbox`},
+			{"preparation", `CREATE TRIGGER fail_preparation_outbox BEFORE INSERT ON outbox_events WHEN NEW.event_type='orders.preparation.round_created' BEGIN SELECT RAISE(ABORT,'synthetic preparation outbox failure'); END`, `DROP TRIGGER fail_preparation_outbox`},
 		} {
 			if err := lease.Transaction(ctx, func(tx *sql.Tx) error { _, err := tx.ExecContext(ctx, item.create); return err }); err != nil {
 				return err
@@ -1632,7 +1665,7 @@ func TestInventoryOutboxUsesIndependentAggregateAndExactReservationEvents(t *tes
 				return fmt.Errorf("%s failure confirmation error=%v", item.name, err)
 			}
 			if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
-				var reserved, version, confirmations, snapshots, reservations, idem int64
+				var reserved, version, confirmations, snapshots, reservations, rounds, prepLines, idem int64
 				if err := tx.QueryRowContext(ctx, `SELECT reserved_units,version FROM product_inventory_state WHERE product_id=?`, fixture.productID).Scan(&reserved, &version); err != nil {
 					return err
 				}
@@ -1645,11 +1678,17 @@ func TestInventoryOutboxUsesIndependentAggregateAndExactReservationEvents(t *tes
 				if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM inventory_reservations WHERE confirmation_account_id=?`, rollbackAccount.ID).Scan(&reservations); err != nil {
 					return err
 				}
+				if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM order_preparation_rounds WHERE confirmation_account_id=?`, rollbackAccount.ID).Scan(&rounds); err != nil {
+					return err
+				}
+				if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM order_preparation_line_snapshots WHERE round_id IN (SELECT id FROM order_preparation_rounds WHERE confirmation_account_id=?)`, rollbackAccount.ID).Scan(&prepLines); err != nil {
+					return err
+				}
 				if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM idempotency_records WHERE idempotency_key=?`, key).Scan(&idem); err != nil {
 					return err
 				}
-				if reserved != 5 || version != 5 || confirmations+snapshots+reservations+idem != 0 {
-					return fmt.Errorf("partial %s rollback reserve/version=%d/%d rows=%d/%d/%d/%d", item.name, reserved, version, confirmations, snapshots, reservations, idem)
+				if reserved != 5 || version != 5 || confirmations+snapshots+reservations+rounds+prepLines+idem != 0 {
+					return fmt.Errorf("partial %s rollback reserve/version=%d/%d rows=%d/%d/%d/%d/%d/%d", item.name, reserved, version, confirmations, snapshots, reservations, rounds, prepLines, idem)
 				}
 				return nil
 			}); err != nil {

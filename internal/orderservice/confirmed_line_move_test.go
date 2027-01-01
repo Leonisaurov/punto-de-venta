@@ -120,19 +120,22 @@ func TestMoveConfirmedLineKeepsConfirmationAndReservationAndIsAtomic(t *testing.
 		if readSource.TotalMinor != 125 || len(readSource.Lines) != 1 || readDestination.TotalMinor != 375 || len(readDestination.Lines) != 2 {
 			return fmt.Errorf("account snapshots after move source=%+v destination=%+v", readSource, readDestination)
 		}
-		var originalSnapshot, reservationSource string
+		var originalSnapshot, reservationSource, preparationAccount string
 		var reserved int64
 		var eventCount int
 		if err := runSQL(func(tx *sql.Tx) error {
 			if err := tx.QueryRowContext(ctx, `SELECT confirmation_account_id FROM order_confirmation_lines WHERE line_id=?`, line.ID).Scan(&originalSnapshot); err != nil {
 				return err
 			}
-			return tx.QueryRowContext(ctx, `SELECT confirmation_account_id,quantity FROM inventory_reservations WHERE line_id=?`, line.ID).Scan(&reservationSource, &reserved)
+			if err := tx.QueryRowContext(ctx, `SELECT confirmation_account_id,quantity FROM inventory_reservations WHERE line_id=?`, line.ID).Scan(&reservationSource, &reserved); err != nil {
+				return err
+			}
+			return tx.QueryRowContext(ctx, `SELECT r.account_id FROM order_preparation_line_snapshots p JOIN order_preparation_rounds r ON r.id=p.round_id WHERE p.line_id=?`, line.ID).Scan(&preparationAccount)
 		}); err != nil {
 			return err
 		}
-		if originalSnapshot != source.ID.String() || reservationSource != source.ID.String() || reserved != 2 {
-			return fmt.Errorf("immutable confirmation/reservation moved: snapshot=%s reservation=%s qty=%d", originalSnapshot, reservationSource, reserved)
+		if originalSnapshot != source.ID.String() || reservationSource != source.ID.String() || reserved != 2 || preparationAccount != source.ID.String() {
+			return fmt.Errorf("immutable confirmation/reservation/preparation moved: snapshot=%s reservation=%s qty=%d preparation=%s", originalSnapshot, reservationSource, reserved, preparationAccount)
 		}
 		var reservedTotal int64
 		if err := runSQL(func(tx *sql.Tx) error {

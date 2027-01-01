@@ -15,7 +15,7 @@ import (
 
 const (
 	databaseKeySize      = 32
-	currentSchemaVersion = 12
+	currentSchemaVersion = 13
 )
 
 var (
@@ -359,6 +359,9 @@ func migrate(ctx context.Context, db *sql.DB, allowUninitialized bool) error {
 		case 11:
 			statements = schemaV12Migration
 			nextVersion = 12
+		case 12:
+			statements = schemaV13Migration
+			nextVersion = 13
 		default:
 			return ErrUnsupportedSchema
 		}
@@ -723,6 +726,45 @@ var schemaV12Migration = []string{
 		CHECK(source_account_id <> destination_account_id)
 	)`,
 	`CREATE INDEX order_account_closures_destination ON order_account_closures(destination_account_id)`,
+}
+
+// schemaV13Migration records the immutable preparation intent created by the
+// first account confirmation. Station assignment and preparation state changes
+// remain separate, versioned slices; these rows are only the exact line
+// snapshots that a future station workflow may consume.
+var schemaV13Migration = []string{
+	`CREATE TABLE order_preparation_rounds (
+		id TEXT NOT NULL PRIMARY KEY CHECK(typeof(id)='text' AND length(id)=32 AND id NOT GLOB '*[^0-9a-f]*'),
+		account_id TEXT NOT NULL REFERENCES order_accounts(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		confirmation_account_id TEXT NOT NULL UNIQUE REFERENCES order_confirmations(account_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		round_number INTEGER NOT NULL CHECK(typeof(round_number)='integer' AND round_number > 0),
+		confirmation_version INTEGER NOT NULL CHECK(typeof(confirmation_version)='integer' AND confirmation_version > 0),
+		modality_code TEXT NOT NULL CHECK(modality_code IN ('dine_in','takeaway','counter','delivery','preorder')),
+		table_id TEXT REFERENCES dining_tables(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		created_by TEXT NOT NULL REFERENCES actors(actor_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		created_at TEXT NOT NULL CHECK(typeof(created_at)='text' AND length(created_at)>0),
+		UNIQUE(account_id,round_number)
+	)`,
+	`CREATE INDEX order_preparation_rounds_account ON order_preparation_rounds(account_id,round_number)`,
+	`CREATE TRIGGER order_preparation_rounds_no_update BEFORE UPDATE ON order_preparation_rounds BEGIN SELECT RAISE(ABORT,'preparation round history is immutable'); END`,
+	`CREATE TRIGGER order_preparation_rounds_no_delete BEFORE DELETE ON order_preparation_rounds BEGIN SELECT RAISE(ABORT,'preparation round history is retained'); END`,
+	`CREATE TABLE order_preparation_line_snapshots (
+		line_id TEXT NOT NULL PRIMARY KEY REFERENCES order_draft_lines(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		round_id TEXT NOT NULL REFERENCES order_preparation_rounds(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		product_id TEXT NOT NULL REFERENCES products(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		product_version INTEGER NOT NULL CHECK(typeof(product_version)='integer' AND product_version > 0),
+		product_name_snapshot TEXT NOT NULL CHECK(typeof(product_name_snapshot)='text' AND length(trim(product_name_snapshot))>0),
+		quantity INTEGER NOT NULL CHECK(typeof(quantity)='integer' AND quantity > 0),
+		unit_price_minor INTEGER NOT NULL CHECK(typeof(unit_price_minor)='integer' AND unit_price_minor >= 0),
+		line_total_minor INTEGER NOT NULL CHECK(typeof(line_total_minor)='integer' AND line_total_minor >= 0),
+		currency_code TEXT NOT NULL CHECK(typeof(currency_code)='text' AND length(currency_code)=3 AND currency_code GLOB '[A-Z][A-Z][A-Z]'),
+		currency_scale INTEGER NOT NULL CHECK(typeof(currency_scale)='integer' AND currency_scale BETWEEN 0 AND 18),
+		applied_options_json TEXT NOT NULL CHECK(typeof(applied_options_json)='text'),
+		created_at TEXT NOT NULL CHECK(typeof(created_at)='text' AND length(created_at)>0)
+	)`,
+	`CREATE INDEX order_preparation_line_snapshots_round ON order_preparation_line_snapshots(round_id,line_id)`,
+	`CREATE TRIGGER order_preparation_line_snapshots_no_update BEFORE UPDATE ON order_preparation_line_snapshots BEGIN SELECT RAISE(ABORT,'preparation line snapshots are immutable'); END`,
+	`CREATE TRIGGER order_preparation_line_snapshots_no_delete BEFORE DELETE ON order_preparation_line_snapshots BEGIN SELECT RAISE(ABORT,'preparation line snapshots are retained'); END`,
 }
 
 func applyMigration(ctx context.Context, db *sql.DB, statements []string, nextVersion int) error {
