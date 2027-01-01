@@ -112,6 +112,11 @@ async function fixtureLogin(fixture, credentialID, password) {
 	return { cookie, csrf: result.json.csrf_token };
 }
 
+async function fixtureLogout(fixture, session) {
+	const result = await fixtureRequest(fixture, "/api/logout", { ...session, method: "POST" });
+	assert.equal(result.status, 204, "temporary fixture session should be explicitly closed");
+}
+
 async function qualifyShortSession(fixture, page, loginButton, context) {
 	const boot = await fixtureRequest(fixture, "/api/csrf");
 	assert.equal(boot.status, 200);
@@ -443,10 +448,12 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 	page.once("dialog", dialog => dialog.accept("3"));
 	await workspace.getByRole("button", { name: "Editar cantidad" }).click();
 	await workspace.getByText(/3 × Agua de jamaica · MXN 142\.50/).waitFor();
-	const recoveredAfterEdits = await fixtureRequest(fixture, "/api/orders", await fixtureLogin(fixture, fixture.credential_id, fixture.password));
+	const recoveredAfterEditsSession = await fixtureLogin(fixture, fixture.credential_id, fixture.password);
+	const recoveredAfterEdits = await fixtureRequest(fixture, "/api/orders", recoveredAfterEditsSession);
 	assert.equal(recoveredAfterEdits.json.accounts[0].account.modality, "takeaway");
 	assert.equal(recoveredAfterEdits.json.accounts[0].account.table_id, accountRow.account.table_id ?? recoveredAfterEdits.json.tables.find(item => item.name === "Mesa Firefox").id);
 	assert.equal(recoveredAfterEdits.json.accounts[0].draft_lines[0].line_total_minor, "14250");
+	await fixtureLogout(fixture, recoveredAfterEditsSession);
 	await page.screenshot({ path: path.join(screenshotDirectory, "orders-account-reconciled.png"), fullPage: true });
 	// Transfers remain draft-only and unassigned-table. The split is committed,
 	// but its response is deliberately lost; another open Firefox tab reconciles
@@ -538,6 +545,7 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 			assert.equal(aligned.status, 200, `align synthetic join account: ${JSON.stringify(aligned.json)}`);
 		}
 	}
+	await fixtureLogout(fixture, joinActorLogin);
 	joinSetup = await page.evaluate(async () => fetch("/api/orders", { cache: "no-store" }).then(response => response.json()));
 	joinSource = joinSetup.accounts.find(item => item.account.id === otherAccount.account.id).account;
 	joinDestination = joinSetup.accounts.find(item => item.account.id === newAccount.account.id).account;
@@ -551,6 +559,7 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 		assert.equal(changed.status, 200, `compatible target version advance should succeed: ${JSON.stringify(changed.json)}`);
 		joinTarget = changed.json.account;
 	}
+	await fixtureLogout(fixture, actorLogin);
 	await workspace.getByRole("button", { name: "Actualizar", exact: true }).click();
 	await workspace.getByText("El destino cambió. Revísalo y vuelve a seleccionarlo antes de integrar.").waitFor();
 	assert.equal(await workspace.getByRole("button", { name: "Integrar cuenta" }).isDisabled(), true, "a destination selection from an older version must not authorize the latest version");
