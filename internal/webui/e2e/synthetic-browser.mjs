@@ -532,6 +532,10 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 	assert.equal(joinedWrite.status, 409);
 	assert.equal(joinedWrite.json.code, "account_joined");
 	await workspace.screenshot({ path: path.join(screenshotDirectory, "orders-transfer-joined.png"), fullPage: true });
+	// Run the independent quote regression while this same browser tab is clean
+	// after split reconciliation and before a denied/revoked pending intent is
+	// deliberately retained by the confirmed-line recovery test.
+	await qualifyOrderQuote(fixture);
 	// Seed two confirmed synthetic accounts and exercise the protected service
 	// through the actual HTTPS workspace. First recover a committed response loss
 	// in another tab; then revoke the specific permission while a second move is
@@ -652,23 +656,23 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 }
 
 async function qualifyOrderQuote(fixture) {
- const { context: quoteContext, profile: quoteProfile } = await launchTrustedFirefoxContext(fixture);
- const page = quoteContext.pages()[0] ?? await quoteContext.newPage();
+ const page = browserContext.pages()[0];
+ await page.getByRole("button", { name: "Volver al catálogo" }).click();
+ await page.getByRole("heading", { name: "Crear categoría" }).waitFor();
  const currentCookies = await browserContext.cookies(fixture.url);
  const sessionCookie = currentCookies.find(cookie => cookie.name === "__Host-pvd_session");
- assert.ok(sessionCookie, "the existing authorized session must be available for isolated quote storage");
+ assert.ok(sessionCookie, "the existing authorized session must be available for the quote fixture");
  const sessionCookieHeader = `${sessionCookie.name}=${sessionCookie.value}`;
  const currentSession = await fixtureRequest(fixture, "/api/session", { cookie: sessionCookieHeader });
- assert.equal(currentSession.status, 200, `existing session must remain usable for quote isolation: ${JSON.stringify(currentSession.json)}`);
- await quoteContext.addCookies([sessionCookie]);
- await page.goto(fixture.url,{waitUntil:"networkidle"});
- await page.getByRole("heading",{name:"Catálogo"}).waitFor();
+ assert.equal(currentSession.status, 200, `existing session must remain usable for the quote fixture: ${JSON.stringify(currentSession.json)}`);
  await page.getByRole("button",{name:"Cuentas y mesas"}).click();
  const workspace = page.getByRole("region", { name: "Cuentas y mesas" });
- await workspace.getByRole("button", { name: "Abrir cuenta" }).click();
- await workspace.getByLabel("Cuenta seleccionada").waitFor({ state: "visible" });
+ const openAccount = workspace.getByRole("button", { name: "Abrir cuenta" });
+ await openAccount.click();
+ for (let attempt = 0; attempt < 50 && !(await openAccount.isEnabled()); attempt++) await page.waitForTimeout(100);
+ assert.equal(await openAccount.isEnabled(), true, "the new draft account should finish opening before the quote selector is used");
+ await workspace.getByLabel("Producto", { exact: true }).waitFor({ state: "visible" });
  const a = { cookie: sessionCookieHeader, csrf: currentSession.json.csrf_token };
- try {
   fixtureProcess.stdin.write("seed-paid-default\n");
   let product;
   for(let i=0;i<30;i++){
@@ -723,10 +727,6 @@ async function qualifyOrderQuote(fixture) {
   const restore=await fixtureRequest(fixture,"/api/catalog/mutations",{...a,method:"POST",body:{operation:"product.price.modify",idempotency_key:crypto.randomUUID(),id:product.id,expected_version:"3",price_minor:"4200",currency_code:"MXN",currency_scale:2}});
   assert.equal(restore.status,200);
   console.log("PASS: paid default visible (4700); explicit empty (4200); exact persisted lines; stale quote sends zero; updated quote (4800); responsive Firefox");
- } finally {
-  await quoteContext.close();
-  rmSync(quoteProfile,{recursive:true,force:true});
- }
 }
 
 async function main() {
@@ -843,7 +843,6 @@ async function main() {
 	await qualifyOwnSessions(fixture, page);
 	await qualifySelectiveShiftEnd(fixture, page, loginButton);
 	await qualifyOrdersWorkspace(fixture, page, loginButton);
-	await qualifyOrderQuote(fixture);
  await page.getByRole("button",{name:"Volver al catálogo"}).click();
  await page.getByRole("heading",{name:"Crear categoría"}).waitFor();
 	await page.screenshot({ path: path.join(screenshotDirectory, "desktop-catalog.png"), fullPage: true });
