@@ -535,7 +535,7 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 	// Run the independent quote regression while this same browser tab is clean
 	// after split reconciliation and before a denied/revoked pending intent is
 	// deliberately retained by the confirmed-line recovery test.
-	await qualifyOrderQuote(fixture);
+	await qualifyOrderQuote(fixture, page);
 	// Seed two confirmed synthetic accounts and exercise the protected service
 	// through the actual HTTPS workspace. First recover a committed response loss
 	// in another tab; then revoke the specific permission while a second move is
@@ -655,8 +655,7 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 	console.log("PASS: HTTPS Firefox split/join, durable same-key split recovery in peer tab, no duplicate POST, exact line/account snapshots and definitive joined-source 409.");
 }
 
-async function qualifyOrderQuote(fixture) {
- const page = browserContext.pages()[0];
+async function qualifyOrderQuote(fixture, page) {
  await page.getByRole("button", { name: "Volver al catálogo" }).click();
  await page.getByRole("heading", { name: "Crear categoría" }).waitFor();
  const currentCookies = await browserContext.cookies(fixture.url);
