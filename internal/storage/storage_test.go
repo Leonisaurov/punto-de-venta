@@ -1098,6 +1098,7 @@ func TestChoiceSchemaV7ToV8MigrationRollsBackAndRetries(t *testing.T) {
 
 func dropSchemaV9(ctx context.Context, tx *sql.Tx) error {
 	for _, statement := range []string{
+		`DROP TABLE IF EXISTS preparation_station_memberships`,
 		`DROP TABLE IF EXISTS order_preparation_task_events`,
 		`DROP TABLE IF EXISTS order_preparation_tasks`,
 		`DROP TABLE IF EXISTS order_preparation_route_snapshots`,

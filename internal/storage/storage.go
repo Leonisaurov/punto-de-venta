@@ -15,7 +15,7 @@ import (
 
 const (
 	databaseKeySize      = 32
-	currentSchemaVersion = 15
+	currentSchemaVersion = 16
 )
 
 var (
@@ -368,6 +368,9 @@ func migrate(ctx context.Context, db *sql.DB, allowUninitialized bool) error {
 		case 14:
 			statements = schemaV15Migration
 			nextVersion = 15
+		case 15:
+			statements = schemaV16Migration
+			nextVersion = 16
 		default:
 			return ErrUnsupportedSchema
 		}
@@ -934,4 +937,21 @@ var schemaV15Migration = []string{
 		(OLD.state='in_progress' AND NEW.state='prepared' AND NEW.version=OLD.version+1)
 	)
 	BEGIN SELECT RAISE(ABORT,'invalid preparation task transition'); END`,
+}
+
+// schemaV16Migration adds an explicit, default-deny station membership. It
+// contains no seeded members and does not infer access from a role or route.
+var schemaV16Migration = []string{
+	`CREATE TABLE preparation_station_memberships (
+		station_id TEXT NOT NULL REFERENCES preparation_stations(id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		actor_id TEXT NOT NULL REFERENCES actors(actor_id) ON UPDATE RESTRICT ON DELETE RESTRICT,
+		active INTEGER NOT NULL CHECK(active IN (0,1)),
+		version INTEGER NOT NULL CHECK(typeof(version)='integer' AND version > 0),
+		created_at TEXT NOT NULL CHECK(typeof(created_at)='text' AND length(created_at)>0),
+		updated_at TEXT NOT NULL CHECK(typeof(updated_at)='text' AND length(updated_at)>0),
+		PRIMARY KEY(station_id,actor_id)
+	)`,
+	`CREATE TRIGGER preparation_station_membership_identity_immutable BEFORE UPDATE OF station_id,actor_id,created_at ON preparation_station_memberships BEGIN SELECT RAISE(ABORT,'preparation station membership identity is immutable'); END`,
+	`CREATE TRIGGER preparation_station_membership_version_guard BEFORE UPDATE ON preparation_station_memberships WHEN NEW.version != OLD.version+1 BEGIN SELECT RAISE(ABORT,'preparation station membership version must advance once'); END`,
+	`CREATE TRIGGER preparation_station_membership_no_delete BEFORE DELETE ON preparation_station_memberships BEGIN SELECT RAISE(ABORT,'preparation station membership history is retained'); END`,
 }

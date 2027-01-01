@@ -2,6 +2,7 @@ package httpapi
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 
 	"github.com/Leonisaurov/punto-de-venta/internal/orderservice"
@@ -47,5 +48,32 @@ func TestOrdersWireEmptyLinesAndExactIntegers(t *testing.T) {
 	}
 	if string(legacy) != `{"account_version":9007199254740993,"line":{"quantity":9007199254740993,"line_total_minor":0}}` {
 		t.Fatal("durable raw result mutated")
+	}
+}
+
+func TestPreparationTaskWireProjectionOmitsFinancialAndIdentityFields(t *testing.T) {
+	result := orderservice.MutationResult{
+		AccountID: "00000000000000000000000000000001", TotalMinor: 975,
+		CurrencyCode: "MXN", CurrencyScale: 2,
+		PreparationTask: &orderservice.PreparationTask{
+			ID: "00000000000000000000000000000002", StationCode: "kitchen", StepCode: "cook",
+			State: "prepared", Version: 9007199254740993, CreatedBy: "00000000000000000000000000000003",
+		},
+	}
+	projection, err := preparationTaskResult(result)
+	if err != nil {
+		t.Fatal(err)
+	}
+	encoded, err := json.Marshal(projection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if projection.Version != "9007199254740993" {
+		t.Fatalf("version lost precision: %q", projection.Version)
+	}
+	for _, forbidden := range []string{"total_minor", "currency_code", "account_id", "created_by", "updated_by", "MXN", "975"} {
+		if strings.Contains(string(encoded), forbidden) {
+			t.Fatalf("preparation response leaks %q: %s", forbidden, encoded)
+		}
 	}
 }

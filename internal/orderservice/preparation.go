@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"time"
 
 	"github.com/Leonisaurov/punto-de-venta/internal/authentication"
 	"github.com/Leonisaurov/punto-de-venta/internal/authorization"
@@ -20,6 +21,138 @@ type preparationRoute struct {
 	stepCode    string
 	workMode    string
 	version     int64
+}
+
+// PreparationStation is a minimal server-provided station identity. A station
+// is returned only while the caller has an active membership and explicit
+// preparation-read permission.
+type PreparationStation struct {
+	ID   catalog.ID `json:"id"`
+	Code string     `json:"code"`
+	Name string     `json:"name"`
+}
+
+// PreparationQueueItem intentionally excludes account IDs, actor IDs, totals,
+// prices, currency and customer data. It is a kitchen-facing projection only.
+type PreparationQueueItem struct {
+	TaskID      catalog.ID `json:"task_id"`
+	StationCode string     `json:"station_code"`
+	StepCode    string     `json:"step_code"`
+	Table       string     `json:"table,omitempty"`
+	Modality    string     `json:"modality"`
+	Product     string     `json:"product"`
+	Quantity    int64      `json:"quantity"`
+	State       string     `json:"state"`
+	Version     int64      `json:"version"`
+	CreatedAt   string     `json:"created_at"`
+}
+
+func authorizePreparationStation(ctx context.Context, tx *sql.Tx, actor, stationID catalog.ID, permission authorization.Permission) error {
+	if !authorizationKnownPreparationPermission(permission) {
+		return ErrForbidden
+	}
+	var allowed int
+	err := tx.QueryRowContext(ctx, `SELECT count(*) FROM preparation_station_memberships member JOIN preparation_stations station ON station.id=member.station_id WHERE member.station_id=? AND member.actor_id=? AND member.active=1 AND station.status='active'`, stationID, actor).Scan(&allowed)
+	if err != nil {
+		return persistenceError(ctx)
+	}
+	if allowed != 1 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func authorizationKnownPreparationPermission(permission authorization.Permission) bool {
+	return permission == authorization.PermissionOrdersPreparationRead || permission == authorization.PermissionOrdersPreparationWork
+}
+
+func (service *Service) ListPreparationStations(ctx context.Context, token authentication.SessionToken) ([]PreparationStation, error) {
+	if service == nil || service.lease == nil || service.sessions == nil || ctx == nil {
+		return nil, ErrInvalidService
+	}
+	stations := make([]PreparationStation, 0)
+	err := service.lease.Transaction(ctx, func(tx *sql.Tx) error {
+		authenticated, err := service.sessions.Validate(ctx, tx, token)
+		if err != nil {
+			return err
+		}
+		principal, policy, err := identity.ResolveForInstallation(ctx, tx, authenticated.ActorID, service.lease, nil)
+		if err != nil {
+			return persistenceError(ctx)
+		}
+		if !authorization.Evaluate(policy, &principal, authorization.PermissionOrdersPreparationRead).Allowed {
+			return ErrForbidden
+		}
+		actor, err := catalog.ParseID(string(principal.UserID()))
+		if err != nil {
+			return ErrForbidden
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT station.id,station.station_code,station.name FROM preparation_station_memberships member JOIN preparation_stations station ON station.id=member.station_id WHERE member.actor_id=? AND member.active=1 AND station.status='active' ORDER BY station.station_code`, actor)
+		if err != nil {
+			return persistenceError(ctx)
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var station PreparationStation
+			if err := rows.Scan(&station.ID, &station.Code, &station.Name); err != nil {
+				return persistenceError(ctx)
+			}
+			stations = append(stations, station)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	return stations, nil
+}
+
+func (service *Service) ReadPreparationQueue(ctx context.Context, token authentication.SessionToken, rawStationID string) ([]PreparationQueueItem, error) {
+	if service == nil || service.lease == nil || service.sessions == nil || ctx == nil {
+		return nil, ErrInvalidService
+	}
+	stationID, err := parseID(rawStationID)
+	if err != nil {
+		return nil, ErrInvalidCommand
+	}
+	items := make([]PreparationQueueItem, 0)
+	err = service.lease.Transaction(ctx, func(tx *sql.Tx) error {
+		authenticated, err := service.sessions.Validate(ctx, tx, token)
+		if err != nil {
+			return err
+		}
+		principal, policy, err := identity.ResolveForInstallation(ctx, tx, authenticated.ActorID, service.lease, nil)
+		if err != nil {
+			return persistenceError(ctx)
+		}
+		if !authorization.Evaluate(policy, &principal, authorization.PermissionOrdersPreparationRead).Allowed {
+			return ErrForbidden
+		}
+		actor, err := catalog.ParseID(string(principal.UserID()))
+		if err != nil {
+			return ErrForbidden
+		}
+		if err := authorizePreparationStation(ctx, tx, actor, stationID, authorization.PermissionOrdersPreparationRead); err != nil {
+			return err
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT task.id,task.station_code,task.step_code,coalesce(table_row.display_name,''),round.modality_code,snapshot.product_name_snapshot,snapshot.quantity,task.state,task.version,task.created_at FROM order_preparation_tasks task JOIN order_preparation_line_snapshots snapshot ON snapshot.line_id=task.line_id JOIN order_preparation_rounds round ON round.id=snapshot.round_id LEFT JOIN dining_tables table_row ON table_row.id=round.table_id WHERE task.station_id=? AND task.state IN ('pending','in_progress') ORDER BY task.created_at,task.id`, stationID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var item PreparationQueueItem
+			if err := rows.Scan(&item.TaskID, &item.StationCode, &item.StepCode, &item.Table, &item.Modality, &item.Product, &item.Quantity, &item.State, &item.Version, &item.CreatedAt); err != nil {
+				return persistenceError(ctx)
+			}
+			items = append(items, item)
+		}
+		return rows.Err()
+	})
+	if err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 // snapshotPreparationRoutesAndCreateTasks uses only explicit, active fixture
@@ -86,7 +219,7 @@ func (service *Service) AdvancePreparationTask(ctx context.Context, token authen
 		ExpectedVersion int64      `json:"expected_version"`
 		NextState       string     `json:"next_state"`
 	}{key, taskID, expectedVersion, nextState}
-	return service.execute(ctx, token, authorization.PermissionOrdersPreparationWork, "orders.preparation.task.transition", key, intent,
+	return service.executePreparationTask(ctx, token, taskID, authorization.PermissionOrdersPreparationWork, "orders.preparation.task.transition", key, intent,
 		func(ctx context.Context, tx *sql.Tx, actor catalog.ID, at string) (MutationResult, error) {
 			task, accountVersion, total, currency, scale, err := readPreparationTask(ctx, tx, taskID)
 			if err != nil {
@@ -127,6 +260,82 @@ func (service *Service) AdvancePreparationTask(ctx context.Context, token authen
 			}
 			return result, nil
 		})
+}
+
+// executePreparationTask checks current station membership inside the same
+// lease transaction before looking up an idempotency record. Revoked members
+// therefore cannot recover a previously persisted response.
+func (service *Service) executePreparationTask(ctx context.Context, token authentication.SessionToken, taskID catalog.ID, permission authorization.Permission, operation, key string, intent any, apply func(context.Context, *sql.Tx, catalog.ID, string) (MutationResult, error)) (MutationResult, error) {
+	if service == nil || service.lease == nil || service.sessions == nil || ctx == nil {
+		return MutationResult{}, ErrInvalidService
+	}
+	if !validKey(key) || apply == nil {
+		return MutationResult{}, ErrInvalidCommand
+	}
+	hash, err := requestHash(operation, key, intent)
+	if err != nil {
+		return MutationResult{}, ErrInvalidCommand
+	}
+	var result MutationResult
+	err = service.lease.Transaction(ctx, func(tx *sql.Tx) error {
+		authenticated, err := service.sessions.Validate(ctx, tx, token)
+		if err != nil {
+			return err
+		}
+		principal, policy, err := identity.ResolveForInstallation(ctx, tx, authenticated.ActorID, service.lease, nil)
+		if err != nil {
+			return persistenceError(ctx)
+		}
+		if !authorization.Evaluate(policy, &principal, permission).Allowed {
+			return ErrForbidden
+		}
+		actor, err := catalog.ParseID(string(principal.UserID()))
+		if err != nil {
+			return ErrForbidden
+		}
+		var stationID catalog.ID
+		if err := tx.QueryRowContext(ctx, `SELECT station_id FROM order_preparation_tasks WHERE id=?`, taskID).Scan(&stationID); errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		} else if err != nil {
+			return persistenceError(ctx)
+		}
+		if err := authorizePreparationStation(ctx, tx, actor, stationID, permission); err != nil {
+			return err
+		}
+		scope := accountScopePrefix + actor.String()
+		var previous []byte
+		var saved string
+		err = tx.QueryRowContext(ctx, `SELECT request_hash,response_json FROM idempotency_records WHERE scope=? AND idempotency_key=?`, scope, key).Scan(&previous, &saved)
+		if err == nil {
+			if !bytes.Equal(previous, hash[:]) {
+				return ErrIdempotencyConflict
+			}
+			if decodeMutationResult(saved, &result) != nil {
+				return ErrPersistence
+			}
+			return nil
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return persistenceError(ctx)
+		}
+		at := time.Now().UTC().Format(time.RFC3339Nano)
+		result, err = apply(ctx, tx, actor, at)
+		if err != nil {
+			return err
+		}
+		response, err := json.Marshal(result)
+		if err != nil {
+			return ErrPersistence
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO idempotency_records(scope,idempotency_key,request_hash,response_json,created_at) VALUES(?,?,?,?,?)`, scope, key, hash[:], string(response), at); err != nil {
+			return persistenceError(ctx)
+		}
+		return nil
+	})
+	if err != nil {
+		return MutationResult{}, err
+	}
+	return result, nil
 }
 
 type ReconcilePreparationTaskResult struct {
@@ -170,6 +379,15 @@ func (service *Service) ReconcilePreparationTask(ctx context.Context, token auth
 		actor, err := catalog.ParseID(string(principal.UserID()))
 		if err != nil {
 			return ErrForbidden
+		}
+		var stationID catalog.ID
+		if err := tx.QueryRowContext(ctx, `SELECT station_id FROM order_preparation_tasks WHERE id=?`, taskID).Scan(&stationID); errors.Is(err, sql.ErrNoRows) {
+			return ErrNotFound
+		} else if err != nil {
+			return persistenceError(ctx)
+		}
+		if err := authorizePreparationStation(ctx, tx, actor, stationID, authorization.PermissionOrdersPreparationWork); err != nil {
+			return err
 		}
 		var savedHash []byte
 		var saved string

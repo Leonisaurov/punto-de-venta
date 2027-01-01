@@ -144,6 +144,18 @@ type orderMutationRequest struct {
 		LineID              string `json:"line_id"`
 		ExpectedLineVersion string `json:"expected_line_version"`
 	} `json:"lines,omitempty"`
+	StationID           string `json:"station_id,omitempty"`
+	TaskID              string `json:"task_id,omitempty"`
+	ExpectedTaskVersion string `json:"expected_task_version,omitempty"`
+	NextState           string `json:"next_state,omitempty"`
+}
+
+type preparationTaskResponse struct {
+	TaskID      string `json:"task_id"`
+	StationCode string `json:"station_code"`
+	StepCode    string `json:"step_code"`
+	State       string `json:"state"`
+	Version     string `json:"version"`
 }
 
 func NewSyntheticHandler(config SyntheticConfig) (http.Handler, error) {
@@ -179,6 +191,8 @@ func NewSyntheticHandler(config SyntheticConfig) (http.Handler, error) {
 	mux.HandleFunc("GET /api/orders", handler.readOrders)
 	mux.HandleFunc("POST /api/orders/mutations", handler.mutateOrders)
 	mux.HandleFunc("POST /api/orders/reconcile", handler.reconcileOrders)
+	mux.HandleFunc("GET /api/preparation/stations", handler.readPreparationStations)
+	mux.HandleFunc("GET /api/preparation/queue", handler.readPreparationQueue)
 	mux.Handle("GET /", webui.SyntheticHandler())
 	return http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
 		setSyntheticSecurityHeaders(w.Header())
@@ -714,6 +728,16 @@ func (handler *syntheticHandler) mutateOrders(w http.ResponseWriter, request *ht
 		if err == nil {
 			result, err = handler.orders.MoveConfirmedLines(ctx, token, orderservice.MoveConfirmedLinesCommand{Key: input.Key, SourceAccountID: input.AccountID, DestinationAccountID: input.DestinationAccountID, ExpectedSourceVersion: sourceVersion, ExpectedDestinationVersion: destinationVersion, Lines: lines})
 		}
+	case "preparation.task.transition":
+		var version int64
+		version, err = parsePositiveOrderInt(input.ExpectedTaskVersion)
+		if err == nil {
+			var mutation orderservice.MutationResult
+			mutation, err = handler.orders.AdvancePreparationTask(ctx, token, input.Key, input.TaskID, version, input.NextState)
+			if err == nil {
+				result, err = preparationTaskResult(mutation)
+			}
+		}
 	default:
 		http.Error(w, "operación inválida", http.StatusBadRequest)
 		return
@@ -790,12 +814,104 @@ func (handler *syntheticHandler) reconcileOrders(w http.ResponseWriter, request 
 		}
 		confirmedLines = append(confirmedLines, orderservice.ConfirmedLineMove{LineID: item.LineID, ExpectedLineVersion: lineVersion})
 	}
+	if input.Operation == "preparation.task.transition" {
+		taskVersion, parseErr := parsePositiveOrderInt(input.ExpectedTaskVersion)
+		if parseErr != nil {
+			http.Error(w, "versión inválida", http.StatusBadRequest)
+			return
+		}
+		reconciliation, reconcileErr := handler.orders.ReconcilePreparationTask(request.Context(), token, input.Key, input.TaskID, taskVersion, input.NextState)
+		if reconcileErr != nil {
+			handler.writeOrderError(w, request, reconcileErr)
+			return
+		}
+		if !reconciliation.Confirmed {
+			writeOrdersJSON(w, map[string]any{"confirmed": false})
+			return
+		}
+		var saved orderservice.MutationResult
+		if json.Unmarshal(reconciliation.Result, &saved) != nil {
+			handler.writeOrderError(w, request, orderservice.ErrPersistence)
+			return
+		}
+		safe, safeErr := preparationTaskResult(saved)
+		if safeErr != nil {
+			handler.writeOrderError(w, request, safeErr)
+			return
+		}
+		writeOrdersJSON(w, map[string]any{"confirmed": true, "result": safe})
+		return
+	}
 	result, err := handler.orders.ReconcileMutation(request.Context(), token, orderservice.ReconcileCommand{Operation: input.Operation, Key: input.Key, AccountID: input.AccountID, SourceAccountID: input.AccountID, TableID: input.TableID, Modality: input.Modality, Name: input.Name, ExpectedAccountVersion: av, ProductID: input.ProductID, ExpectedProductVersion: pv, Quantity: q, Selections: selections, LineID: input.LineID, ExpectedLineVersion: lv, LineIDs: input.LineIDs, DestinationAccountID: input.DestinationAccountID, ExpectedDestinationVersion: dv, Lines: confirmedLines})
 	if err != nil {
 		handler.writeOrderError(w, request, err)
 		return
 	}
 	writeOrdersJSON(w, result)
+}
+
+func preparationTaskResult(result orderservice.MutationResult) (preparationTaskResponse, error) {
+	if result.PreparationTask == nil {
+		return preparationTaskResponse{}, orderservice.ErrPersistence
+	}
+	task := result.PreparationTask
+	return preparationTaskResponse{TaskID: task.ID.String(), StationCode: task.StationCode, StepCode: task.StepCode, State: task.State, Version: strconv.FormatInt(task.Version, 10)}, nil
+}
+
+func (handler *syntheticHandler) readPreparationStations(w http.ResponseWriter, request *http.Request) {
+	if !emptyRequestBody(request) || request.URL.RawQuery != "" || handler.orders == nil {
+		http.Error(w, "solicitud inválida", http.StatusBadRequest)
+		return
+	}
+	token, ok := readSessionCookie(request)
+	if !ok {
+		handler.writeOrderError(w, request, authentication.ErrSessionInvalid)
+		return
+	}
+	if request.Header.Get("X-CSRF-Token") != "" {
+		expected, err := handler.sessions.SessionCSRFToken(token)
+		if err != nil || !handler.verifyCSRFHeader(request, expected) {
+			handler.writeOrderError(w, request, authentication.ErrSessionInvalid)
+			return
+		}
+	}
+	stations, err := handler.orders.ListPreparationStations(request.Context(), token)
+	if err != nil {
+		handler.writeOrderError(w, request, err)
+		return
+	}
+	writeOrdersJSON(w, map[string]any{"stations": stations})
+}
+
+func (handler *syntheticHandler) readPreparationQueue(w http.ResponseWriter, request *http.Request) {
+	if !emptyRequestBody(request) || handler.orders == nil {
+		http.Error(w, "solicitud inválida", http.StatusBadRequest)
+		return
+	}
+	stationValues := request.URL.Query()["station_id"]
+	if len(stationValues) != 1 || stationValues[0] == "" || len(request.URL.Query()) != 1 {
+		http.Error(w, "solicitud inválida", http.StatusBadRequest)
+		return
+	}
+	stationID := stationValues[0]
+	token, ok := readSessionCookie(request)
+	if !ok {
+		handler.writeOrderError(w, request, authentication.ErrSessionInvalid)
+		return
+	}
+	if request.Header.Get("X-CSRF-Token") != "" {
+		expected, err := handler.sessions.SessionCSRFToken(token)
+		if err != nil || !handler.verifyCSRFHeader(request, expected) {
+			handler.writeOrderError(w, request, authentication.ErrSessionInvalid)
+			return
+		}
+	}
+	tasks, err := handler.orders.ReadPreparationQueue(request.Context(), token, stationID)
+	if err != nil {
+		handler.writeOrderError(w, request, err)
+		return
+	}
+	writeOrdersJSON(w, map[string]any{"tasks": tasks})
 }
 
 func (handler *syntheticHandler) validateOrderCSRF(w http.ResponseWriter, request *http.Request, token authentication.SessionToken) bool {

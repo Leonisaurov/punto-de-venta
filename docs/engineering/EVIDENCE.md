@@ -1005,3 +1005,20 @@ PASS (exit 0)
 ```
 
 The browser code and screenshots are unchanged in this service/storage follow-up; the exact-SHA trusted Firefox workflow still passed its complete HTTPS suite. No UI station controls were started. No real data, physical station/device, production, merge or release was used.
+
+
+## Phase 2C.2 — station-scoped synthetic API (hosted qualification pending)
+
+Worktree base was `0337d85f796d884f8273329b301305876972a2a4` on `codex/phase-1c11a-invitations`; no worktree changes existed before this slice. The implementation adds schema v16, explicit default-deny `orders.preparation.read`, active actor/station membership checks, station discovery and filtered task queue API routes, and redacted task-transition/reconciliation responses. Membership/session/permission validation is performed in the same lease transaction before idempotency lookup. No membership is seeded by migration.
+
+Added encrypted Vault service regressions for read-permission default deny, cross-station guessed queue/task IDs, current membership revocation blocking query/action/replay/reconcile, queue field redaction, and allowed shared-task concurrency. Existing exact replay, terminal state, history, reservation and rollback coverage remains. Historical migration fixtures now remove the v16 table when modeling older schemas; old v7/v8 reconciliation remains tested across the expanded migration chain.
+
+Observed local commands:
+
+```text
+$ GOCACHE=/tmp/pdv-gocache GOPATH=/tmp/pdv-gopath /tmp/go/bin/go test ./...
+PASS: all Go packages (cmd/punto, app, authentication, authorization, catalog, catalogservice, credential, enrollment, httpapi, identity, keycustody, keyenvelope, localtls, money, orderservice, owner, server, storage)
+? internal/backup, internal/webui, tools/ci-synthetic-browser [no test files]
+```
+
+Exact branch SHA, hosted application/race/Firefox and storage/platform results, push status, and final diff check will be recorded after publishing the implementation. **NOT TESTED in this slice:** station UI, browser IndexedDB task intent recovery, client clearing after station/session revocation, trusted Firefox station flow, desktop/compact screenshots, physical device, production station membership, and real kitchen operations.

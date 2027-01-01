@@ -43,9 +43,23 @@ func seedPreparationRoute(ctx context.Context, lease *keycustody.StoreLease, pro
 	return stationID, err
 }
 
+func seedPreparationMembership(ctx context.Context, lease *keycustody.StoreLease, stationID catalog.ID, actor string) error {
+	return lease.Transaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO preparation_station_memberships(station_id,actor_id,active,version,created_at,updated_at) VALUES(?,?,1,1,'fixture','fixture')`, stationID, actor)
+		return err
+	})
+}
+
 func grantPreparationWork(ctx context.Context, lease *keycustody.StoreLease, role string) error {
 	return lease.Transaction(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `INSERT INTO role_permission_grants(role_id,permission_id) VALUES(?,?)`, role, authorization.PermissionOrdersPreparationWork)
+		return err
+	})
+}
+
+func grantPreparationRead(ctx context.Context, lease *keycustody.StoreLease, role string) error {
+	return lease.Transaction(ctx, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO role_permission_grants(role_id,permission_id) VALUES(?,?)`, role, authorization.PermissionOrdersPreparationRead)
 		return err
 	})
 }
@@ -56,7 +70,11 @@ func TestPreparationTaskStrictAcceptanceReplayPermissionAndConcurrentCompletion(
 		if err := grantPreparationWork(ctx, lease, orderTestRoleA); err != nil {
 			return err
 		}
-		if _, err := seedPreparationStation(ctx, lease, "bar"); err != nil {
+		if err := grantPreparationRead(ctx, lease, orderTestRoleA); err != nil {
+			return err
+		}
+		barStationID, err := seedPreparationStation(ctx, lease, "bar")
+		if err != nil {
 			return err
 		}
 		if _, err := seedPreparationStation(ctx, lease, "meseros"); err != nil {
@@ -67,6 +85,9 @@ func TestPreparationTaskStrictAcceptanceReplayPermissionAndConcurrentCompletion(
 		}
 		stationID, err := seedPreparationRoute(ctx, lease, fixture.productID, "kitchen", "shared", "shared")
 		if err != nil {
+			return err
+		}
+		if err := seedPreparationMembership(ctx, lease, stationID, orderTestActorA); err != nil {
 			return err
 		}
 		account, err := service.OpenAccount(ctx, tokenA, "prep-open")
@@ -171,6 +192,27 @@ func TestPreparationTaskStrictAcceptanceReplayPermissionAndConcurrentCompletion(
 		if err := grantPreparationWork(ctx, lease, orderTestRoleB); err != nil {
 			return err
 		}
+		if err := seedPreparationMembership(ctx, lease, barStationID, orderTestActorB); err != nil {
+			return err
+		}
+		if _, err := service.ListPreparationStations(ctx, tokenB); !errors.Is(err, ErrForbidden) {
+			return fmt.Errorf("missing explicit station-read permission=%v", err)
+		}
+		if err := grantPreparationRead(ctx, lease, orderTestRoleB); err != nil {
+			return err
+		}
+		if _, err := service.ReadPreparationQueue(ctx, tokenB, stationID.String()); !errors.Is(err, ErrNotFound) {
+			return fmt.Errorf("cross-station guessed queue=%v", err)
+		}
+		if _, err := service.AdvancePreparationTask(ctx, tokenB, "prep-guessed-task", task.ID.String(), 2, "prepared"); !errors.Is(err, ErrNotFound) {
+			return fmt.Errorf("cross-station guessed task=%v", err)
+		}
+		if _, err := service.ReconcilePreparationTask(ctx, tokenB, "prep-start", task.ID.String(), 1, "in_progress"); !errors.Is(err, ErrNotFound) {
+			return fmt.Errorf("cross-station guessed reconciliation=%v", err)
+		}
+		if err := seedPreparationMembership(ctx, lease, stationID, orderTestActorB); err != nil {
+			return err
+		}
 		if _, err := service.AdvancePreparationTask(ctx, tokenA, "prep-illegal-skip", task.ID.String(), 1, "prepared"); !errors.Is(err, ErrInvalidCommand) {
 			return fmt.Errorf("pending skipped acceptance: %v", err)
 		}
@@ -188,6 +230,44 @@ func TestPreparationTaskStrictAcceptanceReplayPermissionAndConcurrentCompletion(
 		reconciled, err := service.ReconcilePreparationTask(ctx, tokenA, "prep-start", task.ID.String(), 1, "in_progress")
 		if err != nil || !reconciled.Confirmed {
 			return fmt.Errorf("start reconcile=%+v err=%v", reconciled, err)
+		}
+		stations, err := service.ListPreparationStations(ctx, tokenA)
+		if err != nil || len(stations) != 1 || stations[0].ID != stationID {
+			return fmt.Errorf("station list=%+v err=%v", stations, err)
+		}
+		queue, err := service.ReadPreparationQueue(ctx, tokenA, stationID.String())
+		if err != nil || len(queue) != 1 || queue[0].TaskID != task.ID || queue[0].State != "in_progress" || queue[0].Quantity != 1 {
+			return fmt.Errorf("station queue=%+v err=%v", queue, err)
+		}
+		queueJSON, err := json.Marshal(queue[0])
+		if err != nil {
+			return err
+		}
+		for _, forbidden := range [][]byte{[]byte("total_minor"), []byte("currency_code"), []byte("created_by"), []byte("account_id"), []byte("unit_price_minor")} {
+			if bytes.Contains(queueJSON, forbidden) {
+				return fmt.Errorf("kitchen projection included protected field %q", forbidden)
+			}
+		}
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `UPDATE preparation_station_memberships SET active=0,version=version+1,updated_at='revoked' WHERE station_id=? AND actor_id=?`, stationID, orderTestActorA)
+			return err
+		}); err != nil {
+			return err
+		}
+		if _, err := service.ReadPreparationQueue(ctx, tokenA, stationID.String()); !errors.Is(err, ErrNotFound) {
+			return fmt.Errorf("revoked station member queue=%v", err)
+		}
+		if _, err := service.AdvancePreparationTask(ctx, tokenA, "prep-start", task.ID.String(), 1, "in_progress"); !errors.Is(err, ErrNotFound) {
+			return fmt.Errorf("revoked exact replay=%v", err)
+		}
+		if _, err := service.ReconcilePreparationTask(ctx, tokenA, "prep-start", task.ID.String(), 1, "in_progress"); !errors.Is(err, ErrNotFound) {
+			return fmt.Errorf("revoked reconcile=%v", err)
+		}
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `UPDATE preparation_station_memberships SET active=1,version=version+1,updated_at='restored' WHERE station_id=? AND actor_id=?`, stationID, orderTestActorA)
+			return err
+		}); err != nil {
+			return err
 		}
 		absent, err := service.ReconcilePreparationTask(ctx, tokenA, "prep-absent", task.ID.String(), 1, "in_progress")
 		if err != nil || absent.Confirmed {
@@ -284,7 +364,11 @@ func TestPreparedTaskIsTerminalAndExactReplaySurvivesVaultReopenAndMigration(t *
 		if err := grantPreparationWork(ctx, lease, orderTestRoleA); err != nil {
 			return err
 		}
-		if _, err := seedPreparationRoute(ctx, lease, fixture.productID, "kitchen", "shared", "shared"); err != nil {
+		stationID, err := seedPreparationRoute(ctx, lease, fixture.productID, "kitchen", "shared", "shared")
+		if err != nil {
+			return err
+		}
+		if err := seedPreparationMembership(ctx, lease, stationID, orderTestActorA); err != nil {
 			return err
 		}
 		account, err := service.OpenAccount(ctx, tokenA, "terminal-open")
@@ -346,6 +430,9 @@ func TestPreparedTaskIsTerminalAndExactReplaySurvivesVaultReopenAndMigration(t *
 		// Model an existing v14 encrypted vault with completed history but
 		// without the new storage guard. The v14->v15 migration must be additive.
 		return lease.Transaction(ctx, func(tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, `DROP TABLE preparation_station_memberships`); err != nil {
+				return err
+			}
 			if _, err := tx.ExecContext(ctx, `DROP TRIGGER order_preparation_tasks_transition_guard`); err != nil {
 				return err
 			}
@@ -363,6 +450,14 @@ func TestPreparedTaskIsTerminalAndExactReplaySurvivesVaultReopenAndMigration(t *
 	}
 	fixture.vault = reopened
 	if err := reopened.UnlockOwner(context.Background(), orderTestPhrase); err != nil {
+		t.Fatal(err)
+	}
+	if err := reopened.WithStoreLease(context.Background(), func(lease *keycustody.StoreLease) error {
+		return lease.Transaction(context.Background(), func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(context.Background(), `INSERT INTO preparation_station_memberships(station_id,actor_id,active,version,created_at,updated_at) SELECT station_id,?,1,1,'fixture-reopen','fixture-reopen' FROM order_preparation_tasks WHERE id=?`, orderTestActorA, taskID)
+			return err
+		})
+	}); err != nil {
 		t.Fatal(err)
 	}
 	fixture.withServices(t, func(ctx context.Context, lease *keycustody.StoreLease, service *Service, _ *catalogservice.SessionReader, tokenA, _ authentication.SessionToken) error {
@@ -390,7 +485,7 @@ func TestPreparedTaskIsTerminalAndExactReplaySurvivesVaultReopenAndMigration(t *
 				}
 			}
 			var schema int
-			if err := tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&schema); err != nil || schema != 15 {
+			if err := tx.QueryRowContext(ctx, `PRAGMA user_version`).Scan(&schema); err != nil || schema != 16 {
 				return fmt.Errorf("guard migration schema=%d err=%v", schema, err)
 			}
 			return nil
@@ -605,6 +700,7 @@ func TestSchemaV12MigrationDoesNotBackfillPreparationRoundsOrTasks(t *testing.T)
 		}
 		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
 			for _, statement := range []string{
+				`DROP TABLE preparation_station_memberships`,
 				`DROP TABLE order_preparation_task_events`, `DROP TABLE order_preparation_tasks`, `DROP TABLE order_preparation_route_snapshots`,
 				`DROP TABLE product_preparation_routes`, `DROP TABLE preparation_stations`, `DROP TABLE order_preparation_line_snapshots`, `DROP TABLE order_preparation_rounds`,
 				`PRAGMA user_version=12`,
@@ -648,7 +744,7 @@ func TestSchemaV12MigrationDoesNotBackfillPreparationRoundsOrTasks(t *testing.T)
 			if err := tx.QueryRowContext(context.Background(), `SELECT count(*) FROM order_preparation_task_events`).Scan(&events); err != nil {
 				return err
 			}
-			if schema != 15 || confirmations != 1 || rounds != 0 || tasks != 0 || events != 0 {
+			if schema != 16 || confirmations != 1 || rounds != 0 || tasks != 0 || events != 0 {
 				return fmt.Errorf("v12 history migration schema=%d confirmations=%d rounds=%d tasks=%d task-events=%d", schema, confirmations, rounds, tasks, events)
 			}
 			return nil
