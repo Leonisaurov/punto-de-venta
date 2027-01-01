@@ -546,7 +546,7 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 	let joinTarget = joinDestination;
 	const actorLogin = await fixtureLogin(fixture, fixture.credential_id, fixture.password);
 	for (const modality of ["counter", "counter"]) {
-		const changed = await fixtureRequest(fixture, "/api/orders/mutations", { ...actorLogin, method: "POST", body: { operation: "account.modality.set", idempotency_key: `join-target-revision-${modality}`, account_id: joinTarget.id, expected_account_version: joinTarget.version, modality } });
+		const changed = await fixtureRequest(fixture, "/api/orders/mutations", { ...actorLogin, method: "POST", body: { operation: "account.modality.set", idempotency_key: `join-target-revision-${joinTarget.version}`, account_id: joinTarget.id, expected_account_version: joinTarget.version, modality } });
 		assert.equal(changed.status, 200, `compatible target version advance should succeed: ${JSON.stringify(changed.json)}`);
 		joinTarget = changed.json.account;
 	}
