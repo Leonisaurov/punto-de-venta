@@ -55,6 +55,9 @@ func (application *Application) RunBrowserFixture(ctx context.Context, ready fun
 							if command == "seed-confirmed-line-move" {
 								return seedBrowserFixtureConfirmedLineMove(ctx, tx, info.ActorID)
 							}
+							if command == "seed-confirmed-line-target-review" {
+								return seedBrowserFixtureConfirmedLineTargetReview(ctx, tx, info.ActorID)
+							}
 							var result sql.Result
 							var err error
 							switch command {
@@ -87,6 +90,14 @@ func (application *Application) RunBrowserFixture(ctx context.Context, ready fun
 // for the trusted Firefox flow. It is available only in the browserfixture
 // build and does not ship as an HTTP operation or production setup path.
 func seedBrowserFixtureConfirmedLineMove(ctx context.Context, tx *sql.Tx, actorID string) error {
+	return seedBrowserFixtureConfirmedLineAccounts(ctx, tx, actorID, "Movimiento confirmado sintético", 2)
+}
+
+func seedBrowserFixtureConfirmedLineTargetReview(ctx context.Context, tx *sql.Tx, actorID string) error {
+	return seedBrowserFixtureConfirmedLineAccounts(ctx, tx, actorID, "Revisión destino sintética", 3)
+}
+
+func seedBrowserFixtureConfirmedLineAccounts(ctx context.Context, tx *sql.Tx, actorID, productName string, count int) error {
 	var productID catalog.ID
 	var productName, currency string
 	var productVersion int64
@@ -102,7 +113,7 @@ func seedBrowserFixtureConfirmedLineMove(ctx context.Context, tx *sql.Tx, actorI
 		return err
 	}
 	confirmedAt := time.Now().UTC().Format(time.RFC3339Nano)
-	for i := 0; i < 2; i++ {
+	for i := 0; i < count; i++ {
 		accountID, err := catalog.NewID()
 		if err != nil {
 			return err
@@ -116,13 +127,13 @@ func seedBrowserFixtureConfirmedLineMove(ctx context.Context, tx *sql.Tx, actorI
 		if _, err := tx.ExecContext(ctx, `INSERT INTO order_accounts(id,status,version,currency_code,currency_scale,opened_by,opened_at,modality_code,table_id) VALUES(?,'open',2,?,?,?,?,?,NULL)`, accountID, currency, scale, actorID, confirmedAt, "takeaway"); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO order_draft_lines(id,account_id,product_id,product_version,product_name_snapshot,quantity,unit_price_minor,currency_code,currency_scale,line_total_minor,version,created_by,updated_by,created_at,updated_at,applied_options_json) VALUES(?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?)`, lineID, accountID, productID, productVersion, "Movimiento confirmado sintético", quantity, 125, currency, scale, lineTotal, actorID, actorID, confirmedAt, confirmedAt, "[]"); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO order_draft_lines(id,account_id,product_id,product_version,product_name_snapshot,quantity,unit_price_minor,currency_code,currency_scale,line_total_minor,version,created_by,updated_by,created_at,updated_at,applied_options_json) VALUES(?,?,?,?,?,?,?,?,?,?,1,?,?,?,?,?)`, lineID, accountID, productID, productVersion, productName, quantity, 125, currency, scale, lineTotal, actorID, actorID, confirmedAt, confirmedAt, "[]"); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO order_confirmations(account_id,confirmed_by,confirmed_at,account_version,total_minor,currency_code,currency_scale,modality_code) VALUES(?,?,?,2,?,?,?,?)`, accountID, actorID, confirmedAt, lineTotal, currency, scale, "takeaway"); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO order_confirmation_lines(confirmation_account_id,line_id,product_id,product_name_snapshot,quantity,unit_price_minor,line_total_minor,currency_code,currency_scale,applied_options_json) VALUES(?,?,?,?,?,?,?,?,?,?)`, accountID, lineID, productID, "Movimiento confirmado sintético", quantity, 125, lineTotal, currency, scale, "[]"); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO order_confirmation_lines(confirmation_account_id,line_id,product_id,product_name_snapshot,quantity,unit_price_minor,line_total_minor,currency_code,currency_scale,applied_options_json) VALUES(?,?,?,?,?,?,?,?,?,?)`, accountID, lineID, productID, productName, quantity, 125, lineTotal, currency, scale, "[]"); err != nil {
 			return err
 		}
 	}

@@ -561,12 +561,34 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 	}
 	await fixtureLogout(fixture, actorLogin);
 	await workspace.getByRole("button", { name: "Actualizar", exact: true }).click();
-	await workspace.getByText("El destino cambió. Revísalo y vuelve a seleccionarlo antes de integrar.").waitFor();
+	const staleJoinNotice = workspace.getByRole("status").filter({ hasText: "La selección anterior de destino quedó sin confirmar." });
+	await staleJoinNotice.waitFor();
+	assert.match(await staleJoinNotice.innerText(), /versión \d+ y total MXN/);
 	assert.equal(await workspace.getByRole("button", { name: "Integrar cuenta" }).isDisabled(), true, "a destination selection from an older version must not authorize the latest version");
-	await workspace.screenshot({ path: path.join(screenshotDirectory, "orders-stale-join-target-requires-review.png"), fullPage: true });
-	await workspace.getByLabel("Integrar esta cuenta en").selectOption("");
+	let draftJoinPosts = 0;
+	await page.route("**/api/orders/mutations", async route => {
+		if (route.request().postDataJSON().operation === "account.draft.join") draftJoinPosts++;
+		await route.continue();
+	});
+	await workspace.screenshot({ path: path.join(screenshotDirectory, "orders-stale-join-target-desktop.png"), fullPage: true });
+	await page.setViewportSize({ width: 390, height: 844 });
+	assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "stale join review must fit compact Firefox viewport");
+	await workspace.screenshot({ path: path.join(screenshotDirectory, "orders-stale-join-target-compact.png"), fullPage: true });
+	await page.setViewportSize({ width: 1440, height: 900 });
+	await workspace.getByRole("button", { name: "Integrar cuenta" }).click();
+	assert.equal(draftJoinPosts, 0, "stale target cannot POST while review is required");
 	await workspace.getByLabel("Integrar esta cuenta en").selectOption(newAccount.account.id);
 	assert.equal(await workspace.getByRole("button", { name: "Integrar cuenta" }).isDisabled(), false, "explicitly reviewing the current target version should enable join");
+	await workspace.getByRole("button", { name: "Integrar cuenta" }).click();
+	await page.getByText("Cambio guardado.", { exact: true }).waitFor();
+	assert.equal(draftJoinPosts, 1, "explicit re-review sends exactly one join request");
+	await page.unroute("**/api/orders/mutations");
+	const reviewedJoin = await page.evaluate(async () => fetch("/api/orders", { cache: "no-store" }).then(response => response.json()));
+	assert.equal(reviewedJoin.accounts.find(item => item.account.id === joinSource.id), undefined, "joined source is no longer an open account");
+	assert.equal(reviewedJoin.accounts.find(item => item.account.id === joinDestination.id).draft_lines.length, 2);
+	await workspace.getByLabel("Cuenta seleccionada").selectOption(joinDestination.id);
+	await workspace.getByLabel("Modalidad").selectOption("counter");
+	await page.getByText("Cambio guardado.", { exact: true }).waitFor();
 	await workspace.getByLabel("Mesa", { exact: true }).selectOption(table.json.tables.find(item => item.name === "Mesa Firefox").id);
 	await page.getByText("Cambio guardado.", { exact: true }).waitFor();
 	await workspace.getByText(/Mesa Firefox · active · 1 cuentas/).waitFor();
@@ -657,6 +679,66 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 	await confirmedPeerWorkspace.screenshot({ path: path.join(screenshotDirectory, "orders-confirmed-line-move-recovered.png"), fullPage: true });
 	await confirmedPeer.close();
 	console.log("PASS: confirmed-line move committed over trusted HTTPS; peer tab recovered exact pending key read-only, one line assignment changed.");
+
+	// A second same-actor session advances only the selected destination while
+	// the source selection stays current. The browser must require fresh target
+	// review before it emits the confirmed-line move request.
+	fixtureProcess.stdin.write("seed-confirmed-line-target-review\n");
+	let targetReviewFixture;
+	for (let attempt = 0; attempt < 50; attempt++) {
+		targetReviewFixture = await page.evaluate(async () => fetch("/api/orders", { cache: "no-store" }).then(response => response.json()));
+		if (targetReviewFixture.accounts.filter(item => item.confirmed && item.draft_lines.some(line => line.product_name === "Revisión destino sintética")).length === 3) break;
+		await page.waitForTimeout(100);
+	}
+	const targetReviewAccounts = targetReviewFixture.accounts.filter(item => item.confirmed && item.draft_lines.some(line => line.product_name === "Revisión destino sintética"));
+	assert.equal(targetReviewAccounts.length, 3, "three independent confirmed accounts are required for destination revision test");
+	const reviewSource = targetReviewAccounts[0];
+	const reviewDestination = targetReviewAccounts[1];
+	const reviewPeerSource = targetReviewAccounts[2];
+	await workspace.getByRole("button", { name: "Actualizar", exact: true }).click();
+	await workspace.getByLabel("Cuenta seleccionada").selectOption(reviewSource.account.id);
+	await workspace.getByRole("checkbox", { name: /Mover línea confirmada Revisión destino sintética/ }).check();
+	await workspace.getByLabel("Mover líneas confirmadas a").selectOption(reviewDestination.account.id);
+	const reviewSourceVersion = reviewSource.account.version;
+	const destinationAdvanceSession = await fixtureLogin(fixture, fixture.credential_id, fixture.password);
+	const destinationAdvance = await fixtureRequest(fixture, "/api/orders/mutations", { ...destinationAdvanceSession, method: "POST", body: {
+		operation: "account.confirmed_lines.move", idempotency_key: "firefox-confirmed-destination-advance",
+		account_id: reviewPeerSource.account.id, expected_account_version: reviewPeerSource.account.version,
+		destination_account_id: reviewDestination.account.id, expected_destination_version: reviewDestination.account.version,
+		lines: reviewPeerSource.draft_lines.map(line => ({ line_id: line.id, expected_line_version: line.version })),
+	} });
+	assert.equal(destinationAdvance.status, 200, `second session must advance destination version: ${JSON.stringify(destinationAdvance.json)}`);
+	await fixtureLogout(fixture, destinationAdvanceSession);
+	let confirmedTargetMovePosts = 0;
+	await page.route("**/api/orders/mutations", async route => {
+		if (route.request().postDataJSON().operation === "account.confirmed_lines.move") confirmedTargetMovePosts++;
+		await route.continue();
+	});
+	await workspace.getByRole("button", { name: "Actualizar", exact: true }).click();
+	const staleConfirmedNotice = workspace.getByRole("status").filter({ hasText: "La selección anterior de destino quedó sin confirmar." });
+	await staleConfirmedNotice.waitFor();
+	assert.match(await staleConfirmedNotice.innerText(), /versión \d+ y total MXN/);
+	assert.equal(await workspace.getByRole("button", { name: "Mover líneas confirmadas" }).isDisabled(), true);
+	await workspace.screenshot({ path: path.join(screenshotDirectory, "orders-stale-confirmed-target-desktop.png"), fullPage: true });
+	await page.setViewportSize({ width: 390, height: 844 });
+	assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true, "stale confirmed target review must fit compact Firefox viewport");
+	await workspace.screenshot({ path: path.join(screenshotDirectory, "orders-stale-confirmed-target-compact.png"), fullPage: true });
+	await page.setViewportSize({ width: 1440, height: 900 });
+	await workspace.getByRole("button", { name: "Mover líneas confirmadas" }).click();
+	assert.equal(confirmedTargetMovePosts, 0, "stale confirmed destination cannot POST before re-review");
+	await workspace.getByLabel("Mover líneas confirmadas a").selectOption(reviewDestination.account.id);
+	assert.equal(await workspace.getByRole("button", { name: "Mover líneas confirmadas" }).isDisabled(), false, "fresh explicit destination selection enables confirmed-line movement");
+	await workspace.getByRole("button", { name: "Mover líneas confirmadas" }).click();
+	await page.getByText("Cambio guardado.", { exact: true }).waitFor();
+	assert.equal(confirmedTargetMovePosts, 1, "freshly reviewed confirmed destination emits exactly one POST");
+	await page.unroute("**/api/orders/mutations");
+	const reviewedConfirmedState = await page.evaluate(async () => fetch("/api/orders", { cache: "no-store" }).then(response => response.json()));
+	assert.equal(reviewedConfirmedState.accounts.find(item => item.account.id === reviewSource.account.id).account.version, reviewSourceVersion, "the source version remains fixed while the target changes");
+	const reviewedConfirmedDestination = reviewedConfirmedState.accounts.find(item => item.account.id === reviewDestination.account.id);
+	assert.equal(reviewedConfirmedDestination.draft_lines.length, 3, "both independently moved lines appear once at the destination");
+	assert.equal(reviewedConfirmedDestination.total_minor, "750", "confirmed destination total remains exact after two moves");
+	await workspace.screenshot({ path: path.join(screenshotDirectory, "orders-confirmed-target-reviewed-once.png"), fullPage: true });
+	console.log("PASS: two same-actor sessions advanced only the destination; Firefox blocked both stale transfer POSTs until explicit review and sent one request per transfer.");
 
 	await workspace.getByRole("button", { name: "Actualizar", exact: true }).click();
 	const reverseSource = confirmedDestination.account.id;

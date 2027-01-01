@@ -1,6 +1,6 @@
 <script lang="ts">
 	import { onDestroy } from "svelte";
-	import { clearPendingOrder, loadPendingOrder, savePendingOrder, type OrdersClientContext, type PendingOrder } from "./pending-orders";
+	import { clearPendingOrder, loadPendingOrder, markPendingOrderConflict, savePendingOrder, type OrdersClientContext, type PendingOrder } from "./pending-orders";
 
 	import { initialSelections, quoteLine, type OrderProduct as Product, type Selection } from "./order-quote";
 	type Line = { id: string; product_name: string; quantity: string; unit_price_minor: string; line_total_minor: string; version: string; applied_options: { group_name:string; option_name:string; price_delta_minor:string }[] };
@@ -60,8 +60,11 @@
 	let selectedConfirmedLines = $state<{ line_id: string; expected_line_version: string }[]>([]);
 	let confirmedSelectionScope = $state("");
 	let confirmedMoveTargetID = $state("");
+	let confirmedMoveTargetScope = $state("");
+	let staleConfirmedMoveTargetID = $state("");
 	let joinTargetID = $state("");
 	let joinTargetScope = $state("");
+	let staleJoinTargetID = $state("");
 	let message = $state("");
 	let error = $state("");
 	let busy = $state(false);
@@ -79,11 +82,16 @@
 	let selectedJoinTarget = $derived(joinTargets.find(item => item.account.id === joinTargetID));
 	let currentJoinTargetScope = $derived(selectedJoinTarget ? `${selectedJoinTarget.account.id}:${selectedJoinTarget.account.version}` : "");
 	let joinTargetValid = $derived(!!selectedJoinTarget && joinTargetScope === currentJoinTargetScope);
+	let staleJoinTarget = $derived(snapshot.accounts.find(item => item.account.id === staleJoinTargetID));
 	let transferSelectionValid = $derived(!!selectedView && transferSelectionScope === currentTransferScope && selectedTransferLines.length > 0 && selectedTransferLines.every(id => selectedView.draft_lines.some(line => line.id === id)));
 	let currentConfirmedScope = $derived(selectedView?.confirmed ? `${selectedView.account.id}:${selectedView.account.version}` : "");
 	let confirmedMoveTargets = $derived(selectedView?.confirmed
 		? snapshot.accounts.filter(item => item.account.id !== selectedView.account.id && item.account.status === "confirmed" && item.confirmed && item.account.modality === selectedView.account.modality && item.account.currency_code === selectedView.account.currency_code && item.account.currency_scale === selectedView.account.currency_scale && (item.account.table_id ?? "") === (selectedView.account.table_id ?? ""))
 		: []);
+	let selectedConfirmedMoveTarget = $derived(confirmedMoveTargets.find(item => item.account.id === confirmedMoveTargetID));
+	let currentConfirmedMoveTargetScope = $derived(selectedConfirmedMoveTarget ? `${selectedConfirmedMoveTarget.account.id}:${selectedConfirmedMoveTarget.account.version}` : "");
+	let confirmedMoveTargetValid = $derived(!!selectedConfirmedMoveTarget && confirmedMoveTargetScope === currentConfirmedMoveTargetScope);
+	let staleConfirmedMoveTarget = $derived(snapshot.accounts.find(item => item.account.id === staleConfirmedMoveTargetID));
 	let confirmedSelectionValid = $derived(!!selectedView?.confirmed && confirmedSelectionScope === currentConfirmedScope && selectedConfirmedLines.length > 0 && selectedConfirmedLines.every(item => selectedView.draft_lines.some(line => line.id === item.line_id && line.version === item.expected_line_version)));
 	$effect(() => {
 		const scope = currentTransferScope;
@@ -95,8 +103,18 @@
 			selectedConfirmedLines = [];
 			confirmedSelectionScope = currentConfirmedScope;
 		}
-		if (!confirmedMoveTargets.some(item => item.account.id === confirmedMoveTargetID)) confirmedMoveTargetID = "";
-		if (!joinTargets.some(item => item.account.id === joinTargetID)) joinTargetID = "";
+		const confirmedTarget = confirmedMoveTargets.find(item => item.account.id === confirmedMoveTargetID);
+		if (confirmedMoveTargetID && (!confirmedTarget || `${confirmedTarget.account.id}:${confirmedTarget.account.version}` !== confirmedMoveTargetScope)) {
+			staleConfirmedMoveTargetID = confirmedMoveTargetID;
+			confirmedMoveTargetID = "";
+			confirmedMoveTargetScope = "";
+		}
+		const joinTarget = joinTargets.find(item => item.account.id === joinTargetID);
+		if (joinTargetID && (!joinTarget || `${joinTarget.account.id}:${joinTarget.account.version}` !== joinTargetScope)) {
+			staleJoinTargetID = joinTargetID;
+			joinTargetID = "";
+			joinTargetScope = "";
+		}
 	});
 	const esc = (value: string) => encodeURIComponent(value);
 
@@ -143,6 +161,21 @@
 		await load(session);
 	}
 
+	async function discardConflictedPending(): Promise<void> {
+		const session = currentSession();
+		const entry = pending;
+		if (!session || !entry || entry.disposition !== "version_conflict" || !owns(entry, session) || busy) return;
+		busy = true;
+		try {
+			if (await clearPendingOrder(entry)) {
+				pending = null;
+				await readPending(session);
+				error = "La intención rechazada se retiró. Actualiza la cuenta y prepara una operación nueva.";
+			}
+		} catch (cause) { if (stillCurrent(session)) error = cause instanceof Error ? cause.message : "No se pudo retirar la intención rechazada."; }
+		finally { endBusy(); }
+	}
+
 	async function reconcile(entry: PendingOrder, session: Session): Promise<boolean> {
 		if (!stillCurrent(session) || !owns(entry, session)) return false;
 		const response = await fetch("/api/orders/reconcile", { method: "POST", credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(8000), headers: { "Content-Type": "application/json", "X-CSRF-Token": session.csrf }, body: JSON.stringify(entry.body) });
@@ -167,7 +200,12 @@
 				code = payload.code ?? "";
 				rejection = typeof payload.message === "string" ? payload.message : "";
 			} catch { /* retain ambiguity */ }
-			if (["version_conflict", "invalid_command", "invalid_quantity", "not_found", "amount_overflow", "currency_mismatch", "choice_required", "invalid_choice", "already_confirmed", "account_joined", "version_exhausted", "insufficient_stock", "inventory_reserved"].includes(code)) {
+			if (code === "version_conflict") {
+				await markPendingOrderConflict(entry);
+				if (stillCurrent(session)) await readPending(session);
+				throw new Error(rejection || "La versión cambió. La intención original se conserva sin actualizarla; revisa el estado antes de preparar otra.");
+			}
+			if (["invalid_command", "invalid_quantity", "not_found", "amount_overflow", "currency_mismatch", "choice_required", "invalid_choice", "already_confirmed", "account_joined", "version_exhausted", "insufficient_stock", "inventory_reserved"].includes(code)) {
 				await finish(entry, session, "");
 				throw new Error(rejection || "El servidor rechazó este intento. Actualiza y prepara uno nuevo.");
 			}
@@ -217,7 +255,7 @@
 			const entry = await readPending(session);
 			if (!stillCurrent(session)) return;
 			await load(session);
-			if (entry && owns(entry, session) && permits(entry.body.operation) && !await reconcile(entry, session) && retry && stillCurrent(session)) {
+			if (entry && entry.disposition !== "version_conflict" && owns(entry, session) && permits(entry.body.operation) && !await reconcile(entry, session) && retry && stillCurrent(session)) {
 				// Only the explicit recovery action can retry a persisted mutation.
 				await dispatch(entry, session);
 			}
@@ -251,11 +289,16 @@
 	function joinSelected(): void {
 		const target = selectedJoinTarget?.account;
 		if (!selectedView || !target || !joinTargetValid) return;
-		void send("account.draft.join", { account_id: selectedView.account.id, expected_account_version: selectedView.account.version, destination_account_id: target.id, expected_destination_version: target.version });
+		void send("account.draft.join", { account_id: selectedView.account.id, expected_account_version: selectedView.account.version, destination_account_id: target.id, expected_destination_version: joinTargetScope.slice(target.id.length + 1) });
 		joinTargetID = "";
 		joinTargetScope = "";
+		staleJoinTargetID = "";
+		confirmedMoveTargetID = "";
+		confirmedMoveTargetScope = "";
+		staleConfirmedMoveTargetID = "";
 	}
 	function chooseJoinTarget(id: string): void {
+		staleJoinTargetID = "";
 		joinTargetID = id;
 		const target = joinTargets.find(item => item.account.id === id)?.account;
 		joinTargetScope = target ? `${target.id}:${target.version}` : "";
@@ -268,11 +311,18 @@
 			: selectedConfirmedLines.filter(item => item.line_id !== line.id);
 	}
 	function moveConfirmedSelected(): void {
-		const target = confirmedMoveTargets.find(item => item.account.id === confirmedMoveTargetID)?.account;
-		if (!selectedView?.confirmed || !target || !confirmedSelectionValid) return;
-		void send("account.confirmed_lines.move", { account_id: selectedView.account.id, expected_account_version: selectedView.account.version, destination_account_id: target.id, expected_destination_version: target.version, lines: selectedConfirmedLines.map(item => ({ ...item })) });
+		const target = selectedConfirmedMoveTarget?.account;
+		if (!selectedView?.confirmed || !target || !confirmedMoveTargetValid || !confirmedSelectionValid) return;
+		void send("account.confirmed_lines.move", { account_id: selectedView.account.id, expected_account_version: selectedView.account.version, destination_account_id: target.id, expected_destination_version: confirmedMoveTargetScope.slice(target.id.length + 1), lines: selectedConfirmedLines.map(item => ({ ...item })) });
 		selectedConfirmedLines = [];
 		confirmedMoveTargetID = "";
+		confirmedMoveTargetScope = "";
+	}
+	function chooseConfirmedMoveTarget(id: string): void {
+		staleConfirmedMoveTargetID = "";
+		confirmedMoveTargetID = id;
+		const target = confirmedMoveTargets.find(item => item.account.id === id)?.account;
+		confirmedMoveTargetScope = target ? `${target.id}:${target.version}` : "";
 	}
  function addLine(account: Account): void {
   const product=preparedProduct;
@@ -305,6 +355,12 @@
 		storageReady = false;
 		pending = null;
 		blockedIdentity = false;
+		joinTargetID = "";
+		joinTargetScope = "";
+		staleJoinTargetID = "";
+		confirmedMoveTargetID = "";
+		confirmedMoveTargetScope = "";
+		staleConfirmedMoveTargetID = "";
 		if (session) queueMicrotask(() => { if (stillCurrent(session)) void recover(); });
 	});
 
@@ -314,7 +370,7 @@
 	<div class="orders-head"><div><h2 id="orders-title">Cuentas y mesas</h2><p>Pedidos sintéticos · cambios sujetos a versión y permisos vigentes.</p></div><button type="button" class="secondary-button" onclick={() => recover()} disabled={busy || !online}>Actualizar</button></div>
 	{#if !online}<p class="orders-alert" role="status">Sin conexión: las mutaciones están deshabilitadas.</p>{/if}
 	{#if blockedIdentity}<p class="orders-alert" role="alert">Existe una intención pendiente de otra identidad. No se muestra ni reenvía con esta sesión.</p>{/if}
-	{#if pending && !blockedIdentity}<p class="orders-alert" role="status">Hay un cambio pendiente de confirmación. {#if permits(pending.body.operation)}<button type="button" class="secondary-button" onclick={() => recover(true)} disabled={busy || !online}>Recuperar o reintentar</button>{:else}No tienes permiso vigente para recuperarlo. Se conserva sin reenviar.{/if}</p>{/if}
+	{#if pending && !blockedIdentity}<p class="orders-alert" role="status">{#if pending.disposition === "version_conflict"}El servidor rechazó la versión. Se conserva la intención original sin rebasarla ni reenviarla.{:else}Hay un cambio pendiente de confirmación.{/if} {#if pending.disposition === "version_conflict"}<button type="button" class="secondary-button" onclick={discardConflictedPending} disabled={busy || !online}>Retirar intento rechazado</button>{:else if permits(pending.body.operation)}<button type="button" class="secondary-button" onclick={() => recover(true)} disabled={busy || !online}>Recuperar o reintentar</button>{:else}No tienes permiso vigente para recuperarlo. Se conserva sin reenviar.{/if}</p>{/if}
 	{#if error}<p class="orders-alert" role="alert">{error}</p>{/if}{#if message}<p class="orders-success" role="status">{message}</p>{/if}
 	<div class="orders-grid">
 		<section class="orders-card" aria-labelledby="accounts-heading"><h3 id="accounts-heading">Cuentas abiertas</h3>
@@ -323,16 +379,20 @@
 			<button class="primary-button" type="button" onclick={openAccount} disabled={!permits("account.open") || busy || !online || blockedIdentity || !storageReady || !!pending}>Abrir cuenta</button>
 			{#if snapshot.accounts.length === 0}<p>No hay cuentas abiertas.</p>{:else}<label for="account-select">Cuenta seleccionada</label><select id="account-select" value={selected} onchange={(event) => selectAccount(event.currentTarget.value)}>{#each snapshot.accounts as row (row.account.id)}<option value={row.account.id}>Cuenta {row.account.id.slice(0, 8)} · {row.draft_lines.length} líneas</option>{/each}</select>{/if}
 		{#if selectedView}
-				<div class="orders-account"><p><strong>Modalidad:</strong> {selectedView.account.modality} · <strong>Total:</strong> {selectedView.account.currency_code} {minorDecimal(selectedView.total_minor, selectedView.account.currency_scale)}</p>
+				<div class="orders-account"><p><strong>Modalidad:</strong> {modalityName(selectedView.account.modality)} · <strong>Total:</strong> {selectedView.account.currency_code} {minorDecimal(selectedView.total_minor, selectedView.account.currency_scale)}</p>
 					<label for="modality">Modalidad</label><select id="modality" value={selectedView.account.modality} onchange={(event) => setModality(selectedView.account, (event.currentTarget as HTMLSelectElement).value)} disabled={selectedView.confirmed || !permits("account.modality.set") || busy || !online || blockedIdentity || !storageReady || !!pending}><option value="unassigned" disabled>Sin asignar</option><option value="dine_in">En mesa</option><option value="takeaway">Para llevar</option><option value="counter">Mostrador</option><option value="delivery">Entrega</option><option value="preorder">Preorden</option></select>
 					<label for="table-select">Mesa</label><select id="table-select" value={selectedView.account.table_id ?? ""} onchange={(event) => assign(selectedView.account, (event.currentTarget as HTMLSelectElement).value)} disabled={selectedView.confirmed || !permits("account.table.assign") || busy || !online || blockedIdentity || !storageReady || !!pending}><option value="">Sin mesa</option>{#each snapshot.tables.filter((table) => table.status === "active") as table (table.id)}<option value={table.id}>{table.name} · {table.open_accounts} cuentas</option>{/each}</select>
 					<ul class="order-lines">{#each selectedView.draft_lines as line (line.id)}<li><span>{line.quantity} × {line.product_name} · {selectedView.account.currency_code} {minorDecimal(line.line_total_minor, selectedView.account.currency_scale)}{#if line.applied_options?.length}<small class="line-options">{line.applied_options.map(option=>option.option_name).join(" · ")}</small>{/if}</span><button type="button" class="secondary-button" onclick={() => editLine(selectedView.account, line)} disabled={selectedView.confirmed || !permits("order.draft_line.update") || busy || !online || blockedIdentity || !storageReady || !!pending}>Editar cantidad</button>{#if !selectedView.confirmed}<label class="transfer-line-choice"><input type="checkbox" checked={transferSelectionValid && selectedTransferLines.includes(line.id)} onchange={(event) => toggleTransferLine(line.id, event.currentTarget.checked)} disabled={!permits("account.draft.split") || busy || !online || blockedIdentity || !storageReady || !!pending} /> Dividir {line.product_name} · {line.quantity}</label>{:else}<label class="transfer-line-choice"><input type="checkbox" checked={confirmedSelectionValid && selectedConfirmedLines.some(item => item.line_id === line.id)} onchange={(event) => toggleConfirmedLine(line, event.currentTarget.checked)} disabled={!permits("account.confirmed_lines.move") || busy || !online || blockedIdentity || !storageReady || !!pending} /> Mover línea confirmada {line.product_name} · {line.quantity}</label>{/if}</li>{/each}</ul>
 					{#if !selectedView.confirmed && selectedView.draft_lines.length > 0 && permits("account.draft.split")}<button class="secondary-button" type="button" onclick={splitSelected} disabled={!transferSelectionValid || busy || !online || blockedIdentity || !storageReady || !!pending}>Dividir líneas seleccionadas</button>{/if}
 					{#if !selectedView.confirmed && selectedView.draft_lines.length > 0 && permits("account.draft.join")}
-						<label for="join-target">Integrar esta cuenta en</label><select id="join-target" value={joinTargetID} onchange={(event) => chooseJoinTarget(event.currentTarget.value)} disabled={busy || !online || blockedIdentity || !storageReady || !!pending}><option value="">Selecciona otra cuenta compatible</option>{#each joinTargets as candidate (candidate.account.id)}<option value={candidate.account.id}>Cuenta {candidate.account.id.slice(0, 8)} · {minorDecimal(candidate.total_minor, candidate.account.currency_scale)}</option>{/each}</select>{#if joinTargetID && !joinTargetValid}<p role="status">El destino cambió. Revísalo y vuelve a seleccionarlo antes de integrar.</p>{/if}<button class="secondary-button" type="button" onclick={joinSelected} disabled={!joinTargetValid || busy || !online || blockedIdentity || !storageReady || !!pending}>Integrar cuenta</button>
+						<label for="join-target">Integrar esta cuenta en</label><select id="join-target" value={joinTargetID} onchange={(event) => chooseJoinTarget(event.currentTarget.value)} disabled={busy || !online || blockedIdentity || !storageReady || !!pending}><option value="">Selecciona otra cuenta compatible</option>{#each joinTargets as candidate (candidate.account.id)}<option value={candidate.account.id}>Cuenta {candidate.account.id.slice(0, 8)} · versión {candidate.account.version} · {minorDecimal(candidate.total_minor, candidate.account.currency_scale)}</option>{/each}</select>
+						{#if staleJoinTargetID}<p class="orders-alert" role="status">La selección anterior de destino quedó sin confirmar. {#if staleJoinTarget}La cuenta ahora tiene versión {staleJoinTarget.account.version} y total {staleJoinTarget.account.currency_code} {minorDecimal(staleJoinTarget.total_minor, staleJoinTarget.account.currency_scale)}.{:else}La cuenta ya no está disponible.{/if} Selecciona otra vez un destino para revisar estos datos.</p>{/if}
+						<button class="secondary-button" type="button" onclick={joinSelected} disabled={!joinTargetValid || busy || !online || blockedIdentity || !storageReady || !!pending}>Integrar cuenta</button>
 					{/if}
 					{#if selectedView.confirmed && selectedView.draft_lines.length > 0 && permits("account.confirmed_lines.move")}
-						<label for="confirmed-move-target">Mover líneas confirmadas a</label><select id="confirmed-move-target" bind:value={confirmedMoveTargetID} disabled={busy || !online || blockedIdentity || !storageReady || !!pending}><option value="">Selecciona otra cuenta confirmada compatible</option>{#each confirmedMoveTargets as candidate (candidate.account.id)}<option value={candidate.account.id}>Cuenta {candidate.account.id.slice(0, 8)} · {minorDecimal(candidate.total_minor, candidate.account.currency_scale)}</option>{/each}</select><button class="secondary-button" type="button" onclick={moveConfirmedSelected} disabled={!confirmedMoveTargetID || !confirmedSelectionValid || busy || !online || blockedIdentity || !storageReady || !!pending}>Mover líneas confirmadas</button>
+						<label for="confirmed-move-target">Mover líneas confirmadas a</label><select id="confirmed-move-target" value={confirmedMoveTargetID} onchange={(event) => chooseConfirmedMoveTarget(event.currentTarget.value)} disabled={busy || !online || blockedIdentity || !storageReady || !!pending}><option value="">Selecciona otra cuenta confirmada compatible</option>{#each confirmedMoveTargets as candidate (candidate.account.id)}<option value={candidate.account.id}>Cuenta {candidate.account.id.slice(0, 8)} · versión {candidate.account.version} · {minorDecimal(candidate.total_minor, candidate.account.currency_scale)}</option>{/each}</select>
+						{#if staleConfirmedMoveTargetID}<p class="orders-alert" role="status">La selección anterior de destino quedó sin confirmar. {#if staleConfirmedMoveTarget}La cuenta ahora tiene versión {staleConfirmedMoveTarget.account.version} y total {staleConfirmedMoveTarget.account.currency_code} {minorDecimal(staleConfirmedMoveTarget.total_minor, staleConfirmedMoveTarget.account.currency_scale)}.{:else}La cuenta ya no está disponible.{/if} Selecciona otra vez un destino para revisar estos datos.</p>{/if}
+						<button class="secondary-button" type="button" onclick={moveConfirmedSelected} disabled={!confirmedMoveTargetValid || !confirmedSelectionValid || busy || !online || blockedIdentity || !storageReady || !!pending}>Mover líneas confirmadas</button>
 					{/if}
 					{#if !selectedView.confirmed && permissions.includes(draftPermission)}
      <form aria-label="Añadir producto a cuenta" onsubmit={(event) => { event.preventDefault(); addLine(selectedView.account); }}>
@@ -378,4 +438,11 @@
 
 <script module lang="ts">
 	function minorDecimal(value: string, scale: number): string { const digits = value.replace(/^-/, ""); if (scale === 0) return (value.startsWith("-") ? "−" : "") + digits; const padded = digits.padStart(scale + 1, "0"); return `${value.startsWith("-") ? "−" : ""}${padded.slice(0, -scale)}.${scale ? padded.slice(-scale) : ""}`; }
+	function modalityName(value: string): string { return ({ unassigned: "Sin asignar", dine_in: "En mesa", takeaway: "Para llevar", counter: "Mostrador", delivery: "Entrega", preorder: "Preorden" } as Record<string, string>)[value] ?? "Modalidad no disponible"; }
 </script>
+
+<style>
+	.transfer-line-choice { display: inline-flex; align-items: center; gap: 0.55rem; min-height: 2.75rem; padding: 0.25rem 0.5rem; cursor: pointer; }
+	.transfer-line-choice input { width: 1.2rem; height: 1.2rem; margin: 0; }
+	.orders-alert[role="status"] { line-height: 1.5; }
+</style>

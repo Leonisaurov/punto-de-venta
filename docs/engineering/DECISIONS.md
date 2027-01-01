@@ -3,6 +3,7 @@
 - Status: implemented in schema v13; exact SHA and hosted qualification are recorded in `CHECKPOINT.md` and `EVIDENCE.md`. This is a narrow synthetic domain foundation, not a decision that a production kitchen uses this workflow.
 - Contract: one immutable preparation round is created for an account confirmation, with immutable per-line snapshots of product revision/name, quantity, exact integer prices, currency/scale and applied choice labels/prices. Modality and optional table identity are captured on the round. The operation commits with confirmation, any explicit tracked reservations, audit/outbox and the existing idempotency record. Replays do not duplicate snapshots; injected outbox failure rolls them all back.
 - Confirmed-line reassignment preserves original confirmation, reservation and preparation snapshots. The round identifies the original confirmed intent; it does not claim that the later account assignment changed historical preparation.
+- Migration from schema v12 creates empty preparation tables only. Existing confirmations remain unchanged and do not receive retroactive preparation rounds, tasks, or prep outbox events. New confirmation is the only currently implemented round-creation path.
 - Not decided/implemented: station selection, who can accept/complete, mutable prep task status, kitchen queue visibility, cancellation or re-preparation policy, real inventory, payment and delivery. No route or UI is introduced for preparation. Those decisions belong to a separately versioned 2C task lifecycle.
 
 # Decision ledger

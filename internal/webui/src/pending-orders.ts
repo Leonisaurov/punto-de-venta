@@ -1,5 +1,5 @@
 export type OrdersClientContext = { actor_id: string; installation_id: string };
-export type PendingOrder = { actor_id: string; installation_id: string; body: Record<string, unknown> };
+export type PendingOrder = { actor_id: string; installation_id: string; body: Record<string, unknown>; disposition?: "version_conflict" };
 
 const databaseName = "punto-de-venta-synthetic-pending-v1";
 const storeName = "commands";
@@ -67,6 +67,15 @@ export function clearPendingOrder(expected: PendingOrder): Promise<boolean> {
 			current.installation_id !== expected.installation_id ||
 			current.body.idempotency_key !== expected.body.idempotency_key) return false;
 		store.delete("order");
+		return true;
+	});
+}
+
+export function markPendingOrderConflict(expected: PendingOrder): Promise<boolean> {
+	return changePendingOrder((current, store) => {
+		if (!current || current.actor_id !== expected.actor_id || current.installation_id !== expected.installation_id ||
+			current.body.idempotency_key !== expected.body.idempotency_key) return false;
+		store.put({ ...current, disposition: "version_conflict" }, "order");
 		return true;
 	});
 }
