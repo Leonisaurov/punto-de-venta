@@ -1,8 +1,20 @@
 # Phase 2 — synthetic orders and preparation
 
-## Current checkpoint — preparation snapshots and protected confirmed-line assignment
+## Current checkpoint — explicit transfer destination review
 
-Current code SHA `9df3e90fa0051c54382dc68a8f5bf580a0b09456` is pushed to `codex/phase-1c11a-invitations`. Exact SHA [application/race/trusted Firefox run 53081320050](https://github.com/Leonisaurov/punto-de-venta/actions/runs/53081320050) passed 3/3 jobs; [storage/platform run 53081323977](https://github.com/Leonisaurov/punto-de-venta/actions/runs/53081323977) passed 5/5. Public `develop` remains `e4f86fb88534b29c030242f2df8bd95c6237f668`.
+Current code SHA `817936264d1f563bde3aeeb81c1e2ea9977da2bc` is pushed to `codex/phase-1c11a-invitations`. Exact-SHA [application, race and trusted Firefox run 53088306231](https://github.com/Leonisaurov/punto-de-venta/actions/runs/53088306231) passed 3/3 jobs. Exact-SHA [storage/platform run 53088309683](https://github.com/Leonisaurov/punto-de-venta/actions/runs/53088309683) passed 5/5 jobs. `develop` remains `e4f86fb88534b29c030242f2df8bd95c6237f668`.
+
+Firefox verified same-actor concurrent sessions advancing only the transfer destination. Draft join and confirmed-line movement both clear stale target consent and stay disabled until explicit re-selection; before that review, the browser sent zero mutation requests. Each transfer sent exactly one request after re-selection. The confirmed source's version and contents remained unchanged when the other session advanced the target. Destination totals and account versions were checked in the real trusted-HTTPS flow. Keyboard re-selection after the stale option is cleared, desktop layout, compact layout and accessible status are covered. The displayed modality terms are localized.
+
+A version-conflict response keeps the original pending body and key, marks the intent as definitively rejected and does not automatically retry or rebase it. The operator can explicitly remove that rejected pending intent after review. Exact service stale-destination rejection coverage is retained; browser flow qualifies consent invalidation/re-selection.
+
+Real hosted Firefox screenshots are in artifact [phase-2-orders-synthetic-browser-screenshots](https://github.com/Leonisaurov/punto-de-venta/actions/runs/53088306231/artifacts/18380967603), SHA-256 `dfdbcefb6e0738fb7fdda55d109d6f5ad45cca62ecf0f9076f0d5d7e77b8338e`, 5,535,923 bytes, expires 2027-01-02 04:36:05 UTC. Verified archive SHA-256 matches the GitHub artifact digest. The same verified archive was preserved in private Library as `phase-2-orders-synthetic-browser-screenshots-8179362.zip`. It contains the desktop and compact stale-join target captures and the confirmed-target review capture. Captures use the hosted fixture's temporary trusted CA; no physical client was tested.
+
+Only fictional fixtures and synthetic hosted browser flows qualify. Station assignment, mutable preparation tasks, kitchen acceptance/completion, delivery, payment, fiscal behavior, physical stock movement and production remain unimplemented. The next roadmap slice is station assignment and task lifecycle over newly created immutable rounds. Historical schema 12 confirmations do not receive retroactive preparation rounds or tasks.
+
+## Previous checkpoint — preparation snapshots and protected confirmed-line assignment
+
+At the prior checkpoint, code SHA `9df3e90fa0051c54382dc68a8f5bf580a0b09456` was pushed to `codex/phase-1c11a-invitations`. Exact SHA [application/race/trusted Firefox run 53081320050](https://github.com/Leonisaurov/punto-de-venta/actions/runs/53081320050) passed 3/3 jobs; [storage/platform run 53081323977](https://github.com/Leonisaurov/punto-de-venta/actions/runs/53081323977) passed 5/5. Public `develop` remained `e4f86fb88534b29c030242f2df8bd95c6237f668`.
 
 Schema v13 adds an immutable synthetic preparation-round record and per-confirmed-line snapshots. `ConfirmDraft` writes the round, exact line snapshots (product revision/name, quantity, integer price, currency/scale, applied choice labels/prices), confirmation and tracked inventory reservations, and their audit/outbox/idempotency records in one transaction. Exact replay returns the stored result without a second round. The protected confirmed-line assignment route updates both eligible account aggregates atomically, preserves the original preparation snapshot and reservation ownership, and reconciles a lost response with the original key. Exact details and commands are in `EVIDENCE.md`.
 
