@@ -530,10 +530,16 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 	assert.ok(joinSource && joinDestination && joinSource.status === "open" && joinDestination.status === "open");
 	assert.equal(joinSource.table_id ?? "", "", "the synthetic join source must not be table-assigned");
 	assert.equal(joinDestination.table_id ?? "", "", "the synthetic join destination must not be table-assigned");
-	if (joinSource.modality !== joinDestination.modality) {
-		const aligned = await fixtureRequest(fixture, "/api/orders/mutations", { ...await fixtureLogin(fixture, fixture.credential_id, fixture.password), method: "POST", body: { operation: "account.modality.set", idempotency_key: "join-source-align-modal", account_id: joinSource.id, expected_account_version: joinSource.version, modality: joinDestination.modality } });
-		assert.equal(aligned.status, 200, `align synthetic join source: ${JSON.stringify(aligned.json)}`);
+	const joinActorLogin = await fixtureLogin(fixture, fixture.credential_id, fixture.password);
+	for (const account of [joinSource, joinDestination]) {
+		if (account.modality !== "counter") {
+			const aligned = await fixtureRequest(fixture, "/api/orders/mutations", { ...joinActorLogin, method: "POST", body: { operation: "account.modality.set", idempotency_key: `join-align-${account.id}`, account_id: account.id, expected_account_version: account.version, modality: "counter" } });
+			assert.equal(aligned.status, 200, `align synthetic join account: ${JSON.stringify(aligned.json)}`);
+		}
 	}
+	joinSetup = await page.evaluate(async () => fetch("/api/orders", { cache: "no-store" }).then(response => response.json()));
+	joinSource = joinSetup.accounts.find(item => item.account.id === otherAccount.account.id).account;
+	joinDestination = joinSetup.accounts.find(item => item.account.id === newAccount.account.id).account;
 	await workspace.getByRole("button", { name: "Actualizar", exact: true }).click();
 	await workspace.getByText(new RegExp(`Modalidad:\\s*${joinDestination.modality}`)).waitFor();
 	await workspace.getByLabel("Integrar esta cuenta en").selectOption(newAccount.account.id);
