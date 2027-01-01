@@ -427,7 +427,7 @@ A synthetic confirmed-line move must retain its original immutable `order_confir
 - Kitchen projections expose task/station/step, table label when available, modality, product snapshot, quantity, state/version and timestamp; they omit account/operator IDs and every monetary/currency field. Mutation HTTP responses and reconciliation use the same redacted task projection. Audit/outbox and stored idempotency history remain service-internal and unchanged.
 - No role grants or memberships are seeded by migration. The UI/client pending-intent flow, focus/reconnect clearing, station administration, explicit route configuration and real Firefox evidence remain the next slice. The unconfigured legacy fixture route is not a policy exemption.
 
-## DEC-2C.3 — station-only client projection and recovery (candidate; hosted gate pending)
+## DEC-2C.3 — station-only client projection and recovery (implementation; hosted Firefox gate pending)
 
 - The synthetic `/api/session` capability list is independent of catalog access. Station permissions remain explicit and current; the UI may enter the station workspace with no catalog capability and does not load or expose catalog/product prices. Server membership and work permission remain authoritative before queue read, transition, replay or reconciliation.
 - Kitchen modifier labels come from immutable `applied_options_json` on the preparation line snapshot. The projection returns group and option names only; price deltas, option identifiers, account IDs, actor IDs and totals remain excluded.
