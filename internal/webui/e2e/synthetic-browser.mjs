@@ -664,6 +664,9 @@ async function qualifyOrderQuote(fixture) {
  await page.goto(fixture.url,{waitUntil:"networkidle"});
  await page.getByRole("heading",{name:"Catálogo"}).waitFor();
  await page.getByRole("button",{name:"Cuentas y mesas"}).click();
+ const workspace = page.getByRole("region", { name: "Cuentas y mesas" });
+ await workspace.getByRole("button", { name: "Abrir cuenta" }).click();
+ await workspace.getByLabel("Cuenta seleccionada").waitFor({ state: "visible" });
  const a = { cookie: sessionCookieHeader, csrf: currentSession.json.csrf_token };
  try {
   fixtureProcess.stdin.write("seed-paid-default\n");
@@ -677,7 +680,7 @@ async function qualifyOrderQuote(fixture) {
   assert.equal(product.version,"2");
   assert.equal(product.choice_groups[0].options[0].price_delta_minor,"500");
   await page.getByRole("button",{name:"Actualizar catálogo"}).click();
-  const w=page.getByRole("region",{name:"Cuentas y mesas"});
+  const w=workspace;
   await w.getByLabel("Producto",{exact:true}).selectOption(product.id);
   await w.getByLabel("Cantidad",{exact:true}).fill("1");
   const extra=w.getByRole("checkbox",{name:/Leche/});
