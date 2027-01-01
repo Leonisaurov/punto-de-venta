@@ -710,6 +710,8 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 	} });
 	assert.equal(destinationAdvance.status, 200, `second session must advance destination version: ${JSON.stringify(destinationAdvance.json)}`);
 	await fixtureLogout(fixture, destinationAdvanceSession);
+	const afterDestinationAdvance = await page.evaluate(async () => fetch("/api/orders", { cache: "no-store" }).then(response => response.json()));
+	assert.equal(afterDestinationAdvance.accounts.find(item => item.account.id === reviewSource.account.id).account.version, reviewSourceVersion, "the concurrent destination update must leave the source version unchanged");
 	let confirmedTargetMovePosts = 0;
 	await page.route("**/api/orders/mutations", async route => {
 		if (route.request().postDataJSON().operation === "account.confirmed_lines.move") confirmedTargetMovePosts++;
@@ -734,7 +736,7 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 	assert.equal(confirmedTargetMovePosts, 1, "freshly reviewed confirmed destination emits exactly one POST");
 	await page.unroute("**/api/orders/mutations");
 	const reviewedConfirmedState = await page.evaluate(async () => fetch("/api/orders", { cache: "no-store" }).then(response => response.json()));
-	assert.equal(reviewedConfirmedState.accounts.find(item => item.account.id === reviewSource.account.id).account.version, reviewSourceVersion, "the source version remains fixed while the target changes");
+	assert.equal(reviewedConfirmedState.accounts.find(item => item.account.id === reviewSource.account.id).account.version, reviewSourceVersion + 1, "only the accepted transfer advances the source after the concurrent target-only update");
 	const reviewedConfirmedDestination = reviewedConfirmedState.accounts.find(item => item.account.id === reviewDestination.account.id);
 	assert.equal(reviewedConfirmedDestination.draft_lines.length, 3, "both independently moved lines appear once at the destination");
 	assert.equal(reviewedConfirmedDestination.total_minor, "750", "confirmed destination total remains exact after two moves");
