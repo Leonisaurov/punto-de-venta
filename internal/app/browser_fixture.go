@@ -54,6 +54,7 @@ func (application *Application) RunBrowserFixture(ctx context.Context, ready fun
 						}
 						if command == "expire" {
 							elapsed.Add(int64(idle))
+							fixtureAck("fixture:session-expiry-advanced")
 							continue
 						}
 						if command == "seed-preparation-workspace" {
