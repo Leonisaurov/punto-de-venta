@@ -51,7 +51,8 @@
 	let writeBusyOwner = 0;
 	let refreshFlight: Promise<"updated" | "unavailable" | "denied" | "superseded"> | null = null;
 	let refreshTrailing = false;
-	let refreshWaiters: Array<(result: "updated" | "unavailable" | "denied" | "superseded") => void> = [];
+	let refreshTrailingPromise: Promise<"updated" | "unavailable" | "denied" | "superseded"> | null = null;
+	let resolveRefreshTrailing: ((result: "updated" | "unavailable" | "denied" | "superseded") => void) | null = null;
 	let activeReadController: AbortController | null = null;
 	let accessSignature: string | null = null;
 	let mounted = true;
@@ -187,7 +188,8 @@
 	function refresh(): Promise<"updated" | "unavailable" | "denied" | "superseded"> {
 		if (refreshFlight) {
 			refreshTrailing = true;
-			return new Promise(resolve => refreshWaiters.push(resolve));
+			refreshTrailingPromise ??= new Promise(resolve => { resolveRefreshTrailing = resolve; });
+			return refreshTrailingPromise;
 		}
 		const flight = performRefresh();
 		refreshFlight = flight;
@@ -196,20 +198,22 @@
 			if (refreshFlight !== flight) return;
 			refreshFlight = null;
 			refreshActive = false;
-			const waiters = refreshWaiters;
-			refreshWaiters = [];
+			const resolveTrailing = resolveRefreshTrailing;
+			refreshTrailingPromise = null;
+			resolveRefreshTrailing = null;
 			const shouldRunTrailing = refreshTrailing && result !== "denied" && mounted && !!currentSession() && authorizedToRead;
 			refreshTrailing = false;
-			if (shouldRunTrailing) void refresh().then(nextResult => waiters.forEach(resolve => resolve(nextResult)));
-			else waiters.forEach(resolve => resolve(result));
+			if (shouldRunTrailing && resolveTrailing) void refresh().then(resolveTrailing);
+			else resolveTrailing?.(result);
 		}, () => {
 			if (refreshFlight !== flight) return;
 			refreshFlight = null;
 			refreshActive = false;
 			refreshTrailing = false;
-			const waiters = refreshWaiters;
-			refreshWaiters = [];
-			waiters.forEach(resolve => resolve("unavailable"));
+			const resolveTrailing = resolveRefreshTrailing;
+			refreshTrailingPromise = null;
+			resolveRefreshTrailing = null;
+			resolveTrailing?.("unavailable");
 		});
 		return flight;
 	}
