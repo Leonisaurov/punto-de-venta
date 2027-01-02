@@ -27,8 +27,8 @@ async function pendingPreparation(page, taskID) {
 function samePending(actual, expected, message) {
  assert.ok(actual,message);assert.equal(actual.actor_id,expected.actor_id,message);assert.equal(actual.installation_id,expected.installation_id,message);assert.deepEqual(actual.body,expected.body,message);
 }
-async function taskState(fixture, stationID, session, taskID) {
- const response=await request(fixture,`/api/preparation/queue?station_id=${encodeURIComponent(stationID)}`,session);assert.equal(response.status,200);
+async function taskState(fixture, stationID, session, taskID, lane="active") {
+ const response=await request(fixture,`/api/preparation/queue?station_id=${encodeURIComponent(stationID)}&lane=${encodeURIComponent(lane)}`,session);assert.equal(response.status,200);
  return JSON.parse(response.body).tasks.find(task=>task.task_id===taskID)??null;
 }
 try {
@@ -184,7 +184,7 @@ try {
 	await page.locator(`.prep-card[data-task-id="${offscreenTask.task_id}"]`).getByRole("button",{name:"Marcar preparada"}).click();await pageTaskCommit;
 	await page.getByRole("alert").getByText("El cambio se guardó, pero no pudimos actualizar el tablero. Actualiza el tablero para ver los datos.").waitFor();
 	assert.equal(pageTaskPostCount,1,"confirmed action is sent once even when the following queue read fails");assert.equal(await page.locator(".prep-notice").count(),0,"queue failure must not announce a successful refresh");assert.equal(await pendingPreparation(page,offscreenTask.task_id),null,"confirmed action clears only its exact pending intent");
-	assert.deepEqual(await taskState(fixture,cocina.id,owner,offscreenTask.task_id),{...offscreenTask,state:"prepared",version:"3"},"the service committed the one transition despite a transient read failure");
+	assert.deepEqual(await taskState(fixture,cocina.id,owner,offscreenTask.task_id,"prepared"),{...offscreenTask,state:"prepared",version:"3"},"the service committed the one transition despite a transient read failure");
 	await page.screenshot({path:path.join(screenshots,"preparation-station-refresh-recovery-desktop.png"),fullPage:true});
 	await page.getByRole("button",{name:"Actualizar tablero"}).click();await page.locator(`.prep-card[data-task-id="${offscreenTask.task_id}"]`).getByText("Preparada · tarea cerrada").waitFor();
 	await page.screenshot({path:path.join(screenshots,"preparation-station-refresh-recovered-desktop.png"),fullPage:true});
