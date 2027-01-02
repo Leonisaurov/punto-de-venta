@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"database/sql"
+	"fmt"
 	"io"
 	"os"
 	"strings"
@@ -107,6 +108,53 @@ func (application *Application) RunBrowserFixture(ctx context.Context, ready fun
 								return
 							}
 							fixtureAck("fixture:preparation-order-confirmed")
+							continue
+						}
+						if command == "seed-preparation-pagination" {
+							var loginErr error
+							preparationProducerToken, loginErr = sessions.Login(ctx, credential.CredentialID(info.CredentialID), ownerPassword, authentication.SessionOptions{AbsoluteLifetime: 8 * time.Hour, InactivityLifetime: 30 * time.Minute})
+							if loginErr != nil {
+								fixtureAck("fixture:preparation-pagination-login-failed")
+								return
+							}
+							var productID string
+							var productVersion int64
+							if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+								return tx.QueryRowContext(ctx, `SELECT id,version FROM products WHERE is_active=1 ORDER BY name,id LIMIT 1`).Scan(&productID, &productVersion)
+							}); err != nil {
+								fixtureAck("fixture:preparation-pagination-product-failed")
+								return
+							}
+							for i := 0; i < 51; i++ {
+								suffix := fmt.Sprintf("%02d", i)
+								key := "browser-preparation-page-" + suffix
+								account, err := orders.OpenAccount(ctx, preparationProducerToken, key+"-open")
+								if err == nil {
+									var changed orderservice.MutationResult
+									changed, err = orders.SetAccountModality(ctx, preparationProducerToken, orderservice.SetAccountModalityCommand{Key: key + "-mode", AccountID: account.ID.String(), ExpectedAccountVersion: 1, Modality: orderservice.ModalityDineIn})
+									if err == nil {
+										var added orderservice.MutationResult
+										added, err = orders.AddDraftLine(ctx, preparationProducerToken, orderservice.AddDraftLineCommand{Key: key + "-line", AccountID: account.ID.String(), ExpectedAccountVersion: changed.AccountVersion, ProductID: productID, ExpectedProductVersion: productVersion, Quantity: 1})
+										if err == nil {
+											err = orders.ConfirmDraft(ctx, preparationProducerToken, account.ID.String(), added.AccountVersion, key+"-confirm")
+										}
+										if err == nil {
+											var taskID string
+											err = lease.Transaction(ctx, func(tx *sql.Tx) error {
+												return tx.QueryRowContext(ctx, `SELECT id FROM order_preparation_tasks WHERE line_id=?`, added.Line.ID).Scan(&taskID)
+											})
+											if err == nil {
+												_, err = orders.AdvancePreparationTask(ctx, preparationProducerToken, key+"-start", taskID, 1, "in_progress")
+											}
+										}
+									}
+								}
+								if err != nil {
+									fixtureAck("fixture:preparation-pagination-seed-failed: " + err.Error())
+									return
+								}
+							}
+							fixtureAck("fixture:preparation-pagination-seeded")
 							continue
 						}
 						if command == "revoke-station-only-preparation-read" {

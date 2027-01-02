@@ -10,10 +10,20 @@
 		task_id: string; station_code: string; step_code: string; table?: string; modality: string;
 		product: string; options: Array<{group_name:string;option_name:string}>; quantity: string; state: "pending" | "in_progress" | "prepared"; version: string; created_at: string;
 	};
+	type QueueLane = "active" | "pending" | "in_progress" | "prepared";
+	type QueuePage = { tasks: Task[]; lane: QueueLane; total_count: string; pending_count: string; in_progress_count: string; prepared_count: string; page_size: number; has_more: boolean; next_cursor?: string };
 	let { csrf, context, permissions, online }: { csrf: string; context: OrdersClientContext | null; permissions: string[]; online: boolean } = $props();
 	let stations = $state<Station[]>([]);
 	let selectedStation = $state("");
 	let tasks = $state<Task[]>([]);
+	let queueLane = $state<QueueLane>("active");
+	let queueCursor = $state("");
+	let queueNextCursor = $state("");
+	let previousCursors = $state<string[]>([]);
+	let queueCounts = $state({ pending: "0", in_progress: "0", prepared: "0" });
+	let queueTotal = $state("0");
+	let queueHasMore = $state(false);
+	const queueLanes: QueueLane[] = ["active", "pending", "in_progress", "prepared"];
 	let busy = $state(false);
 	let ready = $state(false);
 	let networkAvailable = $state(typeof navigator === "undefined" || navigator.onLine);
@@ -48,6 +58,12 @@
 		tasks = [];
 		pendingByTask = {};
 		pendingOtherByTask = {};
+		queueCursor = "";
+		queueNextCursor = "";
+		previousCursors = [];
+		queueCounts = { pending: "0", in_progress: "0", prepared: "0" };
+		queueTotal = "0";
+		queueHasMore = false;
 		ready = false;
 	}
 	function clearProtected(): void {
@@ -63,7 +79,8 @@
 			: "Ya no puedes acceder a esta estación. Se ocultaron sus datos; comprueba tu acceso antes de continuar.";
 	}
 	function isAccessDenied(status: number): boolean { return status === 401 || status === 403 || status === 404; }
-	const conflictMessage = "La tarea se actualizó en otro dispositivo. Revisa los datos y vuelve a intentarlo.";
+	function laneCount(lane: QueueLane): string { return lane === "active" ? String(Number(queueCounts.pending) + Number(queueCounts.in_progress)) : queueCounts[lane]; }
+	function laneLabel(lane: QueueLane): string { return ({ active: "Activas", pending: "Pendientes", in_progress: "En preparación", prepared: "Preparadas" } as const)[lane]; }
 
 	function validStations(value: unknown): value is { stations: Station[] } {
 		return isRecord(value) && Array.isArray(value.stations) && value.stations.every(item => isRecord(item) && typeof item.id === "string" && typeof item.code === "string" && typeof item.name === "string");
@@ -75,6 +92,14 @@
 			typeof item.product === "string" && Array.isArray(item.options) && item.options.every(option => isRecord(option) && typeof option.group_name === "string" && typeof option.option_name === "string") && typeof item.quantity === "string" && /^(0|[1-9][0-9]*)$/.test(item.quantity) &&
 			(item.state === "pending" || item.state === "in_progress" || item.state === "prepared") &&
 			typeof item.version === "string" && /^(0|[1-9][0-9]*)$/.test(item.version) && typeof item.created_at === "string" && Number.isFinite(Date.parse(item.created_at)));
+	}
+	function validQueuePage(value: unknown, lane: QueueLane): value is QueuePage {
+		if (!isRecord(value) || !validTasks(value) || value.tasks.length > 50) return false;
+		const page = value as unknown as QueuePage;
+		return page.lane === lane && typeof page.total_count === "string" && /^(0|[1-9][0-9]*)$/.test(page.total_count) &&
+			typeof page.pending_count === "string" && /^(0|[1-9][0-9]*)$/.test(page.pending_count) && typeof page.in_progress_count === "string" && /^(0|[1-9][0-9]*)$/.test(page.in_progress_count) &&
+			typeof page.prepared_count === "string" && /^(0|[1-9][0-9]*)$/.test(page.prepared_count) && Number.isInteger(page.page_size) && page.page_size === 50 && typeof page.has_more === "boolean" &&
+			(!page.has_more || (typeof page.next_cursor === "string" && page.next_cursor.length > 0));
 	}
 	function isRecord(value: unknown): value is Record<string, unknown> { return !!value && typeof value === "object" && !Array.isArray(value); }
 
@@ -94,12 +119,12 @@
 		pendingOtherByTask = other;
 	}
 
-	async function refresh(): Promise<void> {
+	async function refresh(): Promise<"updated" | "unavailable" | "denied" | "superseded"> {
 		const session = currentSession();
 		if (!session || !authorizedToRead) {
 			clearProtected();
 			if (online && networkAvailable && !authorizedToRead) error = "No tienes permiso vigente para consultar una estación.";
-			return;
+			return "denied";
 		}
 		const sequence = ++requestSequence;
 		busyOwner = sequence;
@@ -109,43 +134,80 @@
 		notice = "";
 		try {
 			const response = await fetch("/api/preparation/stations", { credentials: "same-origin", cache: "no-store", headers: { "X-CSRF-Token": session.csrf }, signal: AbortSignal.timeout(8000) });
-			if (!stillCurrent(session, sequence)) return;
-			if (isAccessDenied(response.status)) { denyCurrentAccess(response.status); return; }
+			if (!stillCurrent(session, sequence)) return "superseded";
+			if (isAccessDenied(response.status)) { denyCurrentAccess(response.status); return "denied"; }
 			if (!response.ok) throw new Error("No se pudo actualizar el tablero. Comprueba la conexión e inténtalo de nuevo.");
 			const payload: unknown = await response.json();
-			if (!stillCurrent(session, sequence)) return;
+			if (!stillCurrent(session, sequence)) return "superseded";
 			if (!validStations(payload)) throw new Error("La lista de estaciones no es válida.");
 			stations = payload.stations;
 			stationListReady = true;
-			if (!stations.some(station => station.id === selectedStation)) selectedStation = stations[0]?.id ?? "";
-			if (!selectedStation) { tasks = []; ready = true; return; }
-			await loadQueue(session, sequence, selectedStation);
-			if (!stillCurrent(session, sequence)) return;
+			if (!stations.some(station => station.id === selectedStation)) {
+				selectedStation = stations[0]?.id ?? "";
+				queueCursor = "";
+				previousCursors = [];
+			}
+			if (!selectedStation) { tasks = []; ready = true; return "updated"; }
+			const queueResult = await loadQueue(session, sequence, selectedStation, queueLane, queueCursor);
+			if (queueResult !== "updated") return queueResult;
+			if (!stillCurrent(session, sequence)) return "superseded";
 			await readPending(session, tasks, sequence);
+			return stillCurrent(session, sequence) ? "updated" : "superseded";
 		} catch (cause) {
-			if (stillCurrent(session, sequence)) {
+			const current = stillCurrent(session, sequence);
+			if (current) {
 				if (stationListReady) clearQueuePreservingStation(); else clearProtected();
 				error = cause instanceof Error ? cause.message : "No se pudo consultar la estación. El tablero se ocultó.";
 			}
+			return current ? "unavailable" : "superseded";
 		} finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; } }
 	}
 
-	async function loadQueue(session: Session, sequence: number, stationID: string): Promise<void> {
-		const response = await fetch(`/api/preparation/queue?station_id=${encodeURIComponent(stationID)}`, { credentials: "same-origin", cache: "no-store", headers: { "X-CSRF-Token": session.csrf }, signal: AbortSignal.timeout(8000) });
-		if (!stillCurrent(session, sequence)) return;
-		if (isAccessDenied(response.status)) { denyCurrentAccess(response.status); return; }
+	async function loadQueue(session: Session, sequence: number, stationID: string, lane: QueueLane, cursor: string): Promise<"updated" | "denied" | "superseded"> {
+		const params = new URLSearchParams({ station_id: stationID, lane });
+		if (cursor) params.set("cursor", cursor);
+		const response = await fetch(`/api/preparation/queue?${params}`, { credentials: "same-origin", cache: "no-store", headers: { "X-CSRF-Token": session.csrf }, signal: AbortSignal.timeout(8000) });
+		if (!stillCurrent(session, sequence)) return "superseded";
+		if (isAccessDenied(response.status)) { denyCurrentAccess(response.status); return "denied"; }
 		if (!response.ok) throw new Error("No se pudo cargar la cola. Comprueba la conexión e inténtalo de nuevo.");
 		const payload: unknown = await response.json();
-		if (!stillCurrent(session, sequence)) return;
-		if (!validTasks(payload)) throw new Error("La cola de tareas no es válida.");
+		if (!stillCurrent(session, sequence)) return "superseded";
+		if (!validQueuePage(payload, lane)) throw new Error("La cola de tareas no es válida.");
 		tasks = payload.tasks;
+		queueCounts = { pending: payload.pending_count, in_progress: payload.in_progress_count, prepared: payload.prepared_count };
+		queueTotal = payload.total_count;
+		queueHasMore = payload.has_more;
+		queueNextCursor = payload.next_cursor ?? "";
 		ready = true;
+		return "updated";
 	}
 
 	async function chooseStation(event: Event): Promise<void> {
 		const next = (event.currentTarget as HTMLSelectElement).value;
 		if (!stations.some(station => station.id === next)) return;
 		selectedStation = next;
+		tasks = [];
+		queueCursor = "";
+		queueNextCursor = "";
+		previousCursors = [];
+		ready = false;
+		const session = currentSession();
+		if (!session) return;
+		const sequence = ++requestSequence;
+		busy = true;
+		busyOwner = sequence;
+		error = "";
+		try { const result = await loadQueue(session, sequence, next, queueLane, ""); if (result !== "updated" || !stillCurrent(session, sequence)) return; await readPending(session, tasks, sequence); }
+		catch (cause) { if (stillCurrent(session, sequence)) { clearQueuePreservingStation(); error = cause instanceof Error ? cause.message : "No se pudo consultar la estación."; } }
+		finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; } }
+	}
+
+	async function chooseLane(next: QueueLane): Promise<void> {
+		if (next === queueLane || busy || !activeStation) return;
+		queueLane = next;
+		queueCursor = "";
+		queueNextCursor = "";
+		previousCursors = [];
 		tasks = [];
 		ready = false;
 		const session = currentSession();
@@ -154,9 +216,36 @@
 		busy = true;
 		busyOwner = sequence;
 		error = "";
-		try { await loadQueue(session, sequence, next); if (!stillCurrent(session, sequence)) return; await readPending(session, tasks, sequence); }
-		catch (cause) { if (stillCurrent(session, sequence)) { clearQueuePreservingStation(); error = cause instanceof Error ? cause.message : "No se pudo consultar la estación."; } }
+		try { const result = await loadQueue(session, sequence, selectedStation, next, ""); if (result === "updated" && stillCurrent(session, sequence)) await readPending(session, tasks, sequence); }
+		catch (cause) { if (stillCurrent(session, sequence)) { clearQueuePreservingStation(); error = cause instanceof Error ? cause.message : "No se pudo cargar la lista."; } }
 		finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; } }
+	}
+
+	async function movePage(direction: "next" | "previous"): Promise<void> {
+		if (busy || !activeStation || (direction === "next" && !queueHasMore) || (direction === "previous" && previousCursors.length === 0)) return;
+		const nextCursor = direction === "next" ? queueNextCursor : previousCursors[previousCursors.length - 1] ?? "";
+		if (direction === "next") previousCursors = [...previousCursors, queueCursor];
+		else previousCursors = previousCursors.slice(0, -1);
+		queueCursor = nextCursor;
+		tasks = [];
+		ready = false;
+		const session = currentSession();
+		if (!session) return;
+		const sequence = ++requestSequence;
+		busy = true;
+		busyOwner = sequence;
+		try { const result = await loadQueue(session, sequence, selectedStation, queueLane, nextCursor); if (result === "updated" && stillCurrent(session, sequence)) await readPending(session, tasks, sequence); }
+		catch (cause) { if (stillCurrent(session, sequence)) { clearQueuePreservingStation(); error = cause instanceof Error ? cause.message : "No se pudo abrir la página."; } }
+		finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; } }
+	}
+
+	function afterConfirmedChange(result: "updated" | "unavailable" | "denied" | "superseded", successText: string): void {
+		if (result === "updated") notice = successText;
+		else if (result === "unavailable") { notice = ""; error = "El cambio se guardó, pero no pudimos actualizar el tablero. Actualiza el tablero para ver los datos."; }
+	}
+	function laneForIntent(entry: PendingOrder): QueueLane | null {
+		const state = entry.body.next_state;
+		return state === "pending" || state === "in_progress" || state === "prepared" ? state : null;
 	}
 
 	async function transition(task: Task, nextState: "in_progress" | "prepared"): Promise<void> {
@@ -184,7 +273,6 @@
 			if (response.status === 409) {
 				await markPendingPreparationConflict(task.task_id, entry);
 				await refresh();
-				if (stations.length > 0) notice = conflictMessage;
 				return;
 			}
 			if (isAccessDenied(response.status)) { denyCurrentAccess(response.status); return; }
@@ -195,8 +283,11 @@
 			if (!stillCurrent(session, sequence)) return;
 			await clearPendingPreparation(task.task_id, entry);
 			const remaining = { ...pendingByTask }; delete remaining[task.task_id]; pendingByTask = remaining;
-			await refresh();
-			if (stations.length > 0) notice = nextState === "in_progress" ? "La tarea quedó en preparación." : "La tarea quedó preparada.";
+			queueLane = nextState;
+			queueCursor = "";
+			previousCursors = [];
+			const result = await refresh();
+			afterConfirmedChange(result, nextState === "in_progress" ? "La tarea pasó a preparación." : "La tarea quedó preparada.");
 		} catch (cause) { if (stillCurrent(session, sequence)) error = cause instanceof Error ? cause.message : "Resultado incierto; no se reintentó."; }
 		finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; } }
 	}
@@ -221,8 +312,10 @@
 			await clearPendingPreparation(taskID, entry);
 			if (!stillCurrent(session, sequence)) return;
 			const remaining = { ...pendingByTask }; delete remaining[taskID]; pendingByTask = remaining;
-			await refresh();
-			if (stations.length > 0) notice = "El cambio se guardó y la cola se actualizó.";
+			const committedLane = laneForIntent(entry);
+			if (committedLane) { queueLane = committedLane; queueCursor = ""; previousCursors = []; }
+			const result = await refresh();
+			afterConfirmedChange(result, "El cambio se guardó.");
 		} catch (cause) { if (stillCurrent(session, sequence)) error = cause instanceof Error ? cause.message : "No se pudo reconciliar."; }
 		finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; } }
 	}
@@ -239,7 +332,6 @@
 			if (response.status === 409) {
 				await markPendingPreparationConflict(taskID, entry);
 				await refresh();
-				if (stations.length > 0) notice = conflictMessage;
 				return;
 			}
 			if (isAccessDenied(response.status)) { denyCurrentAccess(response.status); return; }
@@ -248,8 +340,10 @@
 			if (!stillCurrent(session, sequence)) return;
 			await clearPendingPreparation(taskID, entry);
 			const remaining = { ...pendingByTask }; delete remaining[taskID]; pendingByTask = remaining;
-			await refresh();
-			if (stations.length > 0) notice = "El cambio se guardó y la cola se actualizó.";
+			const committedLane = laneForIntent(entry);
+			if (committedLane) { queueLane = committedLane; queueCursor = ""; previousCursors = []; }
+			const result = await refresh();
+			afterConfirmedChange(result, "El cambio se guardó.");
 		} catch (cause) { if (stillCurrent(session, sequence)) error = cause instanceof Error ? cause.message : "No se pudo recuperar la intención."; }
 		finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; } }
 	}
@@ -264,8 +358,8 @@
 		try {
 			if (await clearPendingPreparation(taskID, entry) && stillCurrent(session, sequence)) {
 				const remaining = { ...pendingByTask }; delete remaining[taskID]; pendingByTask = remaining;
-				await refresh();
-				if (stations.length > 0) notice = "La cola está actualizada. Revisa la tarea antes de continuar.";
+				const result = await refresh();
+				if (result === "updated") notice = "Revisa la tarea actual antes de continuar.";
 			}
 		} catch { if (stillCurrent(session, sequence)) error = "No se pudo retirar el conflicto."; }
 		finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; } }
@@ -310,7 +404,7 @@
 
 <section class="prep-workspace" aria-labelledby="prep-title">
 	<header class="prep-header">
-		<div><h2 id="prep-title">Estación de preparación</h2><p>Tareas de preparación de esta estación</p></div>
+		<div><h2 id="prep-title">Tareas de preparación</h2><p>Trabajo de la estación seleccionada</p></div>
 		<button type="button" class="prep-button secondary" onclick={() => void refresh()} disabled={busy || !online || !networkAvailable || !authorizedToRead}>Actualizar tablero</button>
 	</header>
 
@@ -328,9 +422,15 @@
 				{#each stations as station (station.id)}<option value={station.id}>{station.name}</option>{/each}
 			</select>
 		</div>
+		<nav class="prep-lanes" aria-label="Filtrar tareas por estado">
+			{#each queueLanes as lane (lane)}
+				<button type="button" class="prep-lane" aria-pressed={queueLane === lane} onclick={() => void chooseLane(lane)} disabled={busy || !online || !networkAvailable}>{laneLabel(lane)} <span>{laneCount(lane)}</span></button>
+			{/each}
+		</nav>
 		{#if busy && !ready}<p class="prep-empty" aria-live="polite">Actualizando estación…</p>
-		{:else if tasks.length === 0}<p class="prep-empty">No hay tareas en esta estación.</p>
+		{:else if tasks.length === 0}<p class="prep-empty">No hay tareas en esta lista.</p>
 		{:else}
+			<p class="prep-page-summary" aria-live="polite">Página {previousCursors.length + 1} · {tasks.length} de {queueTotal} tareas {queueLane === "active" ? "activas" : laneLabel(queueLane).toLowerCase()}</p>
 			<ul class="prep-list" aria-label="Tareas de la estación">
 				{#each tasks as task (task.task_id)}
 					<li class="prep-card" data-task-id={task.task_id} data-task-version={task.version}>
@@ -339,10 +439,10 @@
 						{#if task.options.length}<p class="prep-detail"><strong>Opciones:</strong> {task.options.map(option => `${option.group_name}: ${option.option_name}`).join(" · ")}</p>{/if}
 						<p class="prep-detail"><strong>Modalidad:</strong> {modalityLabel(task.modality)}{#if task.table} · <strong>Mesa:</strong> {task.table}{/if}</p>
 						<p class="prep-time">Registrada {createdLabel(task.created_at)}</p>
-						{#if taskIntentOther(task.task_id)}
+			{#if taskIntentOther(task.task_id)}
 							<p class="prep-alert" role="status">Esta tarea tiene una intención de otra identidad; sus datos se mantienen ocultos.</p>
 						{:else if taskIntent(task.task_id)}
-				<div class="prep-pending" role="status"><p>{taskIntent(task.task_id)?.disposition === "version_conflict" ? "La tarea se actualizó en otro dispositivo. Este cambio no se aplicó. Actualiza la cola antes de intentarlo otra vez." : "No pudimos confirmar si el cambio se guardó. Consulta el resultado antes de volver a intentarlo."}</p>
+						<div class="prep-pending" role="status"><p>{taskIntent(task.task_id)?.disposition === "version_conflict" ? "La tarea se actualizó en otro dispositivo. Este cambio no se aplicó. Revisa la tarea antes de elegir otra acción." : "No pudimos confirmar si el cambio se guardó. Consulta el resultado antes de volver a intentarlo."}</p>
 								<div class="prep-actions">
 						{#if taskIntent(task.task_id)?.disposition === "version_conflict"}
 										<button type="button" class="prep-button secondary" onclick={() => void discardConflict(task.task_id)} disabled={busy}>Revisar tarea actualizada</button>
@@ -363,16 +463,23 @@
 				{/each}
 			</ul>
 		{/if}
+		{#if ready}
+			<div class="prep-pagination" aria-label="Páginas de tareas">
+				<button type="button" class="prep-button secondary" onclick={() => void movePage("previous")} disabled={busy || previousCursors.length === 0}>Página anterior</button>
+				<button type="button" class="prep-button secondary" onclick={() => void movePage("next")} disabled={busy || !queueHasMore}>Más tareas</button>
+			</div>
+		{/if}
 	{:else if ready}<p class="prep-empty">No tienes una estación activa asignada.</p>
 	{:else}<p class="prep-empty">Abre el tablero con una sesión y permisos vigentes.</p>{/if}
 </section>
 
 <style>
-	.prep-workspace{max-width:980px;margin:1.25rem auto;padding:clamp(1rem,3vw,1.5rem);border:1px solid #cbd5e1;border-radius:1rem;background:#fff;color:#172033}
+	.prep-workspace{max-width:980px;margin:1.25rem auto;padding:clamp(.85rem,3vw,1.5rem);border:1px solid #cbd5e1;border-radius:1rem;background:#fff;color:#172033}
 	.prep-header{display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap}.prep-header h2{margin:0;font-size:1.45rem}.prep-header p{margin:.35rem 0 0;color:#475569}
 	.prep-selector{display:grid;gap:.45rem;max-width:26rem;margin:1rem 0}.prep-selector label{font-weight:700}.prep-selector select{min-height:48px;border:1px solid #64748b;border-radius:.6rem;padding:.65rem .75rem;background:#fff;color:inherit;font:inherit}
+	.prep-lanes{display:flex;gap:.45rem;overflow-x:auto;padding:.2rem 0}.prep-lane{min-height:48px;flex:1 0 auto;padding:.55rem .7rem;border:1px solid #94a3b8;border-radius:.6rem;background:#fff;color:#164e63;font:inherit;font-weight:700}.prep-lane[aria-pressed="true"]{background:#164e63;color:#fff;border-color:#164e63}.prep-lane span{margin-left:.2rem}.prep-page-summary{margin:.7rem 0;color:#334155}.prep-pagination{display:flex;justify-content:space-between;gap:.7rem;margin-top:.8rem}
 	.prep-list{list-style:none;padding:0;margin:1rem 0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,18rem),1fr));gap:.9rem}.prep-card{display:flex;flex-direction:column;align-items:flex-start;gap:.4rem;padding:1rem;border:1px solid #cbd5e1;border-radius:.85rem;background:#f8fafc}.prep-card-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:.8rem;width:100%}.prep-card h3{margin:0;font-size:1.15rem}.prep-card p{margin:.2rem 0}.prep-detail{line-height:1.5}.prep-time{font-size:.9rem;color:#475569}.prep-card-heading span{padding:.25rem .55rem;border-radius:999px;font-size:.85rem;font-weight:700;white-space:nowrap}.pending{background:#fef3c7;color:#713f12}.progress{background:#dbeafe;color:#1e3a8a}.prepared{background:#dcfce7;color:#14532d}
-	.prep-button{min-height:48px;padding:.7rem 1rem;border-radius:.65rem;border:2px solid transparent;font:inherit;font-weight:700;cursor:pointer}.prep-button:focus-visible,.prep-selector select:focus-visible{outline:3px solid #0f766e;outline-offset:2px}.prep-button:disabled{opacity:.55;cursor:not-allowed}.primary{background:#0f766e;color:white}.secondary{background:white;color:#164e63;border-color:#94a3b8}.prep-alert,.prep-pending{padding:.8rem 1rem;border-radius:.65rem;background:#fff7ed;border:1px solid #fdba74;color:#7c2d12}.prep-notice{padding:.8rem 1rem;border-radius:.65rem;background:#ecfdf5;border:1px solid #86efac;color:#14532d}.prep-empty{padding:1rem;border-radius:.6rem;background:#f1f5f9;color:#334155}.prep-terminal{font-weight:700;color:#166534;margin-top:.5rem!important}.prep-actions{display:flex;gap:.5rem;flex-wrap:wrap}
-	@media(max-width:560px){.prep-header{align-items:stretch}.prep-header .prep-button{width:100%}.prep-card{padding:.85rem}.prep-card-heading{flex-wrap:wrap}}
+	.prep-button{min-height:48px;padding:.7rem 1rem;border-radius:.65rem;border:2px solid transparent;font:inherit;font-weight:700;cursor:pointer}.prep-button:focus-visible,.prep-selector select:focus-visible,.prep-lane:focus-visible{outline:3px solid #0f766e;outline-offset:2px}.prep-button:disabled,.prep-lane:disabled{opacity:.55;cursor:not-allowed}.primary{background:#0f766e;color:white}.secondary{background:white;color:#164e63;border-color:#94a3b8}.prep-alert,.prep-pending{padding:.8rem 1rem;border-radius:.65rem;background:#fff7ed;border:1px solid #fdba74;color:#7c2d12}.prep-notice{padding:.8rem 1rem;border-radius:.65rem;background:#ecfdf5;border:1px solid #86efac;color:#14532d}.prep-empty{padding:1rem;border-radius:.6rem;background:#f1f5f9;color:#334155}.prep-terminal{font-weight:700;color:#166534;margin-top:.5rem!important}.prep-actions{display:flex;gap:.5rem;flex-wrap:wrap}
+	@media(max-width:560px){.prep-header{align-items:stretch}.prep-header .prep-button{width:100%}.prep-card{padding:.85rem}.prep-card-heading{flex-wrap:wrap}.prep-pagination .prep-button{flex:1 1 0;padding-inline:.5rem}}
 	@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}}
 </style>
