@@ -71,7 +71,7 @@ try {
 	const otherTaskID=firstQueue.find(task=>task.task_id!==taskID).task_id;let abortedBody="";
 	await page.route("**/api/orders/mutations",async route=>{abortedBody=route.request().postData()??"";await route.abort()});
 	await page.locator(`.prep-card[data-task-id="${otherTaskID}"]`).getByRole("button",{name:"Aceptar preparación"}).click();
-	await page.getByText(/No pudimos confirmar si el cambio se guardó/i).waitFor();await page.unrouteAll();
+	await page.locator(`.prep-card[data-task-id="${otherTaskID}"]`).getByText(/No pudimos confirmar si el cambio se guardó/i).waitFor();await page.unrouteAll();
 	const pendingBefore=await pendingPreparation(page,otherTaskID);assert.ok(pendingBefore?.body.idempotency_key);assert.ok(abortedBody);assert.deepEqual(JSON.parse(abortedBody),pendingBefore.body);
 	await taskCard.getByRole("button",{name:"Marcar preparada"}).click();await taskCard.getByText("Preparada · tarea cerrada").waitFor();
 	let reconcile503=true;await page.route("**/api/orders/reconcile",async route=>{if(reconcile503){reconcile503=false;await route.fulfill({status:503,contentType:"application/json",body:"{}"})}else await route.continue()});
@@ -79,7 +79,7 @@ try {
 	await page.reload();await page.getByRole("button",{name:"Estación de preparación"}).click();await page.getByRole("button",{name:"Actualizar tablero"}).click();await page.locator("#prep-station").selectOption(cocina.id);assert.equal(await page.locator("#prep-station").inputValue(),cocina.id,"operator explicitly reselects the original station after refreshed station list");await page.locator(`.prep-card[data-task-id="${otherTaskID}"]`).getByRole("button",{name:"Consultar resultado"}).waitFor();samePending(await pendingPreparation(page,otherTaskID),pendingBefore,"reload and explicit queue refresh retain the same task key and body");await page.locator(`.prep-card[data-task-id="${otherTaskID}"]`).getByRole("button",{name:"Consultar resultado"}).click();await page.getByText(/Todavía no encontramos una confirmación/i).waitFor();samePending(await pendingPreparation(page,otherTaskID),pendingBefore,"first confirmed=false remains inconclusive");
 	await page.locator(`.prep-card[data-task-id="${otherTaskID}"]`).getByRole("button",{name:"Consultar resultado"}).click();await page.getByText(/Todavía no encontramos una confirmación/i).waitFor();samePending(await pendingPreparation(page,otherTaskID),pendingBefore,"second confirmed=false remains inconclusive");
 	let retry503=true;await page.route("**/api/orders/mutations",async route=>{if(retry503){retry503=false;await route.fulfill({status:503,contentType:"application/json",body:"{}"})}else await route.continue()});
-	await page.locator(`.prep-card[data-task-id="${otherTaskID}"]`).getByRole("button",{name:"Volver a enviar el mismo cambio"}).click();await page.getByText(/No pudimos confirmar si el cambio se guardó/i).waitFor();samePending(await pendingPreparation(page,otherTaskID),pendingBefore,"503 retry preserves key/body");
+	await page.locator(`.prep-card[data-task-id="${otherTaskID}"]`).getByRole("button",{name:"Volver a enviar el mismo cambio"}).click();await page.locator(`.prep-card[data-task-id="${otherTaskID}"]`).getByText(/No pudimos confirmar si el cambio se guardó/i).waitFor();samePending(await pendingPreparation(page,otherTaskID),pendingBefore,"503 retry preserves key/body");
 	let retryBody="";await page.route("**/api/orders/mutations",async route=>{retryBody=route.request().postData()??"";await route.continue()});
 	await page.locator(`.prep-card[data-task-id="${otherTaskID}"]`).getByRole("button",{name:"Volver a enviar el mismo cambio"}).click();
 	const otherCard=page.locator(`.prep-card[data-task-id="${otherTaskID}"]`);await page.waitForFunction(id=>document.querySelector(`.prep-card[data-task-id="${id}"]`)?.getAttribute("data-task-version")==="2",otherTaskID);
@@ -87,7 +87,7 @@ try {
 
 	// A response lost after commit is resolved by a read-only reconciliation.
 	let lostBody="";await page.route("**/api/orders/mutations",async route=>{lostBody=route.request().postData()??"";await route.fetch();await route.abort()});
-	await otherCard.getByRole("button",{name:"Marcar preparada"}).click();await page.getByText(/No pudimos confirmar si el cambio se guardó/i).waitFor();await page.unrouteAll();
+	await otherCard.getByRole("button",{name:"Marcar preparada"}).click();await otherCard.getByText(/No pudimos confirmar si el cambio se guardó/i).waitFor();await page.unrouteAll();
 	const preparedPending=await pendingPreparation(page,otherTaskID);assert.ok(preparedPending);assert.ok(lostBody);
 	await page.reload();await page.getByRole("button",{name:"Estación de preparación"}).click();await page.getByRole("button",{name:"Consultar resultado"}).last().waitFor();
 	await page.getByRole("button",{name:"Consultar resultado"}).last().click();await page.getByText("Preparada · tarea cerrada").last().waitFor({timeout:12000});
@@ -114,7 +114,7 @@ try {
 
 	// Session expiry returns 401: hide the board and keep the exact pending change.
 	let expiredRequestBody="";await page.route("**/api/orders/mutations",async route=>{expiredRequestBody=route.request().postData()??"";await route.abort()});
-	await page.locator(`.prep-card[data-task-id="${accessTask.task_id}"]`).getByRole("button",{name:"Aceptar preparación"}).click();await page.getByText(/No pudimos confirmar si el cambio se guardó/i).waitFor();await page.unrouteAll();
+	await page.locator(`.prep-card[data-task-id="${accessTask.task_id}"]`).getByRole("button",{name:"Aceptar preparación"}).click();await page.locator(`.prep-card[data-task-id="${accessTask.task_id}"]`).getByText(/No pudimos confirmar si el cambio se guardó/i).waitFor();await page.unrouteAll();
 	const expiredPending=await pendingPreparation(page,accessTask.task_id);assert.ok(expiredPending);await command("expire");
 	let denied401Body="";await page.route("**/api/orders/mutations",async route=>{denied401Body=route.request().postData()??"";await route.continue()});
 	const denied401Response=page.waitForResponse(response=>new URL(response.url()).pathname==="/api/orders/mutations"&&response.request().method()==="POST");
@@ -132,7 +132,7 @@ try {
 
 	// A current work-permission revocation returns 403 and preserves the next exact intent.
 	let workDeniedBody="";await page.route("**/api/orders/mutations",async route=>{workDeniedBody=route.request().postData()??"";await route.abort()});
-	await page.locator(`.prep-card[data-task-id="${accessTask.task_id}"]`).getByRole("button",{name:"Marcar preparada"}).click();await page.getByText(/No pudimos confirmar si el cambio se guardó/i).waitFor();await page.unrouteAll();
+	await page.locator(`.prep-card[data-task-id="${accessTask.task_id}"]`).getByRole("button",{name:"Marcar preparada"}).click();await page.locator(`.prep-card[data-task-id="${accessTask.task_id}"]`).getByText(/No pudimos confirmar si el cambio se guardó/i).waitFor();await page.unrouteAll();
 	const workPending=await pendingPreparation(page,accessTask.task_id);await command("revoke-station-only-preparation-work");
 	const denied403Response=page.waitForResponse(response=>new URL(response.url()).pathname==="/api/orders/mutations"&&response.request().method()==="POST");
 	await page.locator(`.prep-card[data-task-id="${accessTask.task_id}"]`).getByRole("button",{name:"Volver a enviar el mismo cambio"}).click();await page.getByRole("alert").filter({hasText:"Ya no puedes acceder a esta estación"}).waitFor();
