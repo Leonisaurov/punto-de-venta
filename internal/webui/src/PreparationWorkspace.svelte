@@ -83,6 +83,7 @@
 		requestSequence++;
 		busyOwner = 0;
 		busy = false;
+		writeBusy = false;
 		tasks = [];
 		pendingByTask = {};
 		pendingOtherByTask = {};
