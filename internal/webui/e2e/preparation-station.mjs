@@ -48,7 +48,7 @@ try {
 	const writesBeforeFocus=observedWritesDuringRefresh;
 	await page.evaluate(()=>{const element=document.querySelector(".prep-workspace");if(element)Object.defineProperty(element,"requestFullscreen",{configurable:true,value:undefined})});
 	await page.getByRole("button",{name:"Enfocar pedidos"}).click();assert.equal(await page.getByRole("button",{name:"Salir del enfoque"}).getAttribute("aria-pressed"),"true");
-	await page.getByRole("button",{name:"Pantalla completa"}).click();await page.getByText(/pantalla completa del navegador no está disponible/i).waitFor();await page.getByRole("button",{name:"Cerrar sesión"}).waitFor();
+	await page.getByRole("button",{name:"Pantalla completa"}).click();await page.getByText(/pantalla completa del navegador no está disponible/i).waitFor();await page.locator(".prep-workspace").getByRole("button",{name:"Cerrar sesión"}).waitFor();
 	for(const [width,height] of [[768,1024],[1024,768],[390,844],[1440,900]]){await page.setViewportSize({width,height});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true,`focus mode fits ${width}x${height}`);await page.screenshot({path:path.join(screenshots,`preparation-focus-${width}x${height}.png`),fullPage:true})}
 	assert.equal(await page.getByRole("button",{name:"Activas"}).getAttribute("aria-pressed"),"true","focus entry and rotation preserve the active lane");
 	await page.getByRole("button",{name:"Salir del enfoque"}).focus();await page.keyboard.press("Enter");assert.equal(await page.getByRole("button",{name:"Enfocar pedidos"}).getAttribute("aria-pressed"),"false","focus mode exits with the keyboard");
