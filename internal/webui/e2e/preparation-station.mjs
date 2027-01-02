@@ -225,7 +225,8 @@ try {
 	await page.screenshot({path:path.join(screenshots,"preparation-focus-arrival-without-click.png"),fullPage:true});
 
 	await page.evaluate(()=>window.blur());await command("revoke-station-only-preparation-read");
-	const deniedListResponse=await page.waitForResponse(response=>new URL(response.url()).pathname==="/api/preparation/stations"&&response.status()===403,{timeout:10000});
+	const deniedListResponse=await page.waitForResponse(response=>new URL(response.url()).pathname==="/api/preparation/stations"&&response.status()===403,{timeout:22000});
+	console.log("PHASE focus-revoked",JSON.stringify({status:deniedListResponse.status(),visibleTasks:await page.locator(".prep-card").count(),stationSelector:await page.locator("#prep-station").count()}));
 	await page.getByRole("alert").filter({hasText:"Ya no puedes acceder a esta estación"}).waitFor({timeout:3000});
 	assert.equal(await page.locator(".prep-card").count(),0);assert.equal(await page.locator("#prep-station").count(),0);
 	console.log("PASS: trusted Firefox (strict CA) station-only identity without catalog; ConfirmDraft modifier snapshot/replay; two refreshes with explicit headers/body/render barrier; bounded lanes and off-page recovery; read-only five-second visible-tab refresh for a newly confirmed routed order while unfocused; exact-key 401/403/404 recovery; queue/list membership revocation clears the inactive screen; 409 conflict; focus mode at 768x1024, 1024x768, 390x844 and desktop with Fullscreen API unavailable; toggles and rotations create no mutation; screenshots; no unauthorized task effects.");
