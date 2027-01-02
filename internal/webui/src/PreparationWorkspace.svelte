@@ -12,13 +12,13 @@
 	};
 	type QueueLane = "active" | "pending" | "in_progress" | "prepared";
 	type QueuePage = { tasks: Task[]; lane: QueueLane; total_count: string; pending_count: string; in_progress_count: string; prepared_count: string; page_size: number; has_more: boolean; next_cursor?: string };
-	function readViewPreference(): { lane: QueueLane; page: number; stationIndex: number; focus: boolean } {
-		if (typeof window === "undefined") return { lane: "active", page: 0, stationIndex: 0, focus: false };
+	function readViewPreference(): { lane: QueueLane; page: number; focus: boolean; hadStationIndex: boolean } {
+		if (typeof window === "undefined") return { lane: "active", page: 0, focus: false, hadStationIndex: false };
 		try {
 			const saved = JSON.parse(window.sessionStorage.getItem("pvd.preparation.view.v1") ?? "null");
-			if (saved && ["active", "pending", "in_progress", "prepared"].includes(saved.lane) && Number.isSafeInteger(saved.page) && saved.page >= 0 && saved.page <= 1000 && Number.isSafeInteger(saved.stationIndex) && saved.stationIndex >= 0 && saved.stationIndex <= 1000) return { lane: saved.lane, page: saved.page, stationIndex: saved.stationIndex, focus: saved.focus === true };
+			if (saved && ["active", "pending", "in_progress", "prepared"].includes(saved.lane) && Number.isSafeInteger(saved.page) && saved.page >= 0 && saved.page <= 1000) return { lane: saved.lane, page: saved.page, focus: saved.focus === true, hadStationIndex: Number.isSafeInteger(saved.stationIndex) };
 		} catch { /* A view preference is optional; start at the active lane. */ }
-		return { lane: "active", page: 0, stationIndex: 0, focus: false };
+		return { lane: "active", page: 0, focus: false, hadStationIndex: false };
 	}
 	const initialView = readViewPreference();
 	let { csrf, context, permissions, online, onLogout }: { csrf: string; context: OrdersClientContext | null; permissions: string[]; online: boolean; onLogout: () => void } = $props();
@@ -27,7 +27,7 @@
 	let tasks = $state<Task[]>([]);
 	let queueLane = $state<QueueLane>(initialView.lane);
 	let pageIndex = $state(initialView.page);
-	let stationIndex = $state(initialView.stationIndex);
+	let stationSelectionRequired = $state(false);
 	let queueCursor = $state("");
 	let queueNextCursor = $state("");
 	let previousCursors = $state<string[]>([]);
@@ -40,19 +40,27 @@
 	let networkAvailable = $state(typeof navigator === "undefined" || navigator.onLine);
 	let pendingByTask = $state.raw<Record<string, PendingOrder>>({});
 	let pendingOtherByTask = $state<Record<string, boolean>>({});
+	let unassignedPendingByTask = $state.raw<Record<string, PendingOrder>>({});
 	let offPagePending = $state<string[]>([]);
 	let notice = $state("");
 	let error = $state("");
 	let requestSequence = 0;
 	let busyOwner = 0;
-	let identityKey = "";
+	let accessSignature: string | null = null;
 	let mounted = true;
 	let focusMode = $state(initialView.focus);
 	let workspaceElement: HTMLElement;
 	let lastUpdatedAt = $state(0);
 	let browserFullscreen = $state(false);
 	function saveViewPreference(): void {
-		try { window.sessionStorage.setItem("pvd.preparation.view.v1", JSON.stringify({ lane: queueLane, page: pageIndex, stationIndex, focus: focusMode })); } catch { /* Station IDs, cursors and protected task data are never stored here. */ }
+		try { window.sessionStorage.setItem("pvd.preparation.view.v1", JSON.stringify({ lane: queueLane, page: pageIndex, focus: focusMode })); } catch { /* Queue cursors and protected task data are never stored here. */ }
+	}
+	function stationPreferenceKey(session: Session): string { return `pvd.preparation.station.v1:${encodeURIComponent(session.actor_id)}:${encodeURIComponent(session.installation_id)}`; }
+	function readStationPreference(session: Session): string {
+		try { return window.localStorage.getItem(stationPreferenceKey(session)) ?? ""; } catch { return ""; }
+	}
+	function writeStationPreference(session: Session, stationID: string): void {
+		try { window.localStorage.setItem(stationPreferenceKey(session), stationID); } catch { /* Preference storage never grants access; the server still validates the station. */ }
 	}
 	let authorizedToRead = $derived(permissions.includes("orders.preparation.read"));
 	let authorizedToWork = $derived(permissions.includes("orders.preparation.work"));
@@ -77,6 +85,7 @@
 		tasks = [];
 		pendingByTask = {};
 		pendingOtherByTask = {};
+		unassignedPendingByTask = {};
 		offPagePending = [];
 		queueCursor = "";
 		queueNextCursor = "";
@@ -90,6 +99,7 @@
 		clearQueuePreservingStation();
 		stations = [];
 		selectedStation = "";
+		stationSelectionRequired = false;
 	}
 	function denyCurrentAccess(status: number): void {
 		clearProtected();
@@ -129,20 +139,23 @@
 	async function readPending(session: Session, items: Task[], sequence?: number): Promise<void> {
 		const own: Record<string, PendingOrder> = {};
 		const other: Record<string, boolean> = {};
+		const unassigned: Record<string, PendingOrder> = {};
 		const all = await listPendingPreparations(session.actor_id, session.installation_id);
 		if (!stillCurrent(session, sequence)) return;
 		for (const { task_id, entry } of all) {
-			if (entry.preparation_station_id && entry.preparation_station_id !== selectedStation) continue;
-			own[task_id] = entry;
+			if (!entry.preparation_station_id) { unassigned[task_id] = entry; continue; }
+			if (entry.preparation_station_id === selectedStation) own[task_id] = entry;
 		}
 		for (const task of items) {
 			const entry = await loadPendingPreparation(task.task_id);
 			if (!stillCurrent(session, sequence)) return;
-			if (entry && owns(entry, session) && (!entry.preparation_station_id || entry.preparation_station_id === selectedStation)) own[task.task_id] = entry;
+			if (entry && owns(entry, session) && !entry.preparation_station_id) unassigned[task.task_id] = entry;
+			else if (entry && owns(entry, session) && entry.preparation_station_id === selectedStation) own[task.task_id] = entry;
 			else if (entry) other[task.task_id] = true;
 		}
 		pendingByTask = own;
-		pendingOtherByTask = other;
+		unassignedPendingByTask = unassigned;
+		pendingOtherByTask = { ...other, ...Object.fromEntries(Object.keys(unassigned).map(taskID => [taskID, true])) };
 		const visible = new Set(items.map(task => task.task_id));
 		offPagePending = Object.keys(own).filter(taskID => !visible.has(taskID));
 	}
@@ -170,11 +183,39 @@
 			if (!validStations(payload)) throw new Error("La lista de estaciones no es válida.");
 			stations = payload.stations;
 			stationListReady = true;
-			if (!stations.some(station => station.id === selectedStation)) {
-				selectedStation = stations[stationIndex]?.id ?? stations[0]?.id ?? "";
-				stationIndex = Math.max(0, stations.findIndex(station => station.id === selectedStation));
+			if (stationSelectionRequired && !selectedStation) {
+				ready = true;
+				tasks = [];
+				queueTotal = "0";
+				return "updated";
+			}
+			const preferredStation = selectedStation || readStationPreference(session);
+			if (preferredStation && stations.some(station => station.id === preferredStation)) {
+				selectedStation = preferredStation;
+				stationSelectionRequired = false;
+			} else if (preferredStation) {
+				selectedStation = "";
+				stationSelectionRequired = true;
+				notice = "La estación seleccionada ya no está disponible. Elige otra estación para continuar.";
 				queueCursor = "";
 				previousCursors = [];
+				pageIndex = 0;
+				tasks = [];
+				ready = true;
+				return "updated";
+			} else if (stations.length === 1 && !initialView.hadStationIndex) {
+				selectedStation = stations[0].id;
+				writeStationPreference(session, selectedStation);
+				stationSelectionRequired = false;
+			} else if (!initialView.hadStationIndex && stations.length > 1 && !readStationPreference(session)) {
+				selectedStation = stations[0].id;
+				writeStationPreference(session, selectedStation);
+				stationSelectionRequired = false;
+			} else {
+				selectedStation = "";
+				stationSelectionRequired = stations.length > 1;
+				ready = true;
+				return "updated";
 			}
 			if (!selectedStation) { tasks = []; ready = true; return "updated"; }
 			const queueResult = await loadQueue(session, sequence, selectedStation, queueLane, queueCursor);
@@ -194,6 +235,12 @@
 					const firstPage = await loadQueue(session, sequence, selectedStation, queueLane, "");
 					if (firstPage !== "updated") return firstPage;
 				}
+			}
+			if (pageIndex > 0 && tasks.length === 0 && Number(queueTotal) > 0) {
+				pageIndex = 0; queueCursor = ""; queueNextCursor = ""; previousCursors = [];
+				notice = "La lista cambió y esa página quedó vacía. Se abrió la primera página.";
+				const firstPage = await loadQueue(session, sequence, selectedStation, queueLane, "");
+				if (firstPage !== "updated") return firstPage;
 			}
 			if (!stillCurrent(session, sequence)) return "superseded";
 			await readPending(session, tasks, sequence);
@@ -232,7 +279,9 @@
 		const next = (event.currentTarget as HTMLSelectElement).value;
 		if (!stations.some(station => station.id === next)) return;
 		selectedStation = next;
-		stationIndex = Math.max(0, stations.findIndex(station => station.id === next));
+		stationSelectionRequired = false;
+		const session = currentSession();
+		if (session) writeStationPreference(session, next);
 		tasks = [];
 		pageIndex = 0;
 		saveViewPreference();
@@ -240,14 +289,14 @@
 		queueNextCursor = "";
 		previousCursors = [];
 		ready = false;
-		const session = currentSession();
-		if (!session) return;
+		const selectedSession = currentSession();
+		if (!selectedSession) return;
 		const sequence = ++requestSequence;
 		busy = true;
 		busyOwner = sequence;
 		error = "";
-		try { const result = await loadQueue(session, sequence, next, queueLane, ""); if (result !== "updated" || !stillCurrent(session, sequence)) return; await readPending(session, tasks, sequence); }
-		catch (cause) { if (stillCurrent(session, sequence)) { clearQueuePreservingStation(); error = cause instanceof Error ? cause.message : "No se pudo consultar la estación."; } }
+		try { const result = await loadQueue(selectedSession, sequence, next, queueLane, ""); if (result !== "updated" || !stillCurrent(selectedSession, sequence)) return; await readPending(selectedSession, tasks, sequence); }
+		catch (cause) { if (stillCurrent(selectedSession, sequence)) { clearQueuePreservingStation(); error = cause instanceof Error ? cause.message : "No se pudo consultar la estación."; } }
 		finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; } }
 	}
 
@@ -337,8 +386,8 @@
 
 	async function reconcile(taskID: string): Promise<void> {
 		const session = currentSession();
-		const entry = taskIntent(taskID);
-		if (!session || !entry || !owns(entry, session) || !authorizedToWork || busy) return;
+		const entry = taskIntent(taskID) ?? unassignedPendingByTask[taskID];
+		if (!session || !activeStation || !entry || !owns(entry, session) || !authorizedToWork || busy) return;
 		const sequence = ++requestSequence;
 		busyOwner = sequence;
 		busy = true;
@@ -355,6 +404,7 @@
 			await clearPendingPreparation(taskID, entry);
 			if (!stillCurrent(session, sequence)) return;
 			const remaining = { ...pendingByTask }; delete remaining[taskID]; pendingByTask = remaining;
+			const unassignedRemaining = { ...unassignedPendingByTask }; delete unassignedRemaining[taskID]; unassignedPendingByTask = unassignedRemaining;
 			const result = await refresh();
 			afterConfirmedChange(result, "El cambio se guardó.");
 		} catch (cause) { if (stillCurrent(session, sequence)) error = cause instanceof Error ? cause.message : "No se pudo reconciliar."; }
@@ -410,8 +460,8 @@
 	function stateLabel(value: Task["state"]): string { return value === "pending" ? "Pendiente" : value === "in_progress" ? "En preparación" : "Preparado"; }
 	function stepLabel(value: string): string { return ({ cook: "Preparación", plate: "Emplatado", pour: "Bebidas", shared: "Trabajo compartido" } as Record<string, string>)[value] ?? "Tarea de estación"; }
 	function createdLabel(value: string): string { return new Intl.DateTimeFormat("es-MX", { dateStyle: "short", timeStyle: "short" }).format(new Date(value)); }
-	function revalidateOnFocus(): void { void refresh(); }
-	function clearOnVisibilityChange(): void { if (document.visibilityState === "visible") void refresh(); else clearProtected(); }
+	function revalidateOnFocus(): void { if (!busy && !busyOwner) void refresh(); }
+	function clearOnVisibilityChange(): void { if (document.visibilityState === "visible") { if (!busy && !busyOwner) void refresh(); } else clearProtected(); }
 	function updateConnection(): void { networkAvailable = navigator.onLine; if (!networkAvailable) clearProtected(); else void refresh(); }
 	function toggleFocusMode(): void { if (focusMode && browserFullscreen) { void leaveBrowserFullscreen(); return; } focusMode = !focusMode; saveViewPreference(); }
 	async function enterBrowserFullscreen(): Promise<void> {
@@ -448,12 +498,17 @@
 
 	$effect(() => {
 		const key = context ? `${context.actor_id}:${context.installation_id}:${csrf}` : "";
-		if (key !== identityKey) {
-			identityKey = key;
+		const readable = permissions.includes("orders.preparation.read");
+		const signature = JSON.stringify([key, online, networkAvailable, readable, permissions.includes("orders.preparation.work")]);
+		if (signature === accessSignature) return;
+		const prior = accessSignature;
+		accessSignature = signature;
+		if (prior !== null && prior !== signature) clearProtected();
+		if (online && networkAvailable && key && readable) void refresh();
+		else {
 			clearProtected();
+			if (online && networkAvailable && key && !readable) error = "No tienes permiso vigente para consultar una estación.";
 		}
-		if (online && networkAvailable && key) void refresh();
-		else clearProtected();
 	});
 
 	onDestroy(() => { mounted = false; requestSequence++; if (typeof document !== "undefined" && document.fullscreenElement === workspaceElement && document.exitFullscreen) void document.exitFullscreen().catch(() => {}); clearProtected(); });
@@ -483,9 +538,23 @@
 	{:else if stations.length > 0}
 		<div class="prep-selector"><label for="prep-station">Estación autorizada</label>
 			<select id="prep-station" value={selectedStation} onchange={chooseStation} disabled={busy || !online || !networkAvailable}>
+				{#if !selectedStation}<option value="">Elige una estación</option>{/if}
 				{#each stations as station (station.id)}<option value={station.id}>{station.name}</option>{/each}
 			</select>
 		</div>
+		{#if stationSelectionRequired}<p class="prep-alert" role="status">La estación anterior ya no está disponible. Elige una estación para continuar.</p>{/if}
+		{#if !selectedStation}<p class="prep-empty">Elige una estación autorizada para consultar sus tareas.</p>{/if}
+		{#if Object.keys(unassignedPendingByTask).length > 0}
+			<aside class="prep-pending" aria-label="Cambios anteriores por consultar">
+				<p>Hay un cambio anterior que no tiene estación identificada. Elige la estación donde lo iniciaste y consulta su resultado; no se volverá a enviar automáticamente.</p>
+				<div class="prep-actions">
+					{#each Object.keys(unassignedPendingByTask) as taskID, index (taskID)}
+						<button type="button" class="prep-button secondary" onclick={() => void reconcile(taskID)} disabled={busy || !online || !networkAvailable || !authorizedToWork || !activeStation}>Consultar cambio anterior {index + 1}</button>
+					{/each}
+				</div>
+			</aside>
+		{/if}
+		{#if selectedStation}
 		<nav class="prep-lanes" aria-label="Filtrar tareas por estado">
 			{#each queueLanes as lane (lane)}
 				<button type="button" class="prep-lane" aria-pressed={queueLane === lane} onclick={() => void chooseLane(lane)} disabled={busy || !online || !networkAvailable}>{laneLabel(lane)} <span>{laneCount(lane)}</span></button>
@@ -513,7 +582,9 @@
 						{#if task.options.length}<p class="prep-detail"><strong>Opciones:</strong> {task.options.map(option => `${option.group_name}: ${option.option_name}`).join(" · ")}</p>{/if}
 						<p class="prep-detail"><strong>Modalidad:</strong> {modalityLabel(task.modality)}{#if task.table} · <strong>Mesa:</strong> {task.table}{/if}</p>
 						<p class="prep-time">Registrada {createdLabel(task.created_at)}</p>
-			{#if taskIntentOther(task.task_id)}
+						{#if unassignedPendingByTask[task.task_id]}
+							<p class="prep-alert" role="status">Hay un cambio anterior sin estación identificada. Consulta su resultado antes de continuar.</p>
+						{:else if taskIntentOther(task.task_id)}
 							<p class="prep-alert" role="status">Esta tarea tiene una intención de otra identidad; sus datos se mantienen ocultos.</p>
 						{:else if taskIntent(task.task_id)}
 						<div class="prep-pending" role="status"><p>{taskIntent(task.task_id)?.disposition === "version_conflict" ? "La tarea se actualizó en otro dispositivo. Este cambio no se aplicó. Revisa la tarea antes de elegir otra acción." : "No pudimos confirmar si el cambio se guardó. Consulta el resultado antes de volver a intentarlo."}</p>
@@ -542,6 +613,7 @@
 				<button type="button" class="prep-button secondary" onclick={() => void movePage("previous")} disabled={busy || previousCursors.length === 0}>Página anterior</button>
 				<button type="button" class="prep-button secondary" onclick={() => void movePage("next")} disabled={busy || !queueHasMore}>Más tareas</button>
 			</div>
+		{/if}
 		{/if}
 	{:else if ready}<p class="prep-empty">No tienes una estación activa asignada.</p>
 	{:else}<p class="prep-empty">Abre el tablero con una sesión y permisos vigentes.</p>{/if}
