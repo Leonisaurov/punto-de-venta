@@ -107,9 +107,10 @@ try {
 	const accessTask=expanded.find(task=>task.task_id!==taskID&&task.task_id!==otherTaskID&&task.task_id!==conflictTask.task_id&&task.state==="pending");assert.ok(conflictTask&&accessTask);
 	const conflictAction={operation:"preparation.task.transition",idempotency_key:"browser-station-conflict-peer",task_id:conflictTask.task_id,expected_task_version:"1",next_state:"in_progress"};
 	assert.equal((await request(fixture,"/api/orders/mutations",{...owner,method:"POST",body:conflictAction})).status,200);
-	await page.locator(`.prep-card[data-task-id="${conflictTask.task_id}"]`).getByRole("button",{name:"Aceptar preparación"}).click();
-	await page.getByText(/La tarea se actualizó en otro dispositivo/i).waitFor();
-	assert.match(await page.locator(`.prep-card[data-task-id="${conflictTask.task_id}"]`).innerText(),/Este cambio no se aplicó/);
+	const conflictCard=page.locator(`.prep-card[data-task-id="${conflictTask.task_id}"]`);
+	await conflictCard.getByRole("button",{name:"Aceptar preparación"}).click();
+	await conflictCard.getByText(/La tarea se actualizó en otro dispositivo/i).waitFor();
+	assert.match(await conflictCard.innerText(),/Este cambio no se aplicó/);
 	await page.setViewportSize({width:1440,height:900});
 	await page.screenshot({path:path.join(screenshots,"preparation-station-conflict-desktop.png"),fullPage:true});
 	await page.setViewportSize({width:390,height:844});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);await page.screenshot({path:path.join(screenshots,"preparation-station-conflict-mobile.png"),fullPage:true});await page.setViewportSize({width:1440,height:900});
