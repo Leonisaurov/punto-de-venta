@@ -86,8 +86,11 @@ try {
 	await page.unrouteAll();assert.equal(retryBody,abortedBody,"attended recovery reuses the exact original body and key");
 
 	// A response lost after commit is resolved by a read-only reconciliation.
-	let lostBody="";await page.route("**/api/orders/mutations",async route=>{lostBody=route.request().postData()??"";await route.fetch();await route.abort()});
-	await otherCard.getByRole("button",{name:"Marcar preparada"}).click();await otherCard.getByText(/No pudimos confirmar si el cambio se guardó/i).waitFor();await page.unrouteAll();
+	// Let Firefox perform the real HTTPS request with its trusted NSS CA, then
+	// surface a lost response to the app after the server has committed it.
+	await page.evaluate(()=>{const original=window.fetch.bind(window);window.__restorePreparationFetch=()=>{window.fetch=original};window.__losePreparationResponse=true;window.__lostPreparationBody="";window.fetch=async(input,init)=>{const body=init?.body??"";const response=await original(input,init);const url=new URL(typeof input==="string"?input:input.url,location.href);if(window.__losePreparationResponse&&url.pathname==="/api/orders/mutations"){window.__losePreparationResponse=false;window.__lostPreparationBody=typeof body==="string"?body:"";throw new TypeError("NetworkError when attempting to fetch resource.")}return response}});
+	await otherCard.getByRole("button",{name:"Marcar preparada"}).click();await otherCard.getByText(/No pudimos confirmar si el cambio se guardó/i).waitFor();
+	const lostBody=await page.evaluate(()=>window.__lostPreparationBody);await page.evaluate(()=>window.__restorePreparationFetch());
 	const preparedPending=await pendingPreparation(page,otherTaskID);assert.ok(preparedPending);assert.ok(lostBody);
 	await page.reload();await page.getByRole("button",{name:"Estación de preparación"}).click();await page.getByRole("button",{name:"Consultar resultado"}).last().waitFor();
 	await page.getByRole("button",{name:"Consultar resultado"}).last().click();await page.getByText("Preparada · tarea cerrada").last().waitFor({timeout:12000});
