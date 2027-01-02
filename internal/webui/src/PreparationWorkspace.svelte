@@ -36,6 +36,7 @@
 	let queueHasMore = $state(false);
 	const queueLanes: QueueLane[] = ["active", "pending", "in_progress", "prepared"];
 	let busy = $state(false);
+	let writeBusy = $state(false);
 	let ready = $state(false);
 	let networkAvailable = $state(typeof navigator === "undefined" || navigator.onLine);
 	let pendingByTask = $state.raw<Record<string, PendingOrder>>({});
@@ -297,7 +298,7 @@
 		error = "";
 		try { const result = await loadQueue(selectedSession, sequence, next, queueLane, ""); if (result !== "updated" || !stillCurrent(selectedSession, sequence)) return; await readPending(selectedSession, tasks, sequence); }
 		catch (cause) { if (stillCurrent(selectedSession, sequence)) { clearQueuePreservingStation(); error = cause instanceof Error ? cause.message : "No se pudo consultar la estación."; } }
-		finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; } }
+		finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; writeBusy = false; } }
 	}
 
 	async function chooseLane(next: QueueLane): Promise<void> {
@@ -349,6 +350,7 @@
 		const sequence = ++requestSequence;
 		busyOwner = sequence;
 		busy = true;
+		writeBusy = true;
 		error = "";
 		notice = "";
 		try {
@@ -394,7 +396,7 @@
 			const result = await refresh();
 			afterConfirmedChange(result, nextState === "in_progress" ? "La tarea pasó a preparación." : "La tarea quedó preparada.");
 		} catch (cause) { if (stillCurrent(session, sequence)) error = cause instanceof Error ? cause.message : "Resultado incierto; no se reintentó."; }
-		finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; } }
+		finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; writeBusy = false; } }
 	}
 
 	async function reconcile(taskID: string): Promise<void> {
@@ -440,7 +442,7 @@
 		const entry = taskIntent(taskID);
 		if (!session || !entry || !owns(entry, session) || !authorizedToWork || entry.disposition === "version_conflict" || busy) return;
 		const sequence = ++requestSequence;
-		busyOwner = sequence; busy = true; error = "";
+		busyOwner = sequence; busy = true; writeBusy = true; error = "";
 		try {
 			const response = await fetch("/api/orders/mutations", { method: "POST", credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(8000), headers: { "Content-Type": "application/json", "X-CSRF-Token": session.csrf }, body: JSON.stringify(entry.body) });
 			if (!stillCurrent(session, sequence)) return;
@@ -458,7 +460,7 @@
 			const result = await refresh();
 			afterConfirmedChange(result, "El cambio se guardó.");
 		} catch (cause) { if (stillCurrent(session, sequence)) error = cause instanceof Error ? cause.message : "No se pudo recuperar la intención."; }
-		finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; } }
+		finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; writeBusy = false; } }
 	}
 
 	async function discardConflict(taskID: string): Promise<void> {
@@ -468,6 +470,7 @@
 		const sequence = ++requestSequence;
 		busyOwner = sequence;
 		busy = true;
+		writeBusy = true;
 		try {
 			if (await clearPendingPreparation(taskID, entry) && stillCurrent(session, sequence)) {
 				const remaining = { ...pendingByTask }; delete remaining[taskID]; pendingByTask = remaining;
@@ -475,7 +478,7 @@
 				if (result === "updated") notice = "Revisa la tarea actual antes de continuar.";
 			}
 		} catch { if (stillCurrent(session, sequence)) error = "No se pudo retirar el conflicto."; }
-		finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; } }
+		finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; writeBusy = false; } }
 	}
 
 	function modalityLabel(value: string): string {
@@ -545,7 +548,7 @@
 			<button type="button" class="prep-button secondary" aria-pressed={focusMode} onclick={toggleFocusMode}>{focusMode ? "Salir del enfoque" : "Enfocar pedidos"}</button>
 			{#if focusMode}<button type="button" class="prep-button secondary" onclick={() => void enterBrowserFullscreen()}>Pantalla completa</button>{/if}
 			{#if browserFullscreen}<button type="button" class="prep-button secondary" onclick={() => void leaveBrowserFullscreen()}>Salir de pantalla completa</button>{/if}
-			<button type="button" class="prep-button secondary" onclick={() => void refresh()} disabled={busy || !online || !networkAvailable || !authorizedToRead}>Actualizar tablero</button>
+			<button type="button" class="prep-button secondary" onclick={() => void refresh()} disabled={writeBusy || !online || !networkAvailable || !authorizedToRead}>Actualizar tablero</button>
 			{#if focusMode}<button type="button" class="prep-button secondary" onclick={onLogout}>Cerrar sesión</button>{/if}
 		</div>
 	</header>
