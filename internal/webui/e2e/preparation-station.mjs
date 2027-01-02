@@ -151,7 +151,7 @@ try {
 	samePending(await pendingPreparation(page,accessTask.task_id),workPending,"404 reconciliation hides station and retains exact pending key/body");assert.equal(await page.locator(".prep-card").count(),0);assert.equal(await page.locator("#prep-station").count(),0);assert.deepEqual(await taskState(fixture,cocina.id,owner,accessTask.task_id),{...accessTask,state:"in_progress",version:"2"},"404 reconciliation is read-only");await page.unrouteAll();
 
 	// Station list succeeds, then membership is revoked before its queue response.
-	await command("restore-station-only-cocina-membership");let revokeBeforeQueue=false;
+	await command("restore-station-only-cocina-membership");await page.getByRole("button",{name:"Actualizar tablero"}).click();await page.locator("#prep-station").waitFor();await page.locator("#prep-station").selectOption(cocina.id);assert.equal(await page.locator("#prep-station").inputValue(),cocina.id,"operator explicitly returns to kitchen before the between-list-and-queue revocation test");let revokeBeforeQueue=false;
 	await page.route("**/api/preparation/queue?station_id=*",async route=>{if(!revokeBeforeQueue){revokeBeforeQueue=true;await command("revoke-station-only-cocina-membership")}await route.continue()});
 	const deniedQueueResponse=page.waitForResponse(response=>new URL(response.url()).pathname==="/api/preparation/queue");
 	await page.getByRole("button",{name:"Actualizar tablero"}).click();await page.getByRole("alert").filter({hasText:"Ya no puedes acceder a esta estación"}).waitFor();const queueDenial=await deniedQueueResponse;assert.ok([403,404].includes(queueDenial.status()),`revoked station membership must reject the queue request (got ${queueDenial.status()})`);
