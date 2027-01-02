@@ -224,8 +224,9 @@ try {
 	await page.locator(`.prep-card[data-task-id="${newlyConfirmed.task_id}"]`).waitFor({timeout:9000});assert.equal(observedWritesDuringRefresh,writesBeforePoll,"background station refresh is read-only and does not send a task mutation");assert.match(await page.locator(`.prep-card[data-task-id="${newlyConfirmed.task_id}"]`).innerText(),/Sin cebolla/);
 	await page.screenshot({path:path.join(screenshots,"preparation-focus-arrival-without-click.png"),fullPage:true});
 
-	await page.evaluate(()=>window.blur());const deniedListResponse=page.waitForResponse(response=>new URL(response.url()).pathname==="/api/preparation/stations"&&response.status()===403);
-	await command("revoke-station-only-preparation-read");await page.getByRole("alert").filter({hasText:"Ya no puedes acceder a esta estación"}).waitFor({timeout:10000});await deniedListResponse;
+	await page.evaluate(()=>window.blur());await command("revoke-station-only-preparation-read");
+	const deniedListResponse=await page.waitForResponse(response=>new URL(response.url()).pathname==="/api/preparation/stations"&&response.status()===403,{timeout:10000});
+	await page.getByRole("alert").filter({hasText:"Ya no puedes acceder a esta estación"}).waitFor({timeout:3000});
 	assert.equal(await page.locator(".prep-card").count(),0);assert.equal(await page.locator("#prep-station").count(),0);
 	console.log("PASS: trusted Firefox (strict CA) station-only identity without catalog; ConfirmDraft modifier snapshot/replay; two refreshes with explicit headers/body/render barrier; bounded lanes and off-page recovery; read-only five-second visible-tab refresh for a newly confirmed routed order while unfocused; exact-key 401/403/404 recovery; queue/list membership revocation clears the inactive screen; 409 conflict; focus mode at 768x1024, 1024x768, 390x844 and desktop with Fullscreen API unavailable; toggles and rotations create no mutation; screenshots; no unauthorized task effects.");
 } catch(error){console.error(error instanceof Error?error.message:"station Firefox test failed");process.exitCode=1} finally {if(browserContext)await browserContext.close();if(profile)rmSync(profile,{recursive:true,force:true});if(child.exitCode===null&&child.signalCode===null){child.kill("SIGINT");await new Promise(resolve=>child.once("exit",resolve))}}
