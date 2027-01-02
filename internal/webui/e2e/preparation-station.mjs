@@ -177,6 +177,8 @@ try {
 	await page.screenshot({path:path.join(screenshots,"preparation-station-pagination-desktop.png"),fullPage:true});
 	await page.setViewportSize({width:390,height:844});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);await page.screenshot({path:path.join(screenshots,"preparation-station-pagination-mobile.png"),fullPage:true});await page.setViewportSize({width:1440,height:900});
 	await page.getByRole("button",{name:"Más tareas"}).click();await page.locator(`.prep-card[data-task-id="${offscreenTask.task_id}"]`).waitFor();
+	await page.getByRole("button",{name:"Página anterior"}).click();await page.getByText(/Página 1 · 50 de/).waitFor();assert.equal(await page.locator(`.prep-card[data-task-id="${offscreenTask.task_id}"]`).count(),0,"previous page returns to the same first bounded slice");
+	await page.getByRole("button",{name:"Más tareas"}).click();await page.locator(`.prep-card[data-task-id="${offscreenTask.task_id}"]`).waitFor();
 	let pageTaskPostCount=0;let queueFailureArmed=false;let queueFailureUsed=false;
 	await page.route("**/api/orders/mutations",async route=>{const body=route.request().postDataJSON();if(body?.task_id===offscreenTask.task_id&&body?.next_state==="prepared"){pageTaskPostCount++;queueFailureArmed=true}await route.continue()});
 	await page.route("**/api/preparation/queue*",async route=>{if(queueFailureArmed&&!queueFailureUsed){queueFailureUsed=true;await route.fulfill({status:503,contentType:"application/json",body:"{}"})}else await route.continue()});
