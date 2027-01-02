@@ -169,7 +169,7 @@ try {
 	await page.locator(`.prep-card[data-task-id="${accessTask.task_id}"]`).getByRole("button",{name:"Volver a enviar el mismo cambio"}).waitFor();
 	let recoveredBody="";await page.route("**/api/orders/mutations",async route=>{recoveredBody=route.request().postData()??"";await route.continue()});
 	await page.locator(`.prep-card[data-task-id="${accessTask.task_id}"]`).getByRole("button",{name:"Volver a enviar el mismo cambio"}).click();
-	await page.locator(`.prep-card[data-task-id="${accessTask.task_id}"]`).getByText("Preparada · tarea cerrada").waitFor();await page.unrouteAll();assert.equal(recoveredBody,JSON.stringify(workPending.body));assert.equal(await pendingPreparation(page,accessTask.task_id),null);
+	await page.locator(`.prep-card[data-task-id="${accessTask.task_id}"]`).waitFor({state:"detached"});await page.unrouteAll();assert.equal(recoveredBody,JSON.stringify(workPending.body));assert.equal(await pendingPreparation(page,accessTask.task_id),null);assert.equal(await page.getByRole("button",{name:"Activas"}).getAttribute("aria-pressed"),"true","recovering a prepared task keeps the active lane selected");assert.deepEqual(await taskState(fixture,cocina.id,owner,accessTask.task_id,"prepared"),{...accessTask,state:"prepared",version:"3"},"recovered terminal state is durable and not reopened");
 	await command("verify-preparation-final-counts");
 	await page.screenshot({path:path.join(screenshots,"preparation-station-revocation-recovery-desktop.png"),fullPage:true});
 
