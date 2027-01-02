@@ -125,7 +125,7 @@ try {
 	await page.setViewportSize({width:390,height:844});assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);await page.screenshot({path:path.join(screenshots,"preparation-station-recovered-mobile.png"),fullPage:true});await page.setViewportSize({width:1440,height:900});
 
 	// Create two more tasks for conflict and access-revocation cases.
-	await command("confirm-preparation-order-extra-1");await command("confirm-preparation-order-extra-2");await command("verify-preparation-expanded-producer");
+	await command("confirm-preparation-order-extra-1");await command("confirm-preparation-order-extra-2");await command("confirm-preparation-order-extra-3");await command("verify-preparation-expanded-producer");
 	await page.getByRole("button",{name:"Activas"}).click();await page.getByRole("button",{name:"Actualizar tablero"}).click();await page.getByText("Sin cebolla").first().waitFor();
 	const expanded=JSON.parse((await request(fixture,`/api/preparation/queue?station_id=${encodeURIComponent(cocina.id)}`,owner)).body).tasks;
 	const conflictTask=expanded.find(task=>task.task_id!==taskID&&task.task_id!==otherTaskID&&task.state==="pending");

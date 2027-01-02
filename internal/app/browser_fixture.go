@@ -248,7 +248,7 @@ func (application *Application) RunBrowserFixture(ctx context.Context, ready fun
 										return err
 									}
 								}
-								if tasks != 4 || assigned != 4 || audit != 4 || outbox != 4 || rounds != 4 {
+								if tasks != 5 || assigned != 5 || audit != 5 || outbox != 5 || rounds != 5 {
 									return ErrInvalidConfig
 								}
 								return nil
