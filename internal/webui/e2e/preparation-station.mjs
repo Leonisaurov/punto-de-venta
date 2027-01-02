@@ -240,7 +240,7 @@ try {
 	await page.locator(`.prep-card[data-task-id="${newlyConfirmed.task_id}"]`).waitFor({timeout:9000});assert.equal(observedWritesDuringRefresh,writesBeforePoll,"background station refresh is read-only and does not send a task mutation");assert.match(await page.locator(`.prep-card[data-task-id="${newlyConfirmed.task_id}"]`).innerText(),/Sin cebolla/);
 	await page.screenshot({path:path.join(screenshots,"preparation-focus-arrival-without-click.png"),fullPage:true});
 
-	await page.evaluate(()=>window.blur());const deniedListResponsePromise=page.waitForResponse(response=>new URL(response.url()).pathname==="/api/preparation/stations"&&response.status()===403,{timeout:8000});await command("revoke-station-only-preparation-read");
+	await page.evaluate(()=>window.blur());const deniedListResponsePromise=page.waitForResponse(response=>new URL(response.url()).pathname==="/api/preparation/stations"&&response.status()===403,{timeout:8000});await command("revoke-station-only-preparation-read");await page.evaluate(()=>window.dispatchEvent(new Event("focus")));
 	const deniedListResponse=await deniedListResponsePromise;
 	console.log("PHASE focus-revoked",JSON.stringify({status:deniedListResponse.status(),visibleTasks:await page.locator(".prep-card").count(),stationSelector:await page.locator("#prep-station").count()}));
 	await page.getByRole("alert").filter({hasText:"Ya no puedes acceder a esta estación"}).waitFor({timeout:3000});
