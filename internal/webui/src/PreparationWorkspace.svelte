@@ -47,6 +47,7 @@
 	let error = $state("");
 	let requestSequence = 0;
 	let busyOwner = 0;
+	let writeBusyOwner = 0;
 	let accessSignature: string | null = null;
 	let mounted = true;
 	let focusMode = $state(initialView.focus);
@@ -82,6 +83,7 @@
 	function clearQueuePreservingStation(): void {
 		requestSequence++;
 		busyOwner = 0;
+		writeBusyOwner = 0;
 		busy = false;
 		writeBusy = false;
 		tasks = [];
@@ -352,6 +354,7 @@
 		busyOwner = sequence;
 		busy = true;
 		writeBusy = true;
+		writeBusyOwner = sequence;
 		error = "";
 		notice = "";
 		try {
@@ -397,7 +400,7 @@
 			const result = await refresh();
 			afterConfirmedChange(result, nextState === "in_progress" ? "La tarea pasó a preparación." : "La tarea quedó preparada.");
 		} catch (cause) { if (stillCurrent(session, sequence)) error = cause instanceof Error ? cause.message : "Resultado incierto; no se reintentó."; }
-		finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; writeBusy = false; } }
+		finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; } if (writeBusyOwner === sequence) { writeBusyOwner = 0; writeBusy = false; } }
 	}
 
 	async function reconcile(taskID: string): Promise<void> {
@@ -443,7 +446,7 @@
 		const entry = taskIntent(taskID);
 		if (!session || !entry || !owns(entry, session) || !authorizedToWork || entry.disposition === "version_conflict" || busy) return;
 		const sequence = ++requestSequence;
-		busyOwner = sequence; busy = true; writeBusy = true; error = "";
+		busyOwner = sequence; busy = true; writeBusy = true; writeBusyOwner = sequence; error = "";
 		try {
 			const response = await fetch("/api/orders/mutations", { method: "POST", credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(8000), headers: { "Content-Type": "application/json", "X-CSRF-Token": session.csrf }, body: JSON.stringify(entry.body) });
 			if (!stillCurrent(session, sequence)) return;
@@ -461,7 +464,7 @@
 			const result = await refresh();
 			afterConfirmedChange(result, "El cambio se guardó.");
 		} catch (cause) { if (stillCurrent(session, sequence)) error = cause instanceof Error ? cause.message : "No se pudo recuperar la intención."; }
-		finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; writeBusy = false; } }
+		finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; } if (writeBusyOwner === sequence) { writeBusyOwner = 0; writeBusy = false; } }
 	}
 
 	async function discardConflict(taskID: string): Promise<void> {
@@ -472,6 +475,7 @@
 		busyOwner = sequence;
 		busy = true;
 		writeBusy = true;
+		writeBusyOwner = sequence;
 		try {
 			if (await clearPendingPreparation(taskID, entry) && stillCurrent(session, sequence)) {
 				const remaining = { ...pendingByTask }; delete remaining[taskID]; pendingByTask = remaining;
@@ -479,7 +483,7 @@
 				if (result === "updated") notice = "Revisa la tarea actual antes de continuar.";
 			}
 		} catch { if (stillCurrent(session, sequence)) error = "No se pudo retirar el conflicto."; }
-		finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; writeBusy = false; } }
+		finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; } if (writeBusyOwner === sequence) { writeBusyOwner = 0; writeBusy = false; } }
 	}
 
 	function modalityLabel(value: string): string {
