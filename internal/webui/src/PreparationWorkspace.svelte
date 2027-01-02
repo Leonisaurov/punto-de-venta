@@ -80,6 +80,9 @@
 	function owns(intent: PendingOrder, session: Session): boolean {
 		return intent.actor_id === session.actor_id && intent.installation_id === session.installation_id;
 	}
+	function releaseWriteLock(sequence: number): void {
+		if (writeBusyOwner === sequence) { writeBusyOwner = 0; writeBusy = false; }
+	}
 	function clearQueuePreservingStation(): void {
 		requestSequence++;
 		busyOwner = 0;
@@ -397,6 +400,7 @@
 			if (!stillCurrent(session, sequence)) return;
 			await clearPendingPreparation(task.task_id, entry);
 			const remaining = { ...pendingByTask }; delete remaining[task.task_id]; pendingByTask = remaining;
+			releaseWriteLock(sequence);
 			const result = await refresh();
 			afterConfirmedChange(result, nextState === "in_progress" ? "La tarea pasó a preparación." : "La tarea quedó preparada.");
 		} catch (cause) { if (stillCurrent(session, sequence)) error = cause instanceof Error ? cause.message : "Resultado incierto; no se reintentó."; }
@@ -435,6 +439,7 @@
 			if (!stillCurrent(session, sequence)) return;
 			const remaining = { ...pendingByTask }; delete remaining[taskID]; pendingByTask = remaining;
 			const unassignedRemaining = { ...unassignedPendingByTask }; delete unassignedRemaining[taskID]; unassignedPendingByTask = unassignedRemaining;
+			releaseWriteLock(sequence);
 			const result = await refresh();
 			afterConfirmedChange(result, "El cambio se guardó.");
 		} catch (cause) { if (stillCurrent(session, sequence)) error = cause instanceof Error ? cause.message : "No se pudo reconciliar."; }
@@ -461,6 +466,7 @@
 			if (!stillCurrent(session, sequence)) return;
 			await clearPendingPreparation(taskID, entry);
 			const remaining = { ...pendingByTask }; delete remaining[taskID]; pendingByTask = remaining;
+			releaseWriteLock(sequence);
 			const result = await refresh();
 			afterConfirmedChange(result, "El cambio se guardó.");
 		} catch (cause) { if (stillCurrent(session, sequence)) error = cause instanceof Error ? cause.message : "No se pudo recuperar la intención."; }
@@ -479,6 +485,7 @@
 		try {
 			if (await clearPendingPreparation(taskID, entry) && stillCurrent(session, sequence)) {
 				const remaining = { ...pendingByTask }; delete remaining[taskID]; pendingByTask = remaining;
+				releaseWriteLock(sequence);
 				const result = await refresh();
 				if (result === "updated") notice = "Revisa la tarea actual antes de continuar.";
 			}
