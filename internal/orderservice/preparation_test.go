@@ -353,6 +353,149 @@ func TestPreparationTaskStrictAcceptanceReplayPermissionAndConcurrentCompletion(
 	})
 }
 
+func TestPreparationQueuePagesKeepAcceptedWorkReachable(t *testing.T) {
+	fixture := newOrderFixture(t, 125, 0)
+	fixture.withServices(t, func(ctx context.Context, lease *keycustody.StoreLease, service *Service, _ *catalogservice.SessionReader, tokenA, _ authentication.SessionToken) error {
+		if err := grantPreparationRead(ctx, lease, orderTestRoleA); err != nil {
+			return err
+		}
+		if err := grantPreparationWork(ctx, lease, orderTestRoleA); err != nil {
+			return err
+		}
+		stationID, err := seedPreparationRoute(ctx, lease, fixture.productID, "kitchen", "cook", "shared")
+		if err != nil {
+			return err
+		}
+		if err := seedPreparationMembership(ctx, lease, stationID, orderTestActorA); err != nil {
+			return err
+		}
+
+		// Populate both operational lanes through the actual confirmed-order service.
+		// This reproduces the former accepted-item starvation with >200 rows in each lane.
+		const perLane = 201
+		for i := 0; i < perLane*2; i++ {
+			suffix := fmt.Sprintf("%03d", i)
+			account, err := service.OpenAccount(ctx, tokenA, "queue-page-open-"+suffix)
+			if err != nil {
+				return err
+			}
+			modality, err := service.SetAccountModality(ctx, tokenA, SetAccountModalityCommand{Key: "queue-page-modality-" + suffix, AccountID: account.ID.String(), ExpectedAccountVersion: 1, Modality: ModalityDineIn})
+			if err != nil {
+				return err
+			}
+			line, err := service.AddDraftLine(ctx, tokenA, AddDraftLineCommand{Key: "queue-page-line-" + suffix, AccountID: account.ID.String(), ExpectedAccountVersion: modality.AccountVersion, ProductID: fixture.productID.String(), ExpectedProductVersion: 1, Quantity: 1})
+			if err != nil {
+				return err
+			}
+			if err := service.ConfirmDraft(ctx, tokenA, account.ID.String(), line.AccountVersion, "queue-page-confirm-"+suffix); err != nil {
+				return err
+			}
+			if i < perLane {
+				var taskID catalog.ID
+				if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+					return tx.QueryRowContext(ctx, `SELECT id FROM order_preparation_tasks WHERE line_id=?`, line.Line.ID).Scan(&taskID)
+				}); err != nil {
+					return err
+				}
+				if _, err := service.AdvancePreparationTask(ctx, tokenA, "queue-page-start-"+suffix, taskID.String(), 1, "in_progress"); err != nil {
+					return err
+				}
+			}
+		}
+
+		readAll := func(lane string, expected int) (map[catalog.ID]bool, error) {
+			seen := make(map[catalog.ID]bool, expected)
+			cursor := ""
+			for pageNo := 0; ; pageNo++ {
+				page, err := service.ReadPreparationQueuePage(ctx, tokenA, stationID.String(), lane, cursor)
+				if err != nil {
+					return nil, err
+				}
+				if page.PageSize != preparationQueuePageSize || len(page.Tasks) > preparationQueuePageSize || page.TotalCount != int64(expected) || !page.HasMore && page.NextCursor != "" || page.HasMore && page.NextCursor == "" {
+					return nil, fmt.Errorf("lane %s page %d metadata=%+v", lane, pageNo, page)
+				}
+				for _, task := range page.Tasks {
+					if task.State != lane {
+						return nil, fmt.Errorf("lane %s returned state %s", lane, task.State)
+					}
+					if seen[task.TaskID] {
+						return nil, fmt.Errorf("lane %s duplicated task %s", lane, task.TaskID)
+					}
+					seen[task.TaskID] = true
+				}
+				if !page.HasMore {
+					break
+				}
+				cursor = page.NextCursor
+			}
+			if len(seen) != expected {
+				return nil, fmt.Errorf("lane %s returned %d of %d tasks", lane, len(seen), expected)
+			}
+			return seen, nil
+		}
+
+		inProgress, err := service.ReadPreparationQueuePage(ctx, tokenA, stationID.String(), "in_progress", "")
+		if err != nil || len(inProgress.Tasks) != preparationQueuePageSize || inProgress.InProgressCount != perLane || !inProgress.HasMore {
+			return fmt.Errorf("accepted lane first page=%+v err=%v", inProgress, err)
+		}
+		pending, err := service.ReadPreparationQueuePage(ctx, tokenA, stationID.String(), "pending", "")
+		if err != nil || len(pending.Tasks) != preparationQueuePageSize || pending.PendingCount != perLane || !pending.HasMore {
+			return fmt.Errorf("pending lane first page=%+v err=%v", pending, err)
+		}
+		if _, err := service.ReadPreparationQueuePage(ctx, tokenA, stationID.String(), "in_progress", pending.NextCursor); !errors.Is(err, ErrInvalidCommand) {
+			return fmt.Errorf("cross-lane cursor error=%v", err)
+		}
+		// Another operator can advance a task between page reads. Its fresh state is
+		// accessible through the destination lane and it cannot duplicate an effect.
+		if _, err := service.AdvancePreparationTask(ctx, tokenA, "queue-page-concurrent-start", pending.Tasks[0].TaskID.String(), 1, "in_progress"); err != nil {
+			return fmt.Errorf("concurrent pending-to-active change: %w", err)
+		}
+		if _, err := service.AdvancePreparationTask(ctx, tokenA, "queue-page-concurrent-finish", inProgress.Tasks[0].TaskID.String(), 2, "prepared"); err != nil {
+			return fmt.Errorf("concurrent active-to-history change: %w", err)
+		}
+		if _, err := readAll("in_progress", perLane); err != nil {
+			return err
+		}
+		pendingIDs, err := readAll("pending", perLane-1)
+		if err != nil {
+			return err
+		}
+		prepared, err := service.ReadPreparationQueuePage(ctx, tokenA, stationID.String(), "prepared", "")
+		if err != nil || prepared.PreparedCount != 1 || len(prepared.Tasks) != 1 || prepared.Tasks[0].TaskID != inProgress.Tasks[0].TaskID {
+			return fmt.Errorf("prepared lane=%+v err=%v", prepared, err)
+		}
+
+		// Cursors are traversal hints, never capabilities, and cannot cross a station.
+		otherStation, err := seedPreparationStation(ctx, lease, "bar")
+		if err != nil {
+			return err
+		}
+		if err := seedPreparationMembership(ctx, lease, otherStation, orderTestActorA); err != nil {
+			return err
+		}
+		if _, err := service.ReadPreparationQueuePage(ctx, tokenA, otherStation.String(), "pending", pending.NextCursor); !errors.Is(err, ErrInvalidCommand) {
+			return fmt.Errorf("cross-station cursor error=%v", err)
+		}
+		if _, err := service.ReadPreparationQueuePage(ctx, tokenA, stationID.String(), "pending", "not-a-cursor"); !errors.Is(err, ErrInvalidCommand) {
+			return fmt.Errorf("malformed cursor error=%v", err)
+		}
+		if len(pendingIDs) != perLane-1 {
+			return fmt.Errorf("pending IDs=%d", len(pendingIDs))
+		}
+		// Every next page rechecks membership; a previously valid cursor stops working after revocation.
+		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
+			_, err := tx.ExecContext(ctx, `UPDATE preparation_station_memberships SET active=0,version=version+1 WHERE station_id=? AND actor_id=?`, stationID, orderTestActorA)
+			return err
+		}); err != nil {
+			return err
+		}
+		if _, err := service.ReadPreparationQueuePage(ctx, tokenA, stationID.String(), "pending", pending.NextCursor); !errors.Is(err, ErrNotFound) {
+			return fmt.Errorf("revoked page read error=%v", err)
+		}
+		return nil
+	})
+}
+
 func TestPreparedTaskIsTerminalAndExactReplaySurvivesVaultReopenAndMigration(t *testing.T) {
 	fixture := newOrderFixture(t, 125, 0)
 	var taskID catalog.ID

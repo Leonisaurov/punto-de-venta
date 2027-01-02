@@ -888,8 +888,31 @@ func (handler *syntheticHandler) readPreparationQueue(w http.ResponseWriter, req
 		http.Error(w, "solicitud inválida", http.StatusBadRequest)
 		return
 	}
-	stationValues := request.URL.Query()["station_id"]
-	if len(stationValues) != 1 || stationValues[0] == "" || len(request.URL.Query()) != 1 {
+	query := request.URL.Query()
+	stationValues := query["station_id"]
+	lane := "active"
+	if values, ok := query["lane"]; ok {
+		if len(values) != 1 {
+			http.Error(w, "solicitud inválida", http.StatusBadRequest)
+			return
+		}
+		lane = values[0]
+	}
+	cursor := ""
+	if values, ok := query["cursor"]; ok {
+		if len(values) != 1 {
+			http.Error(w, "solicitud inválida", http.StatusBadRequest)
+			return
+		}
+		cursor = values[0]
+	}
+	for key := range query {
+		if key != "station_id" && key != "lane" && key != "cursor" {
+			http.Error(w, "solicitud inválida", http.StatusBadRequest)
+			return
+		}
+	}
+	if len(stationValues) != 1 || stationValues[0] == "" {
 		http.Error(w, "solicitud inválida", http.StatusBadRequest)
 		return
 	}
@@ -906,12 +929,12 @@ func (handler *syntheticHandler) readPreparationQueue(w http.ResponseWriter, req
 			return
 		}
 	}
-	tasks, err := handler.orders.ReadPreparationQueue(request.Context(), token, stationID)
+	page, err := handler.orders.ReadPreparationQueuePage(request.Context(), token, stationID, lane, cursor)
 	if err != nil {
 		handler.writeOrderError(w, request, err)
 		return
 	}
-	writeOrdersJSON(w, map[string]any{"tasks": tasks})
+	writeOrdersJSON(w, page)
 }
 
 func (handler *syntheticHandler) validateOrderCSRF(w http.ResponseWriter, request *http.Request, token authentication.SessionToken) bool {

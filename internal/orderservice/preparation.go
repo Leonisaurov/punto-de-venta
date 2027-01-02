@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"math"
 	"time"
 
@@ -53,6 +55,32 @@ type PreparationQueueItem struct {
 	State       string                      `json:"state"`
 	Version     int64                       `json:"version,string"`
 	CreatedAt   string                      `json:"created_at"`
+}
+
+// PreparationQueuePage is a bounded station projection. Active work and
+// completed history use separate lanes so a large pending queue cannot hide
+// accepted tasks and completed work cannot fill the operational lane.
+type PreparationQueuePage struct {
+	Tasks           []PreparationQueueItem `json:"tasks"`
+	Lane            string                 `json:"lane"`
+	TotalCount      int64                  `json:"total_count,string"`
+	PendingCount    int64                  `json:"pending_count,string"`
+	InProgressCount int64                  `json:"in_progress_count,string"`
+	PreparedCount   int64                  `json:"prepared_count,string"`
+	PageSize        int                    `json:"page_size"`
+	HasMore         bool                   `json:"has_more"`
+	NextCursor      string                 `json:"next_cursor,omitempty"`
+}
+
+const preparationQueuePageSize = 50
+
+type preparationQueueCursor struct {
+	Version   int        `json:"version"`
+	StationID catalog.ID `json:"station_id"`
+	Lane      string     `json:"lane"`
+	Rank      int        `json:"rank"`
+	CreatedAt string     `json:"created_at"`
+	TaskID    catalog.ID `json:"task_id"`
 }
 
 func authorizePreparationStation(ctx context.Context, tx *sql.Tx, actor, stationID catalog.ID, permission authorization.Permission) error {
@@ -116,14 +144,43 @@ func (service *Service) ListPreparationStations(ctx context.Context, token authe
 }
 
 func (service *Service) ReadPreparationQueue(ctx context.Context, token authentication.SessionToken, rawStationID string) ([]PreparationQueueItem, error) {
+	page, err := service.ReadPreparationQueuePage(ctx, token, rawStationID, "active", "")
+	if err != nil {
+		return nil, err
+	}
+	return page.Tasks, nil
+}
+
+// ReadPreparationQueuePage uses an untrusted keyset cursor only for traversal;
+// every page independently revalidates session, permission and membership.
+// Cursors never grant access, and are bound to the requested station and lane.
+func (service *Service) ReadPreparationQueuePage(ctx context.Context, token authentication.SessionToken, rawStationID, lane, rawCursor string) (PreparationQueuePage, error) {
 	if service == nil || service.lease == nil || service.sessions == nil || ctx == nil {
-		return nil, ErrInvalidService
+		return PreparationQueuePage{}, ErrInvalidService
 	}
 	stationID, err := parseID(rawStationID)
-	if err != nil {
-		return nil, ErrInvalidCommand
+	if err != nil || (lane != "active" && lane != "pending" && lane != "in_progress" && lane != "prepared") {
+		return PreparationQueuePage{}, ErrInvalidCommand
 	}
-	items := make([]PreparationQueueItem, 0)
+	var cursor *preparationQueueCursor
+	if rawCursor != "" {
+		decoded, decodeErr := base64.RawURLEncoding.DecodeString(rawCursor)
+		if decodeErr != nil {
+			return PreparationQueuePage{}, ErrInvalidCommand
+		}
+		var parsed preparationQueueCursor
+		decoder := json.NewDecoder(bytes.NewReader(decoded))
+		decoder.DisallowUnknownFields()
+		if decoder.Decode(&parsed) != nil || parsed.Version != 1 || parsed.StationID != stationID || parsed.Lane != lane || parsed.CreatedAt == "" || parsed.TaskID == "" || (lane == "active" && parsed.Rank != 0 && parsed.Rank != 1) || (lane != "active" && parsed.Rank != 0) {
+			return PreparationQueuePage{}, ErrInvalidCommand
+		}
+		var trailing any
+		if decoder.Decode(&trailing) != io.EOF {
+			return PreparationQueuePage{}, ErrInvalidCommand
+		}
+		cursor = &parsed
+	}
+	page := PreparationQueuePage{Tasks: make([]PreparationQueueItem, 0, preparationQueuePageSize), Lane: lane, PageSize: preparationQueuePageSize}
 	err = service.lease.Transaction(ctx, func(tx *sql.Tx) error {
 		authenticated, err := service.sessions.Validate(ctx, tx, token)
 		if err != nil {
@@ -143,12 +200,62 @@ func (service *Service) ReadPreparationQueue(ctx context.Context, token authenti
 		if err := authorizePreparationStation(ctx, tx, actor, stationID, authorization.PermissionOrdersPreparationRead); err != nil {
 			return err
 		}
-		rows, err := tx.QueryContext(ctx, `SELECT task.id,task.station_code,task.step_code,coalesce(table_row.display_name,''),round.modality_code,snapshot.product_name_snapshot,snapshot.applied_options_json,snapshot.quantity,task.state,task.version,task.created_at FROM order_preparation_tasks task JOIN order_preparation_line_snapshots snapshot ON snapshot.line_id=task.line_id JOIN order_preparation_rounds round ON round.id=snapshot.round_id LEFT JOIN dining_tables table_row ON table_row.id=round.table_id WHERE task.station_id=? ORDER BY CASE task.state WHEN 'pending' THEN 0 WHEN 'in_progress' THEN 1 ELSE 2 END,task.created_at,task.id LIMIT 200`, stationID)
+		statePredicate := `task.state IN ('pending','in_progress')`
+		switch lane {
+		case "pending":
+			statePredicate = `task.state='pending'`
+		case "in_progress":
+			statePredicate = `task.state='in_progress'`
+		case "prepared":
+			statePredicate = `task.state='prepared'`
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM order_preparation_tasks task WHERE task.station_id=? AND `+statePredicate, stationID).Scan(&page.TotalCount); err != nil {
+			return persistenceError(ctx)
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM order_preparation_tasks WHERE station_id=? AND state='pending'`, stationID).Scan(&page.PendingCount); err != nil {
+			return persistenceError(ctx)
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM order_preparation_tasks WHERE station_id=? AND state='in_progress'`, stationID).Scan(&page.InProgressCount); err != nil {
+			return persistenceError(ctx)
+		}
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM order_preparation_tasks WHERE station_id=? AND state='prepared'`, stationID).Scan(&page.PreparedCount); err != nil {
+			return persistenceError(ctx)
+		}
+		if cursor != nil {
+			var cursorStation catalog.ID
+			if err := tx.QueryRowContext(ctx, `SELECT station_id FROM order_preparation_tasks WHERE id=?`, cursor.TaskID).Scan(&cursorStation); err != nil || cursorStation != stationID {
+				return ErrInvalidCommand
+			}
+		}
+		cursorClause := ""
+		args := []any{stationID}
+		if cursor != nil {
+			if lane == "active" {
+				cursorClause = ` AND (CASE task.state WHEN 'in_progress' THEN 0 ELSE 1 END>? OR (CASE task.state WHEN 'in_progress' THEN 0 ELSE 1 END=? AND (task.created_at>? OR (task.created_at=? AND task.id>?))))`
+			} else {
+				cursorClause = ` AND (task.created_at>? OR (task.created_at=? AND task.id>?))`
+			}
+			if lane == "active" {
+				args = append(args, cursor.Rank, cursor.Rank, cursor.CreatedAt, cursor.CreatedAt, cursor.TaskID)
+			} else {
+				args = append(args, cursor.CreatedAt, cursor.CreatedAt, cursor.TaskID)
+			}
+		}
+		args = append(args, preparationQueuePageSize+1)
+		orderBy := `CASE task.state WHEN 'in_progress' THEN 0 ELSE 1 END,task.created_at,task.id`
+		if lane != "active" {
+			orderBy = `task.created_at,task.id`
+		}
+		rows, err := tx.QueryContext(ctx, `SELECT task.id,task.station_code,task.step_code,coalesce(table_row.display_name,''),round.modality_code,snapshot.product_name_snapshot,snapshot.applied_options_json,snapshot.quantity,task.state,task.version,task.created_at FROM order_preparation_tasks task JOIN order_preparation_line_snapshots snapshot ON snapshot.line_id=task.line_id JOIN order_preparation_rounds round ON round.id=snapshot.round_id LEFT JOIN dining_tables table_row ON table_row.id=round.table_id WHERE task.station_id=? AND `+statePredicate+cursorClause+` ORDER BY `+orderBy+` LIMIT ?`, args...)
 		if err != nil {
-			return err
+			return persistenceError(ctx)
 		}
 		defer rows.Close()
 		for rows.Next() {
+			if len(page.Tasks) == preparationQueuePageSize {
+				page.HasMore = true
+				break
+			}
 			var item PreparationQueueItem
 			var appliedJSON string
 			if err := rows.Scan(&item.TaskID, &item.StationCode, &item.StepCode, &item.Table, &item.Modality, &item.Product, &appliedJSON, &item.Quantity, &item.State, &item.Version, &item.CreatedAt); err != nil {
@@ -162,14 +269,29 @@ func (service *Service) ReadPreparationQueue(ctx context.Context, token authenti
 			for _, option := range snapshots {
 				item.Options = append(item.Options, PreparationOptionSnapshot{GroupName: option.GroupName, OptionName: option.OptionName})
 			}
-			items = append(items, item)
+			page.Tasks = append(page.Tasks, item)
 		}
-		return rows.Err()
+		if err := rows.Err(); err != nil {
+			return persistenceError(ctx)
+		}
+		if page.HasMore && len(page.Tasks) > 0 {
+			last := page.Tasks[len(page.Tasks)-1]
+			rank := 0
+			if lane == "active" && last.State == "pending" {
+				rank = 1
+			}
+			encoded, err := json.Marshal(preparationQueueCursor{Version: 1, StationID: stationID, Lane: lane, Rank: rank, CreatedAt: last.CreatedAt, TaskID: last.TaskID})
+			if err != nil {
+				return ErrPersistence
+			}
+			page.NextCursor = base64.RawURLEncoding.EncodeToString(encoded)
+		}
+		return nil
 	})
 	if err != nil {
-		return nil, err
+		return PreparationQueuePage{}, err
 	}
-	return items, nil
+	return page, nil
 }
 
 // snapshotPreparationRoutesAndCreateTasks uses only explicit, active fixture
