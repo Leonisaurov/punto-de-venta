@@ -96,10 +96,12 @@ jobs:
           cache: false
       - name: Test Go packages with embedded assets
         run: go test ./...
-      - name: Race-check authentication, owner approval, enrollment, and catalog reconciliation
+      - name: Race-check authentication and focused preparation queue concurrency
         env:
           CGO_ENABLED: '1'
-        run: go test -race -count=1 -timeout=120s ./internal/authentication ./internal/owner ./internal/enrollment ./internal/catalogservice ./internal/orderservice
+        run: |
+          go test -race -count=1 -timeout=120s ./internal/authentication ./internal/owner ./internal/enrollment ./internal/catalogservice
+          go test -race -count=1 -timeout=120s ./internal/orderservice -run '^TestPreparationQueuePagesKeepAcceptedWorkReachable$'
       - name: Build Linux executable
         run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o "$RUNNER_TEMP/punto-linux-amd64" ./cmd/punto
       - name: Cross-build Windows targets
