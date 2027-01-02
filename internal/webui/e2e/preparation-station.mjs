@@ -64,7 +64,6 @@ try {
 		}return response};window.__staleQueueTaskID=null;
 	});
 	await page.evaluate(id=>window.__staleQueueTaskID=id,taskID);
-	await page.getByRole("button",{name:"Actualizar tablero"}).click();
 	await page.waitForFunction(()=>window.__queueBodyRecords.length===1&&window.__queueBodyRecords[0].headersReceived&&typeof window.__oldQueueRelease==="function");
 	const action={operation:"preparation.task.transition",idempotency_key:"browser-station-owner-accept",task_id:taskID,expected_task_version:"1",next_state:"in_progress"};
 	const committed=await request(fixture,"/api/orders/mutations",{...owner,method:"POST",body:action});assert.equal(committed.status,200);const replay=await request(fixture,"/api/orders/mutations",{...owner,method:"POST",body:action});assert.equal(replay.status,200);
@@ -206,9 +205,11 @@ try {
 	await page.locator(`.prep-card[data-task-id="${offscreenTask.task_id}"]`).getByRole("button",{name:"Marcar preparada"}).click();await pageTaskCommit;
 	await page.getByRole("alert").getByText("El cambio se guardó, pero no pudimos actualizar el tablero. Actualiza el tablero para ver los datos.").waitFor();
 	assert.equal(pageTaskPostCount,1,"confirmed action is sent once even when the following queue read fails");assert.equal(await page.locator(".prep-notice").count(),0,"queue failure must not announce a successful refresh");assert.equal(await pendingPreparation(page,offscreenTask.task_id),null,"confirmed action clears only its exact pending intent");
-	assert.deepEqual(await taskState(fixture,cocina.id,owner,offscreenTask.task_id,"prepared"),{...offscreenTask,state:"prepared",version:"3"},"the service committed the one transition despite a transient read failure");
+	assert.deepEqual(await taskState(fixture,cocina.id,owner,offscreenTask.task_id,"prepared"),{...offscreenTask,state:"prepared",version:"3"},"the service committed the one transition despite a transient read failure");const serverInProgress=JSON.parse((await request(fixture,`/api/preparation/queue?station_id=${encodeURIComponent(cocina.id)}&lane=in_progress`,owner)).body);assert.equal(serverInProgress.tasks.some(task=>task.task_id===offscreenTask.task_id),false,"prepared task is no longer in the current in-progress queue");
 	await page.screenshot({path:path.join(screenshots,"preparation-station-refresh-recovery-desktop.png"),fullPage:true});
+	const manualQueueResponse=page.waitForResponse(response=>new URL(response.url()).pathname==="/api/preparation/queue"&&response.status()===200);
 	await page.getByRole("button",{name:"Actualizar tablero"}).click();
+	const manualQueue=await manualQueueResponse;const manualQueueBody=await manualQueue.json();console.log("PHASE manual-refresh-queue",JSON.stringify({lane:new URL(manualQueue.url()).searchParams.get("lane"),cursor:!!new URL(manualQueue.url()).searchParams.get("cursor"),count:manualQueueBody.total_count,rows:manualQueueBody.tasks.length,has_more:manualQueueBody.has_more}));
 	try { await page.getByText(/Página 1 · 50 de/).waitFor({timeout:8000}); }
 	catch { console.log("PHASE pagination-after-commit-refresh",JSON.stringify({summary:await page.locator(".prep-page-summary").allTextContents(),lane:await page.getByRole("button",{name:"En preparación"}).getAttribute("aria-pressed"),station:await page.locator("#prep-station").inputValue().catch(()=>"hidden"),cards:await page.locator(".prep-card").count(),text:(await page.locator(".prep-workspace").innerText()).slice(-1600)}));throw new Error("refresh did not recover the first in-progress page after a prepared task left page two"); }
 	assert.equal(await page.locator(`.prep-card[data-task-id="${offscreenTask.task_id}"]`).count(),0,"refresh preserves the explicitly selected in-progress lane and does not leave a prepared task there");assert.equal(await page.getByRole("button",{name:"En preparación"}).getAttribute("aria-pressed"),"true");assert.deepEqual(await taskState(fixture,cocina.id,owner,offscreenTask.task_id,"prepared"),{...offscreenTask,state:"prepared",version:"3"},"prepared task remains available in its own lane after refresh");
