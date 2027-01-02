@@ -225,7 +225,7 @@ try {
 	await page.screenshot({path:path.join(screenshots,"preparation-focus-arrival-without-click.png"),fullPage:true});
 
 	await page.evaluate(()=>window.blur());await command("revoke-station-only-preparation-read");
-	const deniedListResponse=await page.waitForResponse(response=>new URL(response.url()).pathname==="/api/preparation/stations"&&response.status()===403,{timeout:22000});
+	const deniedListResponse=await page.waitForResponse(response=>new URL(response.url()).pathname==="/api/preparation/stations"&&response.status()===403,{timeout:8000});
 	console.log("PHASE focus-revoked",JSON.stringify({status:deniedListResponse.status(),visibleTasks:await page.locator(".prep-card").count(),stationSelector:await page.locator("#prep-station").count()}));
 	await page.getByRole("alert").filter({hasText:"Ya no puedes acceder a esta estación"}).waitFor({timeout:3000});
 	assert.equal(await page.locator(".prep-card").count(),0);assert.equal(await page.locator("#prep-station").count(),0);
