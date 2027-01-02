@@ -310,7 +310,7 @@ func (application *Application) RunBrowserFixture(ctx context.Context, ready fun
 										return err
 									}
 								}
-								if startedEvents != 4 || startedAudit != 4 || startedOutbox != 4 || preparedEvents != 3 || preparedAudit != 3 || preparedOutbox != 3 {
+								if startedEvents != 5 || startedAudit != 5 || startedOutbox != 5 || preparedEvents != 3 || preparedAudit != 3 || preparedOutbox != 3 {
 									return ErrInvalidConfig
 								}
 								return nil
