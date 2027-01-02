@@ -367,7 +367,7 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
  assert.equal(lostResponse,true);
 
 	const durablePending = await page.evaluate(async () => {
-		const database = await new Promise((resolve, reject) => { const request = indexedDB.open("punto-de-venta-synthetic-pending-v1", 1); request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error); });
+		const database = await new Promise((resolve, reject) => { const request = indexedDB.open("punto-de-venta-synthetic-pending-v1"); request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error); });
 		return await new Promise((resolve, reject) => { const request = database.transaction("commands", "readonly").objectStore("commands").get("order"); request.onsuccess = () => { resolve(request.result); database.close(); }; request.onerror = () => reject(request.error); });
 	});
 	assert.ok(durablePending?.body?.idempotency_key, "pending intent and key must be durably stored");
@@ -793,7 +793,7 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 	await workspace.getByRole("status").filter({ hasText: "El servidor rechazó la versión." }).waitFor();
 	assert.equal(conflictPosts, 1, "the rejected command was sent once");
 	const savedConflict = await page.evaluate(() => new Promise((resolve, reject) => {
-		const request = indexedDB.open("punto-de-venta-synthetic-pending-v1", 1);
+		const request = indexedDB.open("punto-de-venta-synthetic-pending-v1");
 		request.onerror = () => reject(request.error);
 		request.onsuccess = () => {
 			const db = request.result;
@@ -819,7 +819,7 @@ async function qualifyOrdersWorkspace(fixture, page, loginButton) {
 	await page.waitForTimeout(150);
 	assert.equal(conflictPosts, 1, "reload and ordinary reconciliation do not retry a definitive conflict");
 	const retainedAfterReload = await page.evaluate(() => new Promise((resolve, reject) => {
-		const request = indexedDB.open("punto-de-venta-synthetic-pending-v1", 1);
+		const request = indexedDB.open("punto-de-venta-synthetic-pending-v1");
 		request.onerror = () => reject(request.error);
 		request.onsuccess = () => { const db = request.result; const tx = db.transaction("commands", "readonly"); const get = tx.objectStore("commands").get("order"); get.onsuccess = () => resolve(get.result); tx.oncomplete = () => db.close(); };
 	}));

@@ -174,7 +174,7 @@ async function main() {
   status=(await rsp).status();
   await w.getByRole("alert").waitFor();
  }
- const durable=await page.evaluate(async()=>{const db=await new Promise((resolve,reject)=>{const r=indexedDB.open("punto-de-venta-synthetic-pending-v1",1);r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)});return await new Promise((resolve,reject)=>{const r=db.transaction("commands","readonly").objectStore("commands").get("order");r.onsuccess=()=>{resolve(!!r.result);db.close()};r.onerror=()=>reject(r.error)})});
+ const durable=await page.evaluate(async()=>{const db=await new Promise((resolve,reject)=>{const r=indexedDB.open("punto-de-venta-synthetic-pending-v1");r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)});return await new Promise((resolve,reject)=>{const r=db.transaction("commands","readonly").objectStore("commands").get("order");r.onsuccess=()=>{resolve(!!r.result);db.close()};r.onerror=()=>reject(r.error)})});
  console.log("revoked table control available="+available+" POST="+status+" durable_pending="+durable+" open_account_enabled="+await open.isEnabled());
  await w.screenshot({path:path.join(screenshotDirectory,"permission-state.png")});
  assert.equal(contextual,true,"catalog refresh discarded still-valid orders context");
@@ -238,9 +238,9 @@ async function main() {
  await w.getByRole("button",{name:"Actualizar",exact:true}).click();
  await page.waitForTimeout(150);
  assert.equal(attempted,1);
- const pendingStill=await page.evaluate(async()=>{const db=await new Promise((resolve,reject)=>{const r=indexedDB.open("punto-de-venta-synthetic-pending-v1",1);r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)});return await new Promise((resolve,reject)=>{const r=db.transaction("commands","readonly").objectStore("commands").get("order");r.onsuccess=()=>{resolve(!!r.result);db.close()};r.onerror=()=>reject(r.error)})});
+ const pendingStill=await page.evaluate(async()=>{const db=await new Promise((resolve,reject)=>{const r=indexedDB.open("punto-de-venta-synthetic-pending-v1");r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)});return await new Promise((resolve,reject)=>{const r=db.transaction("commands","readonly").objectStore("commands").get("order");r.onsuccess=()=>{resolve(!!r.result);db.close()};r.onerror=()=>reject(r.error)})});
  assert.equal(pendingStill,true);
-	const pendingBody=await page.evaluate(async()=>{const db=await new Promise((resolve,reject)=>{const r=indexedDB.open("punto-de-venta-synthetic-pending-v1",1);r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)});return await new Promise((resolve,reject)=>{const r=db.transaction("commands","readonly").objectStore("commands").get("order");r.onsuccess=()=>{resolve(r.result?.body);db.close()};r.onerror=()=>reject(r.error)})});
+	const pendingBody=await page.evaluate(async()=>{const db=await new Promise((resolve,reject)=>{const r=indexedDB.open("punto-de-venta-synthetic-pending-v1");r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)});return await new Promise((resolve,reject)=>{const r=db.transaction("commands","readonly").objectStore("commands").get("order");r.onsuccess=()=>{resolve(r.result?.body);db.close()};r.onerror=()=>reject(r.error)})});
 	assert.equal(pendingBody.operation,"account.draft.split");
 	assert.equal(pendingBody.idempotency_key,splitKey);
  await w.screenshot({path:path.join(screenshotDirectory,"revoked-pending-retained.png")});

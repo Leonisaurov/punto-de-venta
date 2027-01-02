@@ -149,7 +149,7 @@ async function main() {
  console.log("overflow status="+res.status()+" code="+(await res.json()).code);
  await w.getByRole("alert").waitFor();
  await w.screenshot({path:path.join(screenshotDirectory,"overflow.png")});
- const pending=await page.evaluate(async()=>{const db=await new Promise((resolve,reject)=>{const r=indexedDB.open("punto-de-venta-synthetic-pending-v1",1);r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)});return await new Promise((resolve,reject)=>{const r=db.transaction("commands","readonly").objectStore("commands").get("order");r.onsuccess=()=>{resolve(!!r.result);db.close()};r.onerror=()=>reject(r.error)})});
+ const pending=await page.evaluate(async()=>{const db=await new Promise((resolve,reject)=>{const r=indexedDB.open("punto-de-venta-synthetic-pending-v1");r.onsuccess=()=>resolve(r.result);r.onerror=()=>reject(r.error)});return await new Promise((resolve,reject)=>{const r=db.transaction("commands","readonly").objectStore("commands").get("order");r.onsuccess=()=>{resolve(!!r.result);db.close()};r.onerror=()=>reject(r.error)})});
  const after=await page.evaluate(()=>fetch("/api/orders").then(r=>r.json()));
  assert.deepEqual(after,old);
  console.log("unchanged account="+(after.accounts[0].total_minor==="4200")+" durable_pending="+pending+" open_account_enabled="+await w.getByRole("button",{name:"Abrir cuenta"}).isEnabled());

@@ -19,7 +19,7 @@ function request(fixture, endpoint, { method="GET",cookie,csrf,body }={}) { retu
 async function login(fixture, credentialID, password) { const bootstrap=await request(fixture,"/api/csrf"); const csrf=JSON.parse(bootstrap.body).csrf_token; const response=await request(fixture,"/api/login",{method:"POST",csrf,body:{credential_id:credentialID,password}}); assert.equal(response.status,200);return {cookie:response.headers["set-cookie"].find(x=>x.startsWith("__Host-pvd_session=")).split(";",1)[0],csrf:JSON.parse(response.body).csrf_token}; }
 async function pendingPreparation(page, taskID) {
  return page.evaluate(id=>new Promise((resolve,reject)=>{
-  const open=indexedDB.open("punto-de-venta-synthetic-pending-v1",1);
+  const open=indexedDB.open("punto-de-venta-synthetic-pending-v1");
   open.onerror=()=>reject(open.error);
   open.onsuccess=()=>{const db=open.result;const tx=db.transaction("commands","readonly");const get=tx.objectStore("commands").get(`preparation:${id}`);get.onsuccess=()=>resolve(get.result??null);get.onerror=()=>reject(get.error);tx.oncomplete=()=>db.close();tx.onerror=()=>{db.close();reject(tx.error)};};
  }),taskID);
