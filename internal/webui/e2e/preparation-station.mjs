@@ -234,7 +234,7 @@ try {
 	await page.unrouteAll();
 	await page.getByRole("button",{name:/Pendientes/}).click();
 	const idsBeforeNewOrder=new Set(JSON.parse((await request(fixture,`/api/preparation/queue?station_id=${encodeURIComponent(cocina.id)}&lane=pending`,owner)).body).tasks.map(task=>task.task_id));
-	const writesBeforePoll=observedWritesDuringRefresh;await page.evaluate(()=>window.blur());await command("confirm-preparation-order-extra-3");
+	const writesBeforePoll=observedWritesDuringRefresh;await page.evaluate(()=>window.blur());await command("confirm-preparation-order-extra-4");
 	const newlyConfirmed=JSON.parse((await request(fixture,`/api/preparation/queue?station_id=${encodeURIComponent(cocina.id)}&lane=pending`,owner)).body).tasks.find(task=>!idsBeforeNewOrder.has(task.task_id));assert.ok(newlyConfirmed,"second operator's confirmed order creates a new routed station task");
 	await page.locator(`.prep-card[data-task-id="${newlyConfirmed.task_id}"]`).waitFor({timeout:9000});assert.equal(observedWritesDuringRefresh,writesBeforePoll,"background station refresh is read-only and does not send a task mutation");assert.match(await page.locator(`.prep-card[data-task-id="${newlyConfirmed.task_id}"]`).innerText(),/Sin cebolla/);
 	await page.screenshot({path:path.join(screenshots,"preparation-focus-arrival-without-click.png"),fullPage:true});
