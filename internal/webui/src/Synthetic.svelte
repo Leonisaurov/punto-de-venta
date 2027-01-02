@@ -577,13 +577,14 @@
 					denyCatalog();
 					return;
 				}
+				const wasPreparation = preparationOpen;
 				if (initial || JSON.stringify(payload.permissions) !== JSON.stringify(sessionPermissions)) clearProtected();
 				csrfToken = payload.csrf_token;
 				ordersContext = payload.client_context ?? null;
 				sessionPermissions = payload.permissions;
 				catalog = null;
 				catalogError = "";
-				view = "catalog";
+				if (!wasPreparation) view = "catalog";
 				return;
 			}
 			sessionPermissions = payload.permissions;
@@ -604,7 +605,7 @@
 	}
 
 	async function probe(): Promise<void> {
-		if (probing || view !== "catalog" || document.hidden) return;
+		if (probing || document.hidden) return;
 		const version = epoch;
 		probing = true;
 		try { await checkSession(version, false); }
@@ -622,7 +623,7 @@
 				suspended = false;
 				void bootstrap();
 			} else if (view === "catalog") {
-				void bootstrap();
+				void checkSession(epoch, false);
 			}
 		};
 		const visibility = () => document.hidden ? hide() : resume();
