@@ -92,7 +92,7 @@ try {
 	await otherCard.getByRole("button",{name:"Marcar preparada"}).click();await otherCard.getByText(/No pudimos confirmar si el cambio se guardó/i).waitFor();
 	const lostBody=await page.evaluate(()=>window.__lostPreparationBody);await page.evaluate(()=>window.__restorePreparationFetch());
 	const preparedPending=await pendingPreparation(page,otherTaskID);assert.ok(preparedPending);assert.ok(lostBody);
-	await page.reload();await page.getByRole("button",{name:"Estación de preparación"}).click();await page.getByRole("button",{name:"Consultar resultado"}).last().waitFor();
+	await page.reload();await page.getByRole("button",{name:"Estación de preparación"}).click();await page.getByRole("button",{name:"Actualizar tablero"}).click();await page.locator("#prep-station").selectOption(cocina.id);assert.equal(await page.locator("#prep-station").inputValue(),cocina.id,"operator explicitly returns to the original station before post-commit reconciliation");await page.locator(`.prep-card[data-task-id="${otherTaskID}"]`).getByRole("button",{name:"Consultar resultado"}).waitFor();
 	await page.getByRole("button",{name:"Consultar resultado"}).last().click();await page.getByText("Preparada · tarea cerrada").last().waitFor({timeout:12000});
 	assert.equal(await pendingPreparation(page,otherTaskID),null,"confirmed result clears only the matching durable intent");await command("verify-preparation-transitions");assert.ok(lostBody);
 	await page.setViewportSize({width:1440,height:900});
