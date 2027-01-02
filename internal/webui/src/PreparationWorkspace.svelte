@@ -12,11 +12,21 @@
 	};
 	type QueueLane = "active" | "pending" | "in_progress" | "prepared";
 	type QueuePage = { tasks: Task[]; lane: QueueLane; total_count: string; pending_count: string; in_progress_count: string; prepared_count: string; page_size: number; has_more: boolean; next_cursor?: string };
-	let { csrf, context, permissions, online }: { csrf: string; context: OrdersClientContext | null; permissions: string[]; online: boolean } = $props();
+	function readViewPreference(): { lane: QueueLane; page: number; focus: boolean } {
+		if (typeof window === "undefined") return { lane: "active", page: 0, focus: false };
+		try {
+			const saved = JSON.parse(window.sessionStorage.getItem("pvd.preparation.view.v1") ?? "null");
+			if (saved && ["active", "pending", "in_progress", "prepared"].includes(saved.lane) && Number.isSafeInteger(saved.page) && saved.page >= 0 && saved.page <= 1000) return { lane: saved.lane, page: saved.page, focus: saved.focus === true };
+		} catch { /* A view preference is optional; start at the active lane. */ }
+		return { lane: "active", page: 0, focus: false };
+	}
+	const initialView = readViewPreference();
+	let { csrf, context, permissions, online, onLogout }: { csrf: string; context: OrdersClientContext | null; permissions: string[]; online: boolean; onLogout: () => void } = $props();
 	let stations = $state<Station[]>([]);
 	let selectedStation = $state("");
 	let tasks = $state<Task[]>([]);
-	let queueLane = $state<QueueLane>("active");
+	let queueLane = $state<QueueLane>(initialView.lane);
+	let pageIndex = $state(initialView.page);
 	let queueCursor = $state("");
 	let queueNextCursor = $state("");
 	let previousCursors = $state<string[]>([]);
@@ -36,6 +46,13 @@
 	let busyOwner = 0;
 	let identityKey = "";
 	let mounted = true;
+	let focusMode = $state(initialView.focus);
+	let workspaceElement: HTMLElement;
+	let lastUpdatedAt = $state(0);
+	let browserFullscreen = $state(false);
+	function saveViewPreference(): void {
+		try { window.sessionStorage.setItem("pvd.preparation.view.v1", JSON.stringify({ lane: queueLane, page: pageIndex, focus: focusMode })); } catch { /* Protected task data is never stored here. */ }
+	}
 	let authorizedToRead = $derived(permissions.includes("orders.preparation.read"));
 	let authorizedToWork = $derived(permissions.includes("orders.preparation.work"));
 	let activeStation = $derived(stations.find(station => station.id === selectedStation));
@@ -160,6 +177,22 @@
 			if (!selectedStation) { tasks = []; ready = true; return "updated"; }
 			const queueResult = await loadQueue(session, sequence, selectedStation, queueLane, queueCursor);
 			if (queueResult !== "updated") return queueResult;
+			if (!queueCursor && pageIndex > 0) {
+				let restoreFailed = false;
+				for (let index = 0; index < pageIndex; index++) {
+					if (!queueHasMore || !queueNextCursor) { restoreFailed = true; break; }
+					previousCursors = [...previousCursors, queueCursor];
+					queueCursor = queueNextCursor;
+					const restored = await loadQueue(session, sequence, selectedStation, queueLane, queueCursor);
+					if (restored !== "updated") return restored;
+				}
+				if (restoreFailed) {
+					pageIndex = 0; queueCursor = ""; previousCursors = []; queueNextCursor = "";
+					notice = "La lista cambió y esa página ya no está disponible. Se abrió la primera página.";
+					const firstPage = await loadQueue(session, sequence, selectedStation, queueLane, "");
+					if (firstPage !== "updated") return firstPage;
+				}
+			}
 			if (!stillCurrent(session, sequence)) return "superseded";
 			await readPending(session, tasks, sequence);
 			return stillCurrent(session, sequence) ? "updated" : "superseded";
@@ -188,6 +221,7 @@
 		queueTotal = payload.total_count;
 		queueHasMore = payload.has_more;
 		queueNextCursor = payload.next_cursor ?? "";
+		lastUpdatedAt = Date.now();
 		ready = true;
 		return "updated";
 	}
@@ -197,6 +231,8 @@
 		if (!stations.some(station => station.id === next)) return;
 		selectedStation = next;
 		tasks = [];
+		pageIndex = 0;
+		saveViewPreference();
 		queueCursor = "";
 		queueNextCursor = "";
 		previousCursors = [];
@@ -215,6 +251,8 @@
 	async function chooseLane(next: QueueLane): Promise<void> {
 		if (next === queueLane || busy || !activeStation) return;
 		queueLane = next;
+		pageIndex = 0;
+		saveViewPreference();
 		queueCursor = "";
 		queueNextCursor = "";
 		previousCursors = [];
@@ -244,7 +282,7 @@
 		const sequence = ++requestSequence;
 		busy = true;
 		busyOwner = sequence;
-		try { const result = await loadQueue(session, sequence, selectedStation, queueLane, nextCursor); if (result === "updated" && stillCurrent(session, sequence)) await readPending(session, tasks, sequence); }
+		try { const result = await loadQueue(session, sequence, selectedStation, queueLane, nextCursor); if (result === "updated" && stillCurrent(session, sequence)) { pageIndex = direction === "next" ? pageIndex + 1 : Math.max(0, pageIndex - 1); saveViewPreference(); await readPending(session, tasks, sequence); } }
 		catch (cause) { if (stillCurrent(session, sequence)) { clearQueuePreservingStation(); error = cause instanceof Error ? cause.message : "No se pudo abrir la página."; } }
 		finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; } }
 	}
@@ -372,18 +410,37 @@
 	function revalidateOnFocus(): void { void refresh(); }
 	function clearOnVisibilityChange(): void { if (document.visibilityState === "visible") void refresh(); else clearProtected(); }
 	function updateConnection(): void { networkAvailable = navigator.onLine; if (!networkAvailable) clearProtected(); else void refresh(); }
+	function toggleFocusMode(): void { if (focusMode && browserFullscreen) { void leaveBrowserFullscreen(); return; } focusMode = !focusMode; saveViewPreference(); }
+	async function enterBrowserFullscreen(): Promise<void> {
+		if (!workspaceElement?.requestFullscreen) { notice = "La pantalla completa del navegador no está disponible. El modo de enfoque sigue activo."; focusMode = true; return; }
+		try { await workspaceElement.requestFullscreen(); focusMode = true; saveViewPreference(); }
+		catch { notice = "El navegador no permitió la pantalla completa. Puedes seguir usando el modo de enfoque."; focusMode = true; saveViewPreference(); }
+	}
+	async function leaveBrowserFullscreen(): Promise<void> {
+		if (document.fullscreenElement && document.exitFullscreen) {
+			try { await document.exitFullscreen(); } catch { /* Keep the in-app exit available. */ }
+		}
+		focusMode = false; saveViewPreference();
+	}
+	function noteFullscreenChange(): void { browserFullscreen = document.fullscreenElement === workspaceElement; if (!document.fullscreenElement) { focusMode = false; saveViewPreference(); } }
 
 	onMount(() => {
 		window.addEventListener("focus", revalidateOnFocus);
 		document.addEventListener("visibilitychange", clearOnVisibilityChange);
 		window.addEventListener("online", updateConnection);
 		window.addEventListener("offline", updateConnection);
+		document.addEventListener("fullscreenchange", noteFullscreenChange);
+		const refreshTimer = window.setInterval(() => {
+			if (document.visibilityState === "visible" && !busy && !busyOwner && authorizedToRead && currentSession()) void refresh();
+		}, 5000);
 		return () => {
 			mounted = false;
 			window.removeEventListener("focus", revalidateOnFocus);
 			document.removeEventListener("visibilitychange", clearOnVisibilityChange);
 			window.removeEventListener("online", updateConnection);
 			window.removeEventListener("offline", updateConnection);
+			document.removeEventListener("fullscreenchange", noteFullscreenChange);
+			window.clearInterval(refreshTimer);
 		};
 	});
 
@@ -397,14 +454,21 @@
 		else clearProtected();
 	});
 
-	onDestroy(() => { mounted = false; requestSequence++; clearProtected(); });
+	onDestroy(() => { mounted = false; requestSequence++; if (typeof document !== "undefined" && document.fullscreenElement === workspaceElement && document.exitFullscreen) void document.exitFullscreen().catch(() => {}); clearProtected(); });
 </script>
 
-<section class="prep-workspace" aria-labelledby="prep-title">
+<section bind:this={workspaceElement} class={focusMode ? "prep-workspace prep-focus" : "prep-workspace"} aria-labelledby="prep-title">
 	<header class="prep-header">
-		<div><h2 id="prep-title">Tareas de preparación</h2><p>Trabajo de la estación seleccionada</p></div>
-		<button type="button" class="prep-button secondary" onclick={() => void refresh()} disabled={busy || !online || !networkAvailable || !authorizedToRead}>Actualizar tablero</button>
+		<div><h2 id="prep-title">Pedidos de estación</h2><p>{#if activeStation}{activeStation.name}{:else}Estación no disponible{/if}{#if lastUpdatedAt} · Actualizado {new Intl.DateTimeFormat("es-MX", { timeStyle: "short" }).format(new Date(lastUpdatedAt))}{/if}</p></div>
+		<div class="prep-header-actions">
+			<button type="button" class="prep-button secondary" aria-pressed={focusMode} onclick={toggleFocusMode}>{focusMode ? "Salir del enfoque" : "Enfocar pedidos"}</button>
+			{#if focusMode}<button type="button" class="prep-button secondary" onclick={() => void enterBrowserFullscreen()}>Pantalla completa</button>{/if}
+			{#if browserFullscreen}<button type="button" class="prep-button secondary" onclick={() => void leaveBrowserFullscreen()}>Salir de pantalla completa</button>{/if}
+			<button type="button" class="prep-button secondary" onclick={() => void refresh()} disabled={busy || !online || !networkAvailable || !authorizedToRead}>Actualizar tablero</button>
+			{#if focusMode}<button type="button" class="prep-button secondary" onclick={onLogout}>Cerrar sesión</button>{/if}
+		</div>
 	</header>
+	<p class="prep-connectivity" role="status">{#if !online || !networkAvailable}Sin conexión · tareas ocultas{:else if busy}Actualizando tablero…{:else}Conexión activa{/if}</p>
 
 	{#if !online || !networkAvailable}
 		<p class="prep-alert" role="status">Sin conexión. Se ocultó el contenido protegido. No se enviará ninguna acción.</p>
@@ -483,11 +547,12 @@
 
 <style>
 	.prep-workspace{max-width:980px;margin:1.25rem auto;padding:clamp(.85rem,3vw,1.5rem);border:1px solid #cbd5e1;border-radius:1rem;background:#fff;color:#172033}
-	.prep-header{display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap}.prep-header h2{margin:0;font-size:1.45rem}.prep-header p{margin:.35rem 0 0;color:#475569}
+	.prep-workspace.prep-focus{position:fixed;inset:0;z-index:2147483000;box-sizing:border-box;width:100%;max-width:none;min-height:100vh;min-height:100dvh;margin:0;padding:clamp(1rem,3vw,2rem);overflow:auto;border:0;border-radius:0;background:#f1f5f9}.prep-workspace.prep-focus .prep-list{grid-template-columns:repeat(auto-fit,minmax(min(100%,22rem),1fr));gap:1.15rem}.prep-workspace.prep-focus .prep-card{padding:clamp(1rem,2vw,1.6rem);gap:.65rem}.prep-workspace.prep-focus .prep-card h3{font-size:clamp(1.35rem,2.4vw,2rem)}.prep-workspace.prep-focus .prep-detail{font-size:clamp(1.05rem,1.5vw,1.25rem)}.prep-workspace.prep-focus .prep-button{min-height:56px;font-size:1.05rem}
+	.prep-header{display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap}.prep-header h2{margin:0;font-size:1.45rem}.prep-header p{margin:.35rem 0 0;color:#475569}.prep-header-actions{display:flex;gap:.5rem;flex-wrap:wrap}.prep-connectivity{margin:.6rem 0;color:#334155;font-weight:650}
 	.prep-selector{display:grid;gap:.45rem;max-width:26rem;margin:1rem 0}.prep-selector label{font-weight:700}.prep-selector select{min-height:48px;border:1px solid #64748b;border-radius:.6rem;padding:.65rem .75rem;background:#fff;color:inherit;font:inherit}
 	.prep-lanes{display:flex;gap:.45rem;overflow-x:auto;padding:.2rem 0}.prep-lane{min-height:48px;flex:1 0 auto;padding:.55rem .7rem;border:1px solid #94a3b8;border-radius:.6rem;background:#fff;color:#164e63;font:inherit;font-weight:700}.prep-lane[aria-pressed="true"]{background:#164e63;color:#fff;border-color:#164e63}.prep-lane span{margin-left:.2rem}.prep-page-summary{margin:.7rem 0;color:#334155}.prep-pagination{display:flex;justify-content:space-between;gap:.7rem;margin-top:.8rem}
 	.prep-list{list-style:none;padding:0;margin:1rem 0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,18rem),1fr));gap:.9rem}.prep-card{display:flex;flex-direction:column;align-items:flex-start;gap:.4rem;padding:1rem;border:1px solid #cbd5e1;border-radius:.85rem;background:#f8fafc}.prep-card-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:.8rem;width:100%}.prep-card h3{margin:0;font-size:1.15rem}.prep-card p{margin:.2rem 0}.prep-detail{line-height:1.5}.prep-time{font-size:.9rem;color:#475569}.prep-card-heading span{padding:.25rem .55rem;border-radius:999px;font-size:.85rem;font-weight:700;white-space:nowrap}.pending{background:#fef3c7;color:#713f12}.progress{background:#dbeafe;color:#1e3a8a}.prepared{background:#dcfce7;color:#14532d}
 	.prep-button{min-height:48px;padding:.7rem 1rem;border-radius:.65rem;border:2px solid transparent;font:inherit;font-weight:700;cursor:pointer}.prep-button:focus-visible,.prep-selector select:focus-visible,.prep-lane:focus-visible{outline:3px solid #0f766e;outline-offset:2px}.prep-button:disabled,.prep-lane:disabled{opacity:.55;cursor:not-allowed}.primary{background:#0f766e;color:white}.secondary{background:white;color:#164e63;border-color:#94a3b8}.prep-alert,.prep-pending{padding:.8rem 1rem;border-radius:.65rem;background:#fff7ed;border:1px solid #fdba74;color:#7c2d12}.prep-notice{padding:.8rem 1rem;border-radius:.65rem;background:#ecfdf5;border:1px solid #86efac;color:#14532d}.prep-empty{padding:1rem;border-radius:.6rem;background:#f1f5f9;color:#334155}.prep-terminal{font-weight:700;color:#166534;margin-top:.5rem!important}.prep-actions{display:flex;gap:.5rem;flex-wrap:wrap}
-	@media(max-width:560px){.prep-header{align-items:stretch}.prep-header .prep-button{width:100%}.prep-card{padding:.85rem}.prep-card-heading{flex-wrap:wrap}.prep-pagination .prep-button{flex:1 1 0;padding-inline:.5rem}}
+	@media(max-width:560px){.prep-header{align-items:stretch}.prep-header-actions{display:grid;grid-template-columns:1fr 1fr}.prep-header-actions .prep-button{width:100%;padding:.65rem .45rem}.prep-card{padding:.85rem}.prep-card-heading{flex-wrap:wrap}.prep-pagination .prep-button{flex:1 1 0;padding-inline:.5rem}.prep-workspace.prep-focus .prep-header-actions{grid-template-columns:1fr 1fr}}
 	@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}}
 </style>

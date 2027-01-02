@@ -864,7 +864,7 @@
 				</div>
 			</div>
 			{#if preparationOpen}
-				<PreparationWorkspace csrf={csrfToken} context={ordersContext} permissions={sessionPermissions} online={view === "catalog" && !suspended} />
+				<PreparationWorkspace csrf={csrfToken} context={ordersContext} permissions={sessionPermissions} online={view === "catalog" && !suspended} onLogout={logout} />
 			{/if}
 			{#if sessionPermissions.includes("catalog.read")}
 			{#if ordersOpen && can("orders.read")}
