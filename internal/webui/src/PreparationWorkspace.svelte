@@ -408,6 +408,17 @@
 		try {
 			const response = await fetch(`/api/orders/reconcile?station_id=${encodeURIComponent(selectedStation)}`, { method: "POST", credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(8000), headers: { "Content-Type": "application/json", "X-CSRF-Token": session.csrf }, body: JSON.stringify(entry.body) });
 			if (!stillCurrent(session, sequence)) return;
+			if (!entry.preparation_station_id && response.status === 404) {
+				const stationResponse = await fetch("/api/preparation/stations", { credentials: "same-origin", cache: "no-store", headers: { "X-CSRF-Token": session.csrf }, signal: AbortSignal.timeout(8000) });
+				if (!stillCurrent(session, sequence)) return;
+				if (isAccessDenied(stationResponse.status)) { denyCurrentAccess(stationResponse.status); return; }
+				if (!stationResponse.ok) { clearProtected(); error = "No pudimos comprobar el acceso a la estación. Actualiza el tablero antes de continuar."; return; }
+				const stationPayload: unknown = await stationResponse.json();
+				if (!stillCurrent(session, sequence)) return;
+				if (!validStations(stationPayload) || !stationPayload.stations.some(station => station.id === selectedStation)) { denyCurrentAccess(404); return; }
+				notice = "No pudimos consultar este cambio en la estación elegida. Elige la estación donde iniciaste el cambio.";
+				return;
+			}
 			if (isAccessDenied(response.status)) { denyCurrentAccess(response.status); return; }
 			if (!response.ok) throw new Error("No se pudo consultar el resultado. El cambio podría seguir en curso.");
 			const body: unknown = await response.json();
