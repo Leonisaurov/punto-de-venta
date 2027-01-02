@@ -12,13 +12,13 @@
 	};
 	type QueueLane = "active" | "pending" | "in_progress" | "prepared";
 	type QueuePage = { tasks: Task[]; lane: QueueLane; total_count: string; pending_count: string; in_progress_count: string; prepared_count: string; page_size: number; has_more: boolean; next_cursor?: string };
-	function readViewPreference(): { lane: QueueLane; page: number; focus: boolean } {
-		if (typeof window === "undefined") return { lane: "active", page: 0, focus: false };
+	function readViewPreference(): { lane: QueueLane; page: number; stationIndex: number; focus: boolean } {
+		if (typeof window === "undefined") return { lane: "active", page: 0, stationIndex: 0, focus: false };
 		try {
 			const saved = JSON.parse(window.sessionStorage.getItem("pvd.preparation.view.v1") ?? "null");
-			if (saved && ["active", "pending", "in_progress", "prepared"].includes(saved.lane) && Number.isSafeInteger(saved.page) && saved.page >= 0 && saved.page <= 1000) return { lane: saved.lane, page: saved.page, focus: saved.focus === true };
+			if (saved && ["active", "pending", "in_progress", "prepared"].includes(saved.lane) && Number.isSafeInteger(saved.page) && saved.page >= 0 && saved.page <= 1000 && Number.isSafeInteger(saved.stationIndex) && saved.stationIndex >= 0 && saved.stationIndex <= 1000) return { lane: saved.lane, page: saved.page, stationIndex: saved.stationIndex, focus: saved.focus === true };
 		} catch { /* A view preference is optional; start at the active lane. */ }
-		return { lane: "active", page: 0, focus: false };
+		return { lane: "active", page: 0, stationIndex: 0, focus: false };
 	}
 	const initialView = readViewPreference();
 	let { csrf, context, permissions, online, onLogout }: { csrf: string; context: OrdersClientContext | null; permissions: string[]; online: boolean; onLogout: () => void } = $props();
@@ -27,6 +27,7 @@
 	let tasks = $state<Task[]>([]);
 	let queueLane = $state<QueueLane>(initialView.lane);
 	let pageIndex = $state(initialView.page);
+	let stationIndex = $state(initialView.stationIndex);
 	let queueCursor = $state("");
 	let queueNextCursor = $state("");
 	let previousCursors = $state<string[]>([]);
@@ -51,7 +52,7 @@
 	let lastUpdatedAt = $state(0);
 	let browserFullscreen = $state(false);
 	function saveViewPreference(): void {
-		try { window.sessionStorage.setItem("pvd.preparation.view.v1", JSON.stringify({ lane: queueLane, page: pageIndex, focus: focusMode })); } catch { /* Protected task data is never stored here. */ }
+		try { window.sessionStorage.setItem("pvd.preparation.view.v1", JSON.stringify({ lane: queueLane, page: pageIndex, stationIndex, focus: focusMode })); } catch { /* Station IDs, cursors and protected task data are never stored here. */ }
 	}
 	let authorizedToRead = $derived(permissions.includes("orders.preparation.read"));
 	let authorizedToWork = $derived(permissions.includes("orders.preparation.work"));
@@ -170,7 +171,8 @@
 			stations = payload.stations;
 			stationListReady = true;
 			if (!stations.some(station => station.id === selectedStation)) {
-				selectedStation = stations[0]?.id ?? "";
+				selectedStation = stations[stationIndex]?.id ?? stations[0]?.id ?? "";
+				stationIndex = Math.max(0, stations.findIndex(station => station.id === selectedStation));
 				queueCursor = "";
 				previousCursors = [];
 			}
@@ -230,6 +232,7 @@
 		const next = (event.currentTarget as HTMLSelectElement).value;
 		if (!stations.some(station => station.id === next)) return;
 		selectedStation = next;
+		stationIndex = Math.max(0, stations.findIndex(station => station.id === next));
 		tasks = [];
 		pageIndex = 0;
 		saveViewPreference();
