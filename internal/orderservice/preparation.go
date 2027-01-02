@@ -484,12 +484,13 @@ type ReconcilePreparationTaskResult struct {
 
 // ReconcilePreparationTask is read-only and requires the current work grant and
 // the exact transition intent. A missing or mismatched key remains inconclusive.
-func (service *Service) ReconcilePreparationTask(ctx context.Context, token authentication.SessionToken, key, rawTaskID string, expectedVersion int64, nextState string) (ReconcilePreparationTaskResult, error) {
+func (service *Service) ReconcilePreparationTask(ctx context.Context, token authentication.SessionToken, expectedStationID, key, rawTaskID string, expectedVersion int64, nextState string) (ReconcilePreparationTaskResult, error) {
 	if service == nil || service.lease == nil || service.sessions == nil || ctx == nil {
 		return ReconcilePreparationTaskResult{}, ErrInvalidService
 	}
 	taskID, err := parseID(rawTaskID)
-	if err != nil || !validKey(key) || expectedVersion <= 0 || !validPreparationTransition(nextState) {
+	expectedStation, stationErr := parseID(expectedStationID)
+	if err != nil || stationErr != nil || !validKey(key) || expectedVersion <= 0 || !validPreparationTransition(nextState) {
 		return ReconcilePreparationTaskResult{}, ErrInvalidCommand
 	}
 	intent := struct {
@@ -524,6 +525,9 @@ func (service *Service) ReconcilePreparationTask(ctx context.Context, token auth
 			return ErrNotFound
 		} else if err != nil {
 			return persistenceError(ctx)
+		}
+		if stationID != expectedStation {
+			return ErrNotFound
 		}
 		if err := authorizePreparationStation(ctx, tx, actor, stationID, authorization.PermissionOrdersPreparationWork); err != nil {
 			return err

@@ -820,7 +820,8 @@ func (handler *syntheticHandler) reconcileOrders(w http.ResponseWriter, request 
 			http.Error(w, "versión inválida", http.StatusBadRequest)
 			return
 		}
-		reconciliation, reconcileErr := handler.orders.ReconcilePreparationTask(request.Context(), token, input.Key, input.TaskID, taskVersion, input.NextState)
+		stationID := request.URL.Query().Get("station_id")
+		reconciliation, reconcileErr := handler.orders.ReconcilePreparationTask(request.Context(), token, stationID, input.Key, input.TaskID, taskVersion, input.NextState)
 		if reconcileErr != nil {
 			handler.writeOrderError(w, request, reconcileErr)
 			return

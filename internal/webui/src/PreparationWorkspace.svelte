@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { onDestroy, onMount } from "svelte";
 	import {
-		clearPendingPreparation, loadPendingPreparation, markPendingPreparationConflict,
+		clearPendingPreparation, loadPendingPreparation, listPendingPreparations, markPendingPreparationConflict,
 		savePendingPreparation, type OrdersClientContext, type PendingOrder,
 	} from "./pending-orders";
 
@@ -29,6 +29,7 @@
 	let networkAvailable = $state(typeof navigator === "undefined" || navigator.onLine);
 	let pendingByTask = $state.raw<Record<string, PendingOrder>>({});
 	let pendingOtherByTask = $state<Record<string, boolean>>({});
+	let offPagePending = $state<string[]>([]);
 	let notice = $state("");
 	let error = $state("");
 	let requestSequence = 0;
@@ -58,6 +59,7 @@
 		tasks = [];
 		pendingByTask = {};
 		pendingOtherByTask = {};
+		offPagePending = [];
 		queueCursor = "";
 		queueNextCursor = "";
 		previousCursors = [];
@@ -109,14 +111,22 @@
 	async function readPending(session: Session, items: Task[], sequence?: number): Promise<void> {
 		const own: Record<string, PendingOrder> = {};
 		const other: Record<string, boolean> = {};
+		const all = await listPendingPreparations(session.actor_id, session.installation_id);
+		if (!stillCurrent(session, sequence)) return;
+		for (const { task_id, entry } of all) {
+			if (entry.preparation_station_id && entry.preparation_station_id !== selectedStation) continue;
+			own[task_id] = entry;
+		}
 		for (const task of items) {
 			const entry = await loadPendingPreparation(task.task_id);
 			if (!stillCurrent(session, sequence)) return;
-			if (entry && owns(entry, session)) own[task.task_id] = entry;
+			if (entry && owns(entry, session) && (!entry.preparation_station_id || entry.preparation_station_id === selectedStation)) own[task.task_id] = entry;
 			else if (entry) other[task.task_id] = true;
 		}
 		pendingByTask = own;
 		pendingOtherByTask = other;
+		const visible = new Set(items.map(task => task.task_id));
+		offPagePending = Object.keys(own).filter(taskID => !visible.has(taskID));
 	}
 
 	async function refresh(): Promise<"updated" | "unavailable" | "denied" | "superseded"> {
@@ -243,11 +253,6 @@
 		if (result === "updated") notice = successText;
 		else if (result === "unavailable") { notice = ""; error = "El cambio se guardó, pero no pudimos actualizar el tablero. Actualiza el tablero para ver los datos."; }
 	}
-	function laneForIntent(entry: PendingOrder): QueueLane | null {
-		const state = entry.body.next_state;
-		return state === "pending" || state === "in_progress" || state === "prepared" ? state : null;
-	}
-
 	async function transition(task: Task, nextState: "in_progress" | "prepared"): Promise<void> {
 		const session = currentSession();
 		if (!session || !activeStation || !taskCanAct(task.task_id)) { error = "La sesión, conexión o autorización no está disponible."; return; }
@@ -261,7 +266,7 @@
 			if (!stillCurrent(session, sequence)) return;
 			if (taskIntent(task.task_id) || taskIntentOther(task.task_id)) throw new Error("Esta tarea tiene una intención pendiente. Comprueba el resultado antes de continuar.");
 			if (!authorizedToWork) throw new Error("No tienes permiso vigente para cambiar el estado.");
-			const entry: PendingOrder = { actor_id: session.actor_id, installation_id: session.installation_id, body: {
+			const entry: PendingOrder = { actor_id: session.actor_id, installation_id: session.installation_id, preparation_station_id: selectedStation, body: {
 				operation: "preparation.task.transition", idempotency_key: crypto.randomUUID(), task_id: task.task_id,
 				expected_task_version: task.version, next_state: nextState,
 			} };
@@ -283,9 +288,6 @@
 			if (!stillCurrent(session, sequence)) return;
 			await clearPendingPreparation(task.task_id, entry);
 			const remaining = { ...pendingByTask }; delete remaining[task.task_id]; pendingByTask = remaining;
-			queueLane = nextState;
-			queueCursor = "";
-			previousCursors = [];
 			const result = await refresh();
 			afterConfirmedChange(result, nextState === "in_progress" ? "La tarea pasó a preparación." : "La tarea quedó preparada.");
 		} catch (cause) { if (stillCurrent(session, sequence)) error = cause instanceof Error ? cause.message : "Resultado incierto; no se reintentó."; }
@@ -301,7 +303,7 @@
 		busy = true;
 		error = "";
 		try {
-			const response = await fetch("/api/orders/reconcile", { method: "POST", credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(8000), headers: { "Content-Type": "application/json", "X-CSRF-Token": session.csrf }, body: JSON.stringify(entry.body) });
+			const response = await fetch(`/api/orders/reconcile?station_id=${encodeURIComponent(selectedStation)}`, { method: "POST", credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(8000), headers: { "Content-Type": "application/json", "X-CSRF-Token": session.csrf }, body: JSON.stringify(entry.body) });
 			if (!stillCurrent(session, sequence)) return;
 			if (isAccessDenied(response.status)) { denyCurrentAccess(response.status); return; }
 			if (!response.ok) throw new Error("No se pudo consultar el resultado. El cambio podría seguir en curso.");
@@ -312,8 +314,6 @@
 			await clearPendingPreparation(taskID, entry);
 			if (!stillCurrent(session, sequence)) return;
 			const remaining = { ...pendingByTask }; delete remaining[taskID]; pendingByTask = remaining;
-			const committedLane = laneForIntent(entry);
-			if (committedLane) { queueLane = committedLane; queueCursor = ""; previousCursors = []; }
 			const result = await refresh();
 			afterConfirmedChange(result, "El cambio se guardó.");
 		} catch (cause) { if (stillCurrent(session, sequence)) error = cause instanceof Error ? cause.message : "No se pudo reconciliar."; }
@@ -340,8 +340,6 @@
 			if (!stillCurrent(session, sequence)) return;
 			await clearPendingPreparation(taskID, entry);
 			const remaining = { ...pendingByTask }; delete remaining[taskID]; pendingByTask = remaining;
-			const committedLane = laneForIntent(entry);
-			if (committedLane) { queueLane = committedLane; queueCursor = ""; previousCursors = []; }
 			const result = await refresh();
 			afterConfirmedChange(result, "El cambio se guardó.");
 		} catch (cause) { if (stillCurrent(session, sequence)) error = cause instanceof Error ? cause.message : "No se pudo recuperar la intención."; }
@@ -427,6 +425,16 @@
 				<button type="button" class="prep-lane" aria-pressed={queueLane === lane} onclick={() => void chooseLane(lane)} disabled={busy || !online || !networkAvailable}>{laneLabel(lane)} <span>{laneCount(lane)}</span></button>
 			{/each}
 		</nav>
+		{#if offPagePending.length > 0}
+			<aside class="prep-pending" aria-label="Cambios pendientes de consulta">
+				<p>Hay {offPagePending.length} cambio{offPagePending.length === 1 ? "" : "s"} guardado{offPagePending.length === 1 ? "" : "s"} que no aparece{offPagePending.length === 1 ? "" : "n"} en esta página. Consultar no vuelve a enviar el cambio.</p>
+				<div class="prep-actions">
+					{#each offPagePending as taskID, index (taskID)}
+						<button type="button" class="prep-button secondary" onclick={() => void reconcile(taskID)} disabled={busy || !online || !networkAvailable || !authorizedToWork}>Consultar cambio guardado {index + 1}</button>
+					{/each}
+				</div>
+			</aside>
+		{/if}
 		{#if busy && !ready}<p class="prep-empty" aria-live="polite">Actualizando estación…</p>
 		{:else if tasks.length === 0}<p class="prep-empty">No hay tareas en esta lista.</p>
 		{:else}

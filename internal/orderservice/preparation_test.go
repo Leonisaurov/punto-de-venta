@@ -207,7 +207,7 @@ func TestPreparationTaskStrictAcceptanceReplayPermissionAndConcurrentCompletion(
 		if _, err := service.AdvancePreparationTask(ctx, tokenB, "prep-guessed-task", task.ID.String(), 2, "prepared"); !errors.Is(err, ErrNotFound) {
 			return fmt.Errorf("cross-station guessed task=%v", err)
 		}
-		if _, err := service.ReconcilePreparationTask(ctx, tokenB, "prep-start", task.ID.String(), 1, "in_progress"); !errors.Is(err, ErrNotFound) {
+		if _, err := service.ReconcilePreparationTask(ctx, tokenB, stationID.String(), "prep-start", task.ID.String(), 1, "in_progress"); !errors.Is(err, ErrNotFound) {
 			return fmt.Errorf("cross-station guessed reconciliation=%v", err)
 		}
 		if err := seedPreparationMembership(ctx, lease, stationID, orderTestActorB); err != nil {
@@ -227,9 +227,12 @@ func TestPreparationTaskStrictAcceptanceReplayPermissionAndConcurrentCompletion(
 		if _, err := service.AdvancePreparationTask(ctx, tokenA, "prep-start", task.ID.String(), 1, "prepared"); !errors.Is(err, ErrIdempotencyConflict) {
 			return fmt.Errorf("same key with changed transition=%v", err)
 		}
-		reconciled, err := service.ReconcilePreparationTask(ctx, tokenA, "prep-start", task.ID.String(), 1, "in_progress")
+		reconciled, err := service.ReconcilePreparationTask(ctx, tokenA, stationID.String(), "prep-start", task.ID.String(), 1, "in_progress")
 		if err != nil || !reconciled.Confirmed {
 			return fmt.Errorf("start reconcile=%+v err=%v", reconciled, err)
+		}
+		if _, err := service.ReconcilePreparationTask(ctx, tokenA, barStationID.String(), "prep-start", task.ID.String(), 1, "in_progress"); !errors.Is(err, ErrNotFound) {
+			return fmt.Errorf("reconcile with a different selected station=%v", err)
 		}
 		stations, err := service.ListPreparationStations(ctx, tokenA)
 		if err != nil || len(stations) != 1 || stations[0].ID != stationID {
@@ -260,7 +263,7 @@ func TestPreparationTaskStrictAcceptanceReplayPermissionAndConcurrentCompletion(
 		if _, err := service.AdvancePreparationTask(ctx, tokenA, "prep-start", task.ID.String(), 1, "in_progress"); !errors.Is(err, ErrNotFound) {
 			return fmt.Errorf("revoked exact replay=%v", err)
 		}
-		if _, err := service.ReconcilePreparationTask(ctx, tokenA, "prep-start", task.ID.String(), 1, "in_progress"); !errors.Is(err, ErrNotFound) {
+		if _, err := service.ReconcilePreparationTask(ctx, tokenA, stationID.String(), "prep-start", task.ID.String(), 1, "in_progress"); !errors.Is(err, ErrNotFound) {
 			return fmt.Errorf("revoked reconcile=%v", err)
 		}
 		if err := lease.Transaction(ctx, func(tx *sql.Tx) error {
@@ -269,7 +272,7 @@ func TestPreparationTaskStrictAcceptanceReplayPermissionAndConcurrentCompletion(
 		}); err != nil {
 			return err
 		}
-		absent, err := service.ReconcilePreparationTask(ctx, tokenA, "prep-absent", task.ID.String(), 1, "in_progress")
+		absent, err := service.ReconcilePreparationTask(ctx, tokenA, stationID.String(), "prep-absent", task.ID.String(), 1, "in_progress")
 		if err != nil || absent.Confirmed {
 			return fmt.Errorf("absent reconcile=%+v err=%v", absent, err)
 		}
@@ -282,7 +285,7 @@ func TestPreparationTaskStrictAcceptanceReplayPermissionAndConcurrentCompletion(
 		if _, err := service.AdvancePreparationTask(ctx, tokenA, "prep-start", task.ID.String(), 1, "in_progress"); !errors.Is(err, ErrForbidden) {
 			return fmt.Errorf("revoked exact replay=%v", err)
 		}
-		if _, err := service.ReconcilePreparationTask(ctx, tokenA, "prep-start", task.ID.String(), 1, "in_progress"); !errors.Is(err, ErrForbidden) {
+		if _, err := service.ReconcilePreparationTask(ctx, tokenA, stationID.String(), "prep-start", task.ID.String(), 1, "in_progress"); !errors.Is(err, ErrForbidden) {
 			return fmt.Errorf("revoked reconciliation=%v", err)
 		}
 		if err := grantPreparationWork(ctx, lease, orderTestRoleA); err != nil {
@@ -499,15 +502,17 @@ func TestPreparationQueuePagesKeepAcceptedWorkReachable(t *testing.T) {
 func TestPreparedTaskIsTerminalAndExactReplaySurvivesVaultReopenAndMigration(t *testing.T) {
 	fixture := newOrderFixture(t, 125, 0)
 	var taskID catalog.ID
+	var stationID catalog.ID
 	var savedFinishJSON []byte
 	fixture.withServices(t, func(ctx context.Context, lease *keycustody.StoreLease, service *Service, _ *catalogservice.SessionReader, tokenA, _ authentication.SessionToken) error {
+		var err error
 		if err := service.ConfigureProductInventory(ctx, tokenA, "terminal-inventory", fixture.productID.String(), 0, true, 5); err != nil {
 			return err
 		}
 		if err := grantPreparationWork(ctx, lease, orderTestRoleA); err != nil {
 			return err
 		}
-		stationID, err := seedPreparationRoute(ctx, lease, fixture.productID, "kitchen", "shared", "shared")
+		stationID, err = seedPreparationRoute(ctx, lease, fixture.productID, "kitchen", "shared", "shared")
 		if err != nil {
 			return err
 		}
@@ -551,7 +556,7 @@ func TestPreparedTaskIsTerminalAndExactReplaySurvivesVaultReopenAndMigration(t *
 		if err != nil || marshalErr != nil || !bytes.Equal(replayJSON, savedFinishJSON) {
 			return fmt.Errorf("exact completed replay=%+v err=%v", replay, err)
 		}
-		reconciledFinish, err := service.ReconcilePreparationTask(ctx, tokenA, "terminal-finish", taskID.String(), 2, "prepared")
+		reconciledFinish, err := service.ReconcilePreparationTask(ctx, tokenA, stationID.String(), "terminal-finish", taskID.String(), 2, "prepared")
 		if err != nil || !reconciledFinish.Confirmed || !bytes.Equal(reconciledFinish.Result, savedFinishJSON) {
 			return fmt.Errorf("exact completion reconcile=%+v err=%v", reconciledFinish, err)
 		}
@@ -562,7 +567,7 @@ func TestPreparedTaskIsTerminalAndExactReplaySurvivesVaultReopenAndMigration(t *
 			if _, err := service.AdvancePreparationTask(ctx, tokenA, attempt.key, taskID.String(), 3, attempt.next); !errors.Is(err, ErrInvalidCommand) {
 				return fmt.Errorf("fresh terminal transition %s -> %s = %v, want invalid command", "prepared", attempt.next, err)
 			}
-			reconciled, err := service.ReconcilePreparationTask(ctx, tokenA, attempt.key, taskID.String(), 3, attempt.next)
+			reconciled, err := service.ReconcilePreparationTask(ctx, tokenA, stationID.String(), attempt.key, taskID.String(), 3, attempt.next)
 			if err != nil || reconciled.Confirmed {
 				return fmt.Errorf("rejected transition reconciliation %s: %+v err=%v", attempt.key, reconciled, err)
 			}
@@ -609,7 +614,7 @@ func TestPreparedTaskIsTerminalAndExactReplaySurvivesVaultReopenAndMigration(t *
 		if err != nil || marshalErr != nil || !bytes.Equal(replayJSON, savedFinishJSON) {
 			return fmt.Errorf("exact replay after Vault reopen=%+v err=%v", replay, err)
 		}
-		reconciledFinish, err := service.ReconcilePreparationTask(ctx, tokenA, "terminal-finish", taskID.String(), 2, "prepared")
+		reconciledFinish, err := service.ReconcilePreparationTask(ctx, tokenA, stationID.String(), "terminal-finish", taskID.String(), 2, "prepared")
 		if err != nil || !reconciledFinish.Confirmed || !bytes.Equal(reconciledFinish.Result, savedFinishJSON) {
 			return fmt.Errorf("exact completion reconcile after reopen=%+v err=%v", reconciledFinish, err)
 		}
