@@ -7,8 +7,14 @@ const storeName = "commands";
 function openDatabase(): Promise<IDBDatabase> {
 	return new Promise((resolve, reject) => {
 		if (!("indexedDB" in globalThis)) return reject(new Error("IndexedDB unavailable"));
-		const request = indexedDB.open(databaseName, 1);
-		request.onupgradeneeded = () => request.result.createObjectStore(storeName);
+		const request = indexedDB.open(databaseName, 2);
+		request.onupgradeneeded = () => {
+			const database = request.result;
+			const store = database.objectStoreNames.contains(storeName)
+				? request.transaction!.objectStore(storeName)
+				: database.createObjectStore(storeName);
+			if (!store.indexNames.contains("actor-installation")) store.createIndex("actor-installation", ["actor_id", "installation_id"]);
+		};
 		request.onsuccess = () => resolve(request.result);
 		request.onerror = () => reject(request.error ?? new Error("IndexedDB failed"));
 	});
@@ -89,30 +95,22 @@ export async function listPendingPreparations(actorID: string, installationID: s
 	return new Promise((resolve, reject) => {
 		const tx = database.transaction(storeName, "readonly");
 		const store = tx.objectStore(storeName);
-		const keysRequest = store.getAllKeys();
+		const cursorRequest = store.index("actor-installation").openCursor(IDBKeyRange.only([actorID, installationID]));
 		const result: PendingPreparationIntent[] = [];
-		keysRequest.onsuccess = () => {
-			const keys = keysRequest.result.filter((key): key is string => typeof key === "string" && key.startsWith("preparation:"));
-			let remaining = keys.length;
-			if (remaining === 0) return;
-			for (const key of keys) {
-				const request = store.get(key);
-				request.onsuccess = () => {
-					const entry = request.result as PendingOrder | undefined;
-					const taskID = key.slice("preparation:".length);
-					if (entry && entry.actor_id === actorID && entry.installation_id === installationID && taskID &&
-						entry.body?.operation === "preparation.task.transition" && entry.body.task_id === taskID &&
-						typeof entry.body.idempotency_key === "string" && typeof entry.body.expected_task_version === "string" &&
-						(entry.body.next_state === "in_progress" || entry.body.next_state === "prepared")) result.push({ task_id: taskID, entry });
-					remaining--;
-					if (remaining === 0) result.sort((a, b) => a.task_id.localeCompare(b.task_id));
-				};
-				request.onerror = () => { tx.abort(); };
-			}
+		cursorRequest.onsuccess = () => {
+			const cursor = cursorRequest.result;
+			if (!cursor) { result.sort((a, b) => a.task_id.localeCompare(b.task_id)); return; }
+			const key = cursor.primaryKey;
+			const entry = cursor.value as PendingOrder;
+			const taskID = typeof key === "string" && key.startsWith("preparation:") ? key.slice("preparation:".length) : "";
+			if (taskID && entry.body?.operation === "preparation.task.transition" && entry.body.task_id === taskID &&
+				typeof entry.body.idempotency_key === "string" && typeof entry.body.expected_task_version === "string" &&
+				(entry.body.next_state === "in_progress" || entry.body.next_state === "prepared")) result.push({ task_id: taskID, entry });
+			cursor.continue();
 		};
 		tx.oncomplete = () => { database.close(); resolve(result); };
 		tx.onabort = tx.onerror = () => { database.close(); reject(tx.error ?? new Error("IndexedDB transaction failed")); };
-		keysRequest.onerror = () => tx.abort();
+		cursorRequest.onerror = () => tx.abort();
 	});
 }
 export function savePendingPreparation(taskID: string, value: PendingOrder): Promise<boolean> {
