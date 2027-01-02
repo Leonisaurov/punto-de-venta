@@ -74,7 +74,7 @@ try {
 	await page.locator(`.prep-card[data-task-id="${otherTaskID}"]`).getByText(/No pudimos confirmar si el cambio se guardó/i).waitFor();await page.unrouteAll();
 	const pendingBefore=await pendingPreparation(page,otherTaskID);assert.ok(pendingBefore?.body.idempotency_key);assert.ok(abortedBody);assert.deepEqual(JSON.parse(abortedBody),pendingBefore.body);
 	await taskCard.getByRole("button",{name:"Marcar preparada"}).click();await taskCard.waitFor({state:"detached"});assert.equal(await page.getByRole("button",{name:"Activas"}).getAttribute("aria-pressed"),"true","preparing a task keeps the active lane selected");await page.locator(`.prep-card[data-task-id="${otherTaskID}"]`).waitFor();samePending(await pendingPreparation(page,otherTaskID),pendingBefore,"uncertain in-progress task remains visible after selecting the active lane");
-	let reconcile503=true;await page.route("**/api/orders/reconcile",async route=>{if(reconcile503){reconcile503=false;await route.fulfill({status:503,contentType:"application/json",body:"{}"})}else await route.continue()});
+	let reconcile503=true;await page.route(/\/api\/orders\/reconcile(?:\?.*)?$/,async route=>{if(reconcile503){reconcile503=false;await route.fulfill({status:503,contentType:"application/json",body:"{}"})}else await route.continue()});
 	const failedReconcile=page.waitForResponse(response=>new URL(response.url()).pathname==="/api/orders/reconcile"&&response.request().method()==="POST");
 	await page.locator(`.prep-card[data-task-id="${otherTaskID}"]`).getByRole("button",{name:"Consultar resultado"}).click();
 	const reconcileResponse=await failedReconcile;assert.equal(reconcileResponse.status(),503,"the injected transient failure must reach the read-only reconciliation request");
