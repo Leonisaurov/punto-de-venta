@@ -39,6 +39,7 @@ func (application *Application) RunBrowserFixture(ctx context.Context, ready fun
 			start: func(sessions *authentication.Service) {
 				currency, _ := money.NewCurrency("MXN", 2)
 				orders, _ := orderservice.New(lease, sessions, currency)
+				var preparationProducerToken authentication.SessionToken
 				go func() {
 					scanner := bufio.NewScanner(input)
 					for scanner.Scan() {
@@ -66,11 +67,15 @@ func (application *Application) RunBrowserFixture(ctx context.Context, ready fun
 							continue
 						}
 						if command == "confirm-preparation-order" || command == "confirm-preparation-order-replay" || strings.HasPrefix(command, "confirm-preparation-order-extra-") {
-							token, loginErr := sessions.Login(ctx, credential.CredentialID(info.CredentialID), ownerPassword, authentication.SessionOptions{AbsoluteLifetime: 8 * time.Hour, InactivityLifetime: 30 * time.Minute})
-							if loginErr != nil {
-								fixtureAck("fixture:preparation-producer-login-failed")
-								return
+							if preparationProducerToken == "" {
+								var loginErr error
+								preparationProducerToken, loginErr = sessions.Login(ctx, credential.CredentialID(info.CredentialID), ownerPassword, authentication.SessionOptions{AbsoluteLifetime: 8 * time.Hour, InactivityLifetime: 30 * time.Minute})
+								if loginErr != nil {
+									fixtureAck("fixture:preparation-producer-login-failed")
+									return
+								}
 							}
+							token := preparationProducerToken
 							account, serviceErr := orders.OpenAccount(ctx, token, "browser-preparation-open-"+command)
 							if serviceErr == nil {
 								var changed orderservice.MutationResult
