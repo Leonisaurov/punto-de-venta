@@ -36,6 +36,7 @@
 	let queueHasMore = $state(false);
 	const queueLanes: QueueLane[] = ["active", "pending", "in_progress", "prepared"];
 	let busy = $state(false);
+	let refreshActive = $state(false);
 	let writeBusy = $state(false);
 	let ready = $state(false);
 	let networkAvailable = $state(typeof navigator === "undefined" || navigator.onLine);
@@ -48,6 +49,10 @@
 	let requestSequence = 0;
 	let busyOwner = 0;
 	let writeBusyOwner = 0;
+	let refreshFlight: Promise<"updated" | "unavailable" | "denied" | "superseded"> | null = null;
+	let refreshTrailing = false;
+	let refreshWaiters: Array<(result: "updated" | "unavailable" | "denied" | "superseded") => void> = [];
+	let activeReadController: AbortController | null = null;
 	let accessSignature: string | null = null;
 	let mounted = true;
 	let focusMode = $state(initialView.focus);
@@ -83,6 +88,15 @@
 	function releaseWriteLock(sequence: number): void {
 		if (writeBusyOwner === sequence) { writeBusyOwner = 0; writeBusy = false; }
 	}
+	function beginRead(): AbortController {
+		activeReadController?.abort();
+		const controller = new AbortController();
+		activeReadController = controller;
+		return controller;
+	}
+	function endRead(controller: AbortController): void {
+		if (activeReadController === controller) activeReadController = null;
+	}
 	function clearQueuePreservingStation(): void {
 		requestSequence++;
 		busyOwner = 0;
@@ -103,6 +117,9 @@
 		ready = false;
 	}
 	function clearProtected(): void {
+		refreshTrailing = false;
+		activeReadController?.abort();
+		activeReadController = null;
 		clearQueuePreservingStation();
 		stations = [];
 		selectedStation = "";
@@ -113,7 +130,7 @@
 		notice = "";
 		error = status === 401
 			? "La sesión caducó. Se ocultaron las tareas. Inicia sesión de nuevo."
-			: "Ya no puedes acceder a esta estación. Se ocultaron sus datos; comprueba tu acceso antes de continuar.";
+			: "Ya no puedes acceder a esta estación. Se ocultaron sus datos. Consulta con la persona administradora.";
 	}
 	function isAccessDenied(status: number): boolean { return status === 401 || status === 403 || status === 404; }
 	function laneCount(lane: QueueLane): string { return lane === "active" ? String(Number(queueCounts.pending) + Number(queueCounts.in_progress)) : queueCounts[lane]; }
@@ -167,7 +184,37 @@
 		offPagePending = Object.keys(own).filter(taskID => !visible.has(taskID));
 	}
 
-	async function refresh(): Promise<"updated" | "unavailable" | "denied" | "superseded"> {
+	function refresh(): Promise<"updated" | "unavailable" | "denied" | "superseded"> {
+		if (refreshFlight) {
+			refreshTrailing = true;
+			return new Promise(resolve => refreshWaiters.push(resolve));
+		}
+		const flight = performRefresh();
+		refreshFlight = flight;
+		refreshActive = true;
+		void flight.then(result => {
+			if (refreshFlight !== flight) return;
+			refreshFlight = null;
+			refreshActive = false;
+			const waiters = refreshWaiters;
+			refreshWaiters = [];
+			const shouldRunTrailing = refreshTrailing && result !== "denied" && mounted && !!currentSession() && authorizedToRead;
+			refreshTrailing = false;
+			if (shouldRunTrailing) void refresh().then(nextResult => waiters.forEach(resolve => resolve(nextResult)));
+			else waiters.forEach(resolve => resolve(result));
+		}, () => {
+			if (refreshFlight !== flight) return;
+			refreshFlight = null;
+			refreshActive = false;
+			refreshTrailing = false;
+			const waiters = refreshWaiters;
+			refreshWaiters = [];
+			waiters.forEach(resolve => resolve("unavailable"));
+		});
+		return flight;
+	}
+
+	async function performRefresh(): Promise<"updated" | "unavailable" | "denied" | "superseded"> {
 		const session = currentSession();
 		if (!session || !authorizedToRead) {
 			clearProtected();
@@ -175,13 +222,14 @@
 			return "denied";
 		}
 		const sequence = ++requestSequence;
+		const controller = beginRead();
 		busyOwner = sequence;
 		busy = true;
 		let stationListReady = false;
 		error = "";
 		notice = "";
 		try {
-			const response = await fetch("/api/preparation/stations", { credentials: "same-origin", cache: "no-store", headers: { "X-CSRF-Token": session.csrf }, signal: AbortSignal.timeout(8000) });
+			const response = await fetch("/api/preparation/stations", { credentials: "same-origin", cache: "no-store", headers: { "X-CSRF-Token": session.csrf }, signal: AbortSignal.any([controller.signal, AbortSignal.timeout(8000)]) });
 			if (!stillCurrent(session, sequence)) return "superseded";
 			if (isAccessDenied(response.status)) { denyCurrentAccess(response.status); return "denied"; }
 			if (!response.ok) throw new Error("No se pudo actualizar el tablero. Comprueba la conexión e inténtalo de nuevo.");
@@ -225,7 +273,7 @@
 				return "updated";
 			}
 			if (!selectedStation) { tasks = []; ready = true; return "updated"; }
-			const queueResult = await loadQueue(session, sequence, selectedStation, queueLane, queueCursor);
+			const queueResult = await loadQueue(session, sequence, selectedStation, queueLane, queueCursor, controller.signal);
 			if (queueResult !== "updated") return queueResult;
 			if (!queueCursor && pageIndex > 0) {
 				let restoreFailed = false;
@@ -233,20 +281,20 @@
 					if (!queueHasMore || !queueNextCursor) { restoreFailed = true; break; }
 					previousCursors = [...previousCursors, queueCursor];
 					queueCursor = queueNextCursor;
-					const restored = await loadQueue(session, sequence, selectedStation, queueLane, queueCursor);
+					const restored = await loadQueue(session, sequence, selectedStation, queueLane, queueCursor, controller.signal);
 					if (restored !== "updated") return restored;
 				}
 				if (restoreFailed) {
-					pageIndex = 0; queueCursor = ""; previousCursors = []; queueNextCursor = "";
+					pageIndex = 0; queueCursor = ""; previousCursors = []; queueNextCursor = ""; saveViewPreference();
 					notice = "La lista cambió y esa página ya no está disponible. Se abrió la primera página.";
-					const firstPage = await loadQueue(session, sequence, selectedStation, queueLane, "");
+					const firstPage = await loadQueue(session, sequence, selectedStation, queueLane, "", controller.signal);
 					if (firstPage !== "updated") return firstPage;
 				}
 			}
 			if (pageIndex > 0 && tasks.length === 0 && Number(queueTotal) > 0) {
-				pageIndex = 0; queueCursor = ""; queueNextCursor = ""; previousCursors = [];
+				pageIndex = 0; queueCursor = ""; queueNextCursor = ""; previousCursors = []; saveViewPreference();
 				notice = "La lista cambió y esa página quedó vacía. Se abrió la primera página.";
-				const firstPage = await loadQueue(session, sequence, selectedStation, queueLane, "");
+				const firstPage = await loadQueue(session, sequence, selectedStation, queueLane, "", controller.signal);
 				if (firstPage !== "updated") return firstPage;
 			}
 			if (!stillCurrent(session, sequence)) return "superseded";
@@ -259,13 +307,14 @@
 				error = cause instanceof Error ? cause.message : "No se pudo consultar la estación. El tablero se ocultó.";
 			}
 			return current ? "unavailable" : "superseded";
-		} finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; } }
+		} finally { endRead(controller); if (busyOwner === sequence) { busyOwner = 0; busy = false; } }
 	}
 
-	async function loadQueue(session: Session, sequence: number, stationID: string, lane: QueueLane, cursor: string): Promise<"updated" | "denied" | "superseded"> {
+	async function loadQueue(session: Session, sequence: number, stationID: string, lane: QueueLane, cursor: string, ownerSignal?: AbortSignal): Promise<"updated" | "denied" | "superseded"> {
 		const params = new URLSearchParams({ station_id: stationID, lane });
 		if (cursor) params.set("cursor", cursor);
-		const response = await fetch(`/api/preparation/queue?${params}`, { credentials: "same-origin", cache: "no-store", headers: { "X-CSRF-Token": session.csrf }, signal: AbortSignal.timeout(8000) });
+		const signal = ownerSignal ? AbortSignal.any([ownerSignal, AbortSignal.timeout(8000)]) : AbortSignal.timeout(8000);
+		const response = await fetch(`/api/preparation/queue?${params}`, { credentials: "same-origin", cache: "no-store", headers: { "X-CSRF-Token": session.csrf }, signal });
 		if (!stillCurrent(session, sequence)) return "superseded";
 		if (isAccessDenied(response.status)) { denyCurrentAccess(response.status); return "denied"; }
 		if (!response.ok) throw new Error("No se pudo cargar la cola. Comprueba la conexión e inténtalo de nuevo.");
@@ -299,12 +348,13 @@
 		const selectedSession = currentSession();
 		if (!selectedSession) return;
 		const sequence = ++requestSequence;
+		const controller = beginRead();
 		busy = true;
 		busyOwner = sequence;
 		error = "";
-		try { const result = await loadQueue(selectedSession, sequence, next, queueLane, ""); if (result !== "updated" || !stillCurrent(selectedSession, sequence)) return; await readPending(selectedSession, tasks, sequence); }
+		try { const result = await loadQueue(selectedSession, sequence, next, queueLane, "", controller.signal); if (result !== "updated" || !stillCurrent(selectedSession, sequence)) return; await readPending(selectedSession, tasks, sequence); }
 		catch (cause) { if (stillCurrent(selectedSession, sequence)) { clearQueuePreservingStation(); error = cause instanceof Error ? cause.message : "No se pudo consultar la estación."; } }
-		finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; writeBusy = false; } }
+		finally { endRead(controller); if (busyOwner === sequence) { busyOwner = 0; busy = false; writeBusy = false; } }
 	}
 
 	async function chooseLane(next: QueueLane): Promise<void> {
@@ -320,12 +370,13 @@
 		const session = currentSession();
 		if (!session) return;
 		const sequence = ++requestSequence;
+		const controller = beginRead();
 		busy = true;
 		busyOwner = sequence;
 		error = "";
-		try { const result = await loadQueue(session, sequence, selectedStation, next, ""); if (result === "updated" && stillCurrent(session, sequence)) await readPending(session, tasks, sequence); }
+		try { const result = await loadQueue(session, sequence, selectedStation, next, "", controller.signal); if (result === "updated" && stillCurrent(session, sequence)) await readPending(session, tasks, sequence); }
 		catch (cause) { if (stillCurrent(session, sequence)) { clearQueuePreservingStation(); error = cause instanceof Error ? cause.message : "No se pudo cargar la lista."; } }
-		finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; } }
+		finally { endRead(controller); if (busyOwner === sequence) { busyOwner = 0; busy = false; } }
 	}
 
 	async function movePage(direction: "next" | "previous"): Promise<void> {
@@ -339,11 +390,12 @@
 		const session = currentSession();
 		if (!session) return;
 		const sequence = ++requestSequence;
+		const controller = beginRead();
 		busy = true;
 		busyOwner = sequence;
-		try { const result = await loadQueue(session, sequence, selectedStation, queueLane, nextCursor); if (result === "updated" && stillCurrent(session, sequence)) { pageIndex = direction === "next" ? pageIndex + 1 : Math.max(0, pageIndex - 1); saveViewPreference(); await readPending(session, tasks, sequence); } }
+		try { const result = await loadQueue(session, sequence, selectedStation, queueLane, nextCursor, controller.signal); if (result === "updated" && stillCurrent(session, sequence)) { pageIndex = direction === "next" ? pageIndex + 1 : Math.max(0, pageIndex - 1); saveViewPreference(); await readPending(session, tasks, sequence); } }
 		catch (cause) { if (stillCurrent(session, sequence)) { clearQueuePreservingStation(); error = cause instanceof Error ? cause.message : "No se pudo abrir la página."; } }
-		finally { if (busyOwner === sequence) { busyOwner = 0; busy = false; } }
+		finally { endRead(controller); if (busyOwner === sequence) { busyOwner = 0; busy = false; } }
 	}
 
 	function afterConfirmedChange(result: "updated" | "unavailable" | "denied" | "superseded", successText: string): void {
@@ -499,8 +551,8 @@
 	function stateLabel(value: Task["state"]): string { return value === "pending" ? "Pendiente" : value === "in_progress" ? "En preparación" : "Preparado"; }
 	function stepLabel(value: string): string { return ({ cook: "Preparación", plate: "Emplatado", pour: "Bebidas", shared: "Trabajo compartido" } as Record<string, string>)[value] ?? "Tarea de estación"; }
 	function createdLabel(value: string): string { return new Intl.DateTimeFormat("es-MX", { dateStyle: "short", timeStyle: "short" }).format(new Date(value)); }
-	function revalidateOnFocus(): void { if (!busy && !busyOwner) void refresh(); }
-	function clearOnVisibilityChange(): void { if (document.visibilityState === "visible") { if (!busy && !busyOwner) void refresh(); } else clearProtected(); }
+	function revalidateOnFocus(): void { if (!writeBusy && (!busy || refreshFlight)) void refresh(); }
+	function clearOnVisibilityChange(): void { if (document.visibilityState === "visible") { if (!writeBusy && (!busy || refreshFlight)) void refresh(); } else clearProtected(); }
 	function updateConnection(): void { networkAvailable = navigator.onLine; if (!networkAvailable) clearProtected(); else void refresh(); }
 	function toggleFocusMode(): void { if (focusMode && browserFullscreen) { void leaveBrowserFullscreen(); return; } focusMode = !focusMode; saveViewPreference(); }
 	async function enterBrowserFullscreen(): Promise<void> {
@@ -522,7 +574,7 @@
 		window.addEventListener("offline", updateConnection);
 		document.addEventListener("fullscreenchange", noteFullscreenChange);
 		const refreshTimer = window.setInterval(() => {
-			if (document.visibilityState === "visible" && !busy && !busyOwner && authorizedToRead && currentSession()) void refresh();
+			if (document.visibilityState === "visible" && !writeBusy && (!busy || refreshFlight) && authorizedToRead && currentSession()) void refresh();
 		}, 5000);
 		return () => {
 			mounted = false;
@@ -558,9 +610,9 @@
 		<div><h2 id="prep-title">Pedidos de estación</h2><p>{#if activeStation}{activeStation.name}{:else}Estación no disponible{/if}{#if lastUpdatedAt} · Actualizado {new Intl.DateTimeFormat("es-MX", { timeStyle: "short" }).format(new Date(lastUpdatedAt))}{/if}</p></div>
 		<div class="prep-header-actions">
 			<button type="button" class="prep-button secondary" aria-pressed={focusMode} onclick={toggleFocusMode}>{focusMode ? "Salir del enfoque" : "Enfocar pedidos"}</button>
-			{#if focusMode}<button type="button" class="prep-button secondary" onclick={() => void enterBrowserFullscreen()}>Pantalla completa</button>{/if}
+			{#if focusMode}<button type="button" class="prep-button secondary prep-fullscreen" onclick={() => void enterBrowserFullscreen()}>Pantalla completa</button>{/if}
 			{#if browserFullscreen}<button type="button" class="prep-button secondary" onclick={() => void leaveBrowserFullscreen()}>Salir de pantalla completa</button>{/if}
-			<button type="button" class="prep-button secondary" onclick={() => void refresh()} disabled={writeBusy || !online || !networkAvailable || !authorizedToRead}>Actualizar tablero</button>
+			<button type="button" class="prep-button secondary" onclick={() => void refresh()} disabled={writeBusy || (busy && !refreshActive) || !online || !networkAvailable || !authorizedToRead}>Actualizar tablero</button>
 			{#if focusMode}<button type="button" class="prep-button secondary" onclick={onLogout}>Cerrar sesión</button>{/if}
 		</div>
 	</header>
@@ -661,11 +713,12 @@
 <style>
 	.prep-workspace{max-width:980px;margin:1.25rem auto;padding:clamp(.85rem,3vw,1.5rem);border:1px solid #cbd5e1;border-radius:1rem;background:#fff;color:#172033}
 	.prep-workspace.prep-focus{position:fixed;inset:0;z-index:2147483000;box-sizing:border-box;width:100%;max-width:none;min-height:100vh;min-height:100dvh;margin:0;padding:clamp(1rem,3vw,2rem);overflow:auto;border:0;border-radius:0;background:#f1f5f9}.prep-workspace.prep-focus .prep-list{grid-template-columns:repeat(auto-fit,minmax(min(100%,22rem),1fr));gap:1.15rem}.prep-workspace.prep-focus .prep-card{padding:clamp(1rem,2vw,1.6rem);gap:.65rem}.prep-workspace.prep-focus .prep-card h3{font-size:clamp(1.35rem,2.4vw,2rem)}.prep-workspace.prep-focus .prep-detail{font-size:clamp(1.05rem,1.5vw,1.25rem)}.prep-workspace.prep-focus .prep-button{min-height:56px;font-size:1.05rem}
+	.prep-workspace.prep-focus .prep-header{gap:.55rem}.prep-workspace.prep-focus .prep-header h2{font-size:1.3rem}.prep-workspace.prep-focus .prep-header p{margin:.15rem 0 0}.prep-workspace.prep-focus .prep-header-actions{gap:.35rem}.prep-workspace.prep-focus .prep-header-actions .prep-button{min-height:42px;padding:.5rem .7rem;font-size:.95rem}.prep-workspace.prep-focus .prep-connectivity{margin:.25rem 0}.prep-workspace.prep-focus .prep-selector{display:flex;align-items:center;gap:.6rem;max-width:none;margin:.45rem 0}.prep-workspace.prep-focus .prep-selector select{flex:1;min-height:42px}.prep-workspace.prep-focus .prep-lane{min-height:40px;padding:.4rem .55rem}.prep-workspace.prep-focus .prep-list{margin:.5rem 0;gap:.65rem}.prep-workspace.prep-focus .prep-card{padding:.85rem;gap:.35rem}.prep-workspace.prep-focus .prep-card .prep-button{min-height:48px;padding:.55rem .8rem}
 	.prep-header{display:flex;align-items:center;justify-content:space-between;gap:1rem;flex-wrap:wrap}.prep-header h2{margin:0;font-size:1.45rem}.prep-header p{margin:.35rem 0 0;color:#475569}.prep-header-actions{display:flex;gap:.5rem;flex-wrap:wrap}.prep-connectivity{margin:.6rem 0;color:#334155;font-weight:650}
 	.prep-selector{display:grid;gap:.45rem;max-width:26rem;margin:1rem 0}.prep-selector label{font-weight:700}.prep-selector select{min-height:48px;border:1px solid #64748b;border-radius:.6rem;padding:.65rem .75rem;background:#fff;color:inherit;font:inherit}
 	.prep-lanes{display:flex;gap:.45rem;overflow-x:auto;padding:.2rem 0}.prep-lane{min-height:48px;flex:1 0 auto;padding:.55rem .7rem;border:1px solid #94a3b8;border-radius:.6rem;background:#fff;color:#164e63;font:inherit;font-weight:700}.prep-lane[aria-pressed="true"]{background:#164e63;color:#fff;border-color:#164e63}.prep-lane span{margin-left:.2rem}.prep-page-summary{margin:.7rem 0;color:#334155}.prep-pagination{display:flex;justify-content:space-between;gap:.7rem;margin-top:.8rem}
 	.prep-list{list-style:none;padding:0;margin:1rem 0;display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,18rem),1fr));gap:.9rem}.prep-card{display:flex;flex-direction:column;align-items:flex-start;gap:.4rem;padding:1rem;border:1px solid #cbd5e1;border-radius:.85rem;background:#f8fafc}.prep-card-heading{display:flex;align-items:flex-start;justify-content:space-between;gap:.8rem;width:100%}.prep-card h3{margin:0;font-size:1.15rem}.prep-card p{margin:.2rem 0}.prep-detail{line-height:1.5}.prep-time{font-size:.9rem;color:#475569}.prep-card-heading span{padding:.25rem .55rem;border-radius:999px;font-size:.85rem;font-weight:700;white-space:nowrap}.pending{background:#fef3c7;color:#713f12}.progress{background:#dbeafe;color:#1e3a8a}.prepared{background:#dcfce7;color:#14532d}
 	.prep-button{min-height:48px;padding:.7rem 1rem;border-radius:.65rem;border:2px solid transparent;font:inherit;font-weight:700;cursor:pointer}.prep-button:focus-visible,.prep-selector select:focus-visible,.prep-lane:focus-visible{outline:3px solid #0f766e;outline-offset:2px}.prep-button:disabled,.prep-lane:disabled{opacity:.55;cursor:not-allowed}.primary{background:#0f766e;color:white}.secondary{background:white;color:#164e63;border-color:#94a3b8}.prep-alert,.prep-pending{padding:.8rem 1rem;border-radius:.65rem;background:#fff7ed;border:1px solid #fdba74;color:#7c2d12}.prep-notice{padding:.8rem 1rem;border-radius:.65rem;background:#ecfdf5;border:1px solid #86efac;color:#14532d}.prep-empty{padding:1rem;border-radius:.6rem;background:#f1f5f9;color:#334155}.prep-terminal{font-weight:700;color:#166534;margin-top:.5rem!important}.prep-actions{display:flex;gap:.5rem;flex-wrap:wrap}
-	@media(max-width:560px){.prep-header{align-items:stretch}.prep-header-actions{display:grid;grid-template-columns:1fr 1fr}.prep-header-actions .prep-button{width:100%;padding:.65rem .45rem}.prep-card{padding:.85rem}.prep-card-heading{flex-wrap:wrap}.prep-pagination .prep-button{flex:1 1 0;padding-inline:.5rem}.prep-workspace.prep-focus .prep-header-actions{grid-template-columns:1fr 1fr}}
+	@media(max-width:560px){.prep-header{align-items:stretch}.prep-header-actions{display:grid;grid-template-columns:1fr 1fr}.prep-header-actions .prep-button{width:100%;padding:.65rem .45rem}.prep-card{padding:.85rem}.prep-card-heading{flex-wrap:wrap}.prep-pagination .prep-button{flex:1 1 0;padding-inline:.5rem}.prep-workspace.prep-focus{padding:.7rem}.prep-workspace.prep-focus .prep-header-actions{grid-template-columns:1fr 1fr}.prep-workspace.prep-focus .prep-lane{font-size:.92rem;padding:.35rem .4rem}}
 	@media(prefers-reduced-motion:reduce){*{scroll-behavior:auto!important}}
 </style>
