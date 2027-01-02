@@ -51,6 +51,7 @@
 	let workspaceElement: HTMLElement;
 	let lastUpdatedAt = $state(0);
 	let browserFullscreen = $state(false);
+	let lastUserActivity = Date.now();
 	function saveViewPreference(): void {
 		try { window.sessionStorage.setItem("pvd.preparation.view.v1", JSON.stringify({ lane: queueLane, page: pageIndex, stationIndex, focus: focusMode })); } catch { /* Station IDs, cursors and protected task data are never stored here. */ }
 	}
@@ -426,6 +427,7 @@
 		focusMode = false; saveViewPreference();
 	}
 	function noteFullscreenChange(): void { browserFullscreen = document.fullscreenElement === workspaceElement; if (!document.fullscreenElement) { focusMode = false; saveViewPreference(); } }
+	function noteUserActivity(): void { lastUserActivity = Date.now(); }
 
 	onMount(() => {
 		window.addEventListener("focus", revalidateOnFocus);
@@ -433,8 +435,12 @@
 		window.addEventListener("online", updateConnection);
 		window.addEventListener("offline", updateConnection);
 		document.addEventListener("fullscreenchange", noteFullscreenChange);
+		window.addEventListener("pointerdown", noteUserActivity, { passive: true });
+		window.addEventListener("keydown", noteUserActivity);
+		window.addEventListener("touchstart", noteUserActivity, { passive: true });
 		const refreshTimer = window.setInterval(() => {
-			if (document.visibilityState === "visible" && !busy && !busyOwner && authorizedToRead && currentSession()) void refresh();
+			const inactive = !document.hasFocus() || Date.now() - lastUserActivity >= 15000;
+			if (document.visibilityState === "visible" && inactive && !busy && !busyOwner && authorizedToRead && currentSession()) void refresh();
 		}, 5000);
 		return () => {
 			mounted = false;
@@ -443,6 +449,9 @@
 			window.removeEventListener("online", updateConnection);
 			window.removeEventListener("offline", updateConnection);
 			document.removeEventListener("fullscreenchange", noteFullscreenChange);
+			window.removeEventListener("pointerdown", noteUserActivity);
+			window.removeEventListener("keydown", noteUserActivity);
+			window.removeEventListener("touchstart", noteUserActivity);
 			window.clearInterval(refreshTimer);
 		};
 	});
